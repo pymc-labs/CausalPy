@@ -1,0 +1,40 @@
+name: Check linked issues
+
+on:
+  # zizmor: ignore[dangerous-triggers]
+  # pull_request_target is required so this workflow can comment on
+  # pull requests from forks. The read-only pull_request token cannot write.
+  # Safe here: this job does not check out the repository, so it never
+  # executes pull request contents.
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: pr-issue-link-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  check_linked_issues:
+    name: Check linked issues
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      !contains(github.actor, '[bot]') &&
+      !contains(github.actor, 'dependabot') &&
+      !contains(github.actor, 'renovate')
+    permissions:
+      issues: read
+      pull-requests: write
+    steps:
+      - name: Check linked issues
+        uses: nearform-actions/github-action-check-linked-issues@da25b46705a9da660023ab77cb0e5672a65e2910 # v1.9.0
+        with:
+          exclude-branches: dependabot/**,pre-commit-ci-update-config
+          custom-body-comment: |
+            This is an automated reminder from CausalPy maintainers.
+
+            This pull request does not use a GitHub closing keyword that references an issue in this repository (`Fixes #123`, `Closes #123`, `Resolves #123`, and the same with `!`). Add one in the description so the issue is linked and closed on merge.
+
+            See [linking a pull request to an issue](https://docs.github.com/en/issues/tracking-your-work-with-issues/linking-a-pull-request-to-an-issue).
