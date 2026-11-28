@@ -41,10 +41,11 @@ jobs:
         uses: nearform-actions/github-action-check-linked-issues@da25b46705a9da660023ab77cb0e5672a65e2910 # v1.9.0
         with:
           exclude-branches: dependabot/**,pre-commit-ci-update-config
+          skip-linked-issues-check-label: ''
           custom-body-comment: ${{ env.REMINDER }}
 
       - name: Require a same-repository closing reference
-        if: success() && steps.check.outputs.check_skipped != 'true'
+        if: success()
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           LINKED_ISSUES: ${{ steps.check.outputs.issues }}
