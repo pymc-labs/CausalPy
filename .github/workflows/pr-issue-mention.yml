@@ -52,18 +52,6 @@ jobs:
             const pullRequest = context.payload.pull_request;
             const marker = '<!-- causalpy-pr-issue-mention -->';
 
-            function statusOf(error) {
-              if (error && typeof error.status === 'number') return error.status;
-              if (
-                error &&
-                error.response &&
-                typeof error.response.status === 'number'
-              ) {
-                return error.response.status;
-              }
-              return undefined;
-            }
-
             function writeTemp(name, contents) {
               const file = path.join(process.env.RUNNER_TEMP, name);
               fs.writeFileSync(file, contents);
@@ -88,30 +76,6 @@ jobs:
               ),
             );
 
-            const realIssues = [];
-            for (const number of related) {
-              try {
-                const response = await github.rest.issues.get({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: number,
-                });
-                if (response.data.pull_request) {
-                  core.info(`#${number} is a pull request, not an issue`);
-                  continue;
-                }
-                realIssues.push(number);
-              } catch (error) {
-                const status = statusOf(error);
-                if (status === 404 || status === 410) {
-                  core.info(
-                    `Related reference #${number} is missing or deleted (HTTP ${status})`,
-                  );
-                  continue;
-                }
-                throw error;
-              }
-            }
 
             const comments = await github.paginate(
               github.rest.issues.listComments,
@@ -129,7 +93,7 @@ jobs:
                 entry.user.login === 'github-actions[bot]',
             );
 
-            if (realIssues.length) {
+            if (related.length) {
               for (const entry of ours) {
                 await github.rest.issues.deleteComment({
                   owner: context.repo.owner,

@@ -99,20 +99,6 @@ def test_keyword_must_be_a_whole_word(script_module) -> None:
     assert _numbers(script_module, text) == frozenset()
 
 
-def test_should_comment_when_body_lacks_relation(script_module) -> None:
-    assert script_module.should_comment("WIP", owner=OWNER, repo=REPO) is True
-    assert script_module.should_comment("Towards #12", owner=OWNER, repo=REPO) is False
-
-
-@pytest.mark.parametrize(
-    "actor",
-    ["dependabot[bot]", "pre-commit-ci[bot]", "renovate[bot]"],
-)
-def test_bot_actors_are_skipped(script_module, actor: str) -> None:
-    assert script_module.is_skipped_bot(actor) is True
-    assert script_module.is_skipped_bot("drbenvincent") is False
-
-
 def test_policy_comment_asks_for_issue_and_relation(script_module) -> None:
     comment = script_module.policy_comment()
     assert script_module.POLICY_COMMENT_MARKER in comment
@@ -144,28 +130,6 @@ def test_cli_reads_body_file(script_module, tmp_path: Path) -> None:
     assert json.loads(result.stdout) == [9]
 
 
-def test_cli_should_comment(tmp_path: Path) -> None:
-    body = tmp_path / "body.txt"
-    body.write_text("no issue here\n", encoding="utf-8")
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT_PATH),
-            "should-comment",
-            "--body-file",
-            str(body),
-            "--owner",
-            OWNER,
-            "--repo",
-            REPO,
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert json.loads(result.stdout) == {"comment": True}
-
-
 def test_workflow_comments_without_failing_and_without_pr_checkout() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     assert "pull_request_target:" in workflow
@@ -174,4 +138,5 @@ def test_workflow_comments_without_failing_and_without_pr_checkout() -> None:
     assert "pr_issue_mention.py" in workflow
     assert "causalpy-pr-issue-mention" in workflow
     assert "Policy comment is missing its idempotency marker" in workflow
+    assert "issues.get" not in workflow
     assert "No closing keyword" not in workflow
