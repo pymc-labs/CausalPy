@@ -80,6 +80,7 @@ from causalpy.checks.operating_characteristics import (
     compute_assurance_rates,
 )
 from causalpy.constants import HDI_PROB
+from causalpy.date_utils import validate_treatment_time_against_index
 from causalpy.experiments.base import BaseExperiment
 from causalpy.experiments.interrupted_time_series import InterruptedTimeSeries
 from causalpy.experiments.synthetic_control import SyntheticControl
@@ -91,6 +92,9 @@ MIN_FOLD_OBSERVATIONS = 3
 MAX_RANDOM_SELECTION_RETRIES = 16
 _DEFAULT_PLOT_TITLE = "Placebo-in-Time calibration"
 _DEFAULT_FIGSIZE = (7.0, 9.0)
+_CALENDAR_MISMATCH_REASON = (
+    "comparison index does not match the complete requested frequency grid"
+)
 
 # The hierarchical status-quo (null) model estimates the between-fold spread
 # ``tau_status_quo`` from the completed folds.  That spread is unidentified from
@@ -124,6 +128,87 @@ class _NullModelUnidentifiedError(ValueError):
     (INCONCLUSIVE) rather than building a scale-free null that could report a
     spurious verdict.
     """
+
+
+def _fit_learned_null(
+    fold_means: np.ndarray,
+    fold_sds: np.ndarray,
+    *,
+    prior_scale: float,
+    sample_kwargs: dict[str, Any],
+    random_seed: int | None,
+) -> tuple[Any, np.ndarray]:
+    """Fit the hierarchical status-quo model and return theta_new draws.
+
+    This is the identification and sampling path :meth:`PlaceboInTime._build_status_quo_model`
+    already uses. Historical validation calls it so a second hierarchical model
+    is not copied beside it. The seed split is unchanged: an explicit sampling
+    seed overrides the master seed for ``pm.sample`` only, and posterior
+    predictive draws keep the master seed when one was supplied.
+    """
+    n_folds = len(fold_means)
+    fold_sds = np.where(fold_sds < 1e-6, 1e-6, fold_sds)
+    prior_mu_center = float(np.nanmean(fold_means))
+    prior_mu_scale = float(np.nanstd(fold_means))
+    if not np.isfinite(prior_mu_scale) or prior_mu_scale <= 0.0:
+        raise _NullModelUnidentifiedError(
+            "Cannot identify the hierarchical status-quo null: the "
+            f"{n_folds} completed placebo fold(s) have no between-fold "
+            "spread in their cumulative impacts (np.nanstd(fold_means) is "
+            "not positive). Use more folds or a longer pre-intervention "
+            "span so the placebo windows differ."
+        )
+    coords = {"fold": np.arange(n_folds)}
+    with pm.Model(coords=coords) as model:
+        observed_fold_means = pm.Data("observed_fold_means", fold_means, dims="fold")
+        observed_fold_sd = pm.Data("observed_fold_sd", fold_sds, dims="fold")
+        mu_status_quo = pm.Normal(
+            "mu_status_quo",
+            mu=prior_mu_center,
+            sigma=5.0 * prior_scale * prior_mu_scale,
+        )
+        tau_status_quo = pm.HalfNormal(
+            "tau_status_quo",
+            sigma=2.0 * prior_scale * prior_mu_scale,
+        )
+        fold_z = pm.Normal("fold_z", mu=0.0, sigma=1.0, dims="fold")
+        fold_true_effect = pm.Deterministic(
+            "fold_true_effect",
+            mu_status_quo + tau_status_quo * fold_z,
+            dims="fold",
+        )
+        pm.Normal(
+            "likelihood_fold_means",
+            mu=fold_true_effect,
+            sigma=observed_fold_sd,
+            observed=observed_fold_means,
+            dims="fold",
+        )
+        resolved = dict(sample_kwargs)
+        if "random_seed" not in resolved and random_seed is not None:
+            resolved["random_seed"] = random_seed
+        idata = pm.sample(**resolved)
+    with model:
+        model.add_coords({"new_period": np.arange(1)})
+        pm.Normal(
+            "theta_new",
+            mu=mu_status_quo,
+            sigma=tau_status_quo,
+            dims="new_period",
+        )
+        posterior_predictive_seed = random_seed
+        if posterior_predictive_seed is None:
+            posterior_predictive_seed = resolved.get("random_seed")
+        posterior_predictive_kwargs: dict[str, Any] = {"var_names": ["theta_new"]}
+        if posterior_predictive_seed is not None:
+            posterior_predictive_kwargs["random_seed"] = posterior_predictive_seed
+        pp = pm.sample_posterior_predictive(idata, **posterior_predictive_kwargs)
+    theta_new_samples = (
+        pp["posterior_predictive"]["theta_new"]
+        .stack(sample=("chain", "draw"))
+        .values.squeeze()
+    )
+    return idata, theta_new_samples
 
 
 def _is_non_positive_length(length: Any) -> bool:
@@ -393,7 +478,7 @@ class PlaceboInTime:
     make_figures : bool, default True
         Whether :meth:`run` appends a figure to ``CheckResult.figures``. Calibrated runs use :meth:`plot_calibration`; descriptive runs use :meth:`plot_folds`. With this control enabled, ``figures[0]`` is available even when all fits fail.
     treatment_times : sequence or None, optional
-        Explicit, strictly ascending unique starts, copied at construction and exactly ``n_folds`` long. Incompatible with random selection. Every historical window is validated before fitting. Overlapping scheduled windows require ``allow_overlap=True`` and ``calibrate=False``.
+        Explicit, strictly ascending unique starts, copied at construction and exactly ``n_folds`` long. Incompatible with random selection. Starts must match the data index type, as ``treatment_time`` does (``pd.Timestamp`` on a ``DatetimeIndex``). Every historical window is validated before fitting. Overlapping scheduled windows require ``allow_overlap=True`` and ``calibrate=False``.
     min_training_rows : int or None, optional
         Nonnegative minimum fitting-history count in every selection mode. Descriptive folds additionally require at least their planned comparison count in training rows; calibrated folds retain the original actual-window history requirement.
     comparison_frequency : str or None, optional
@@ -1025,7 +1110,7 @@ class PlaceboInTime:
                     start, end, freq=self.comparison_frequency, inclusive="left"
                 )
                 if not observed.equals(expected):
-                    reason = "comparison index does not match the complete requested frequency grid"
+                    reason = _CALENDAR_MISMATCH_REASON
         required_rows = (
             self._get_intervention_window_observation_count(
                 data, treatment_time, intervention_length
@@ -1058,6 +1143,11 @@ class PlaceboInTime:
             data.index, pd.DatetimeIndex
         ):
             raise ValueError("comparison_frequency requires a DatetimeIndex")
+        if self.treatment_times is not None:
+            for start in starts:
+                validate_treatment_time_against_index(
+                    data.index, start, name="treatment_times"
+                )
         records = [
             self._plan_window(
                 data, treatment_time, intervention_length, start, position
@@ -1226,91 +1316,13 @@ class PlaceboInTime:
             null in that case would collapse it to a prior-driven width and
             could report a spurious verdict. A subclass of ``ValueError``.
         """
-        n_folds = len(fold_means)
-        fold_sds = np.where(fold_sds < 1e-6, 1e-6, fold_sds)
-
-        prior_mu_center = float(np.nanmean(fold_means))
-        prior_mu_scale = float(np.nanstd(fold_means))
-        # A non-positive (or non-finite) between-fold spread means the null's
-        # scale is unidentified from these folds. Silently substituting a bare
-        # ``1.0`` here strips all data scaling from the ``mu`` and ``tau``
-        # priors and collapses the null to a prior-driven O(1) width, which on
-        # a large-scale series flips the verdict to a spurious SUPPORTED. Fail
-        # loudly instead. ``run`` already abstains (INCONCLUSIVE) before
-        # reaching this point when fewer than ``MIN_USABLE_FOLDS`` folds
-        # complete; this guards the residual case of >= 2 folds whose
-        # cumulative impacts coincide (e.g. an almost-constant series).
-        if not np.isfinite(prior_mu_scale) or prior_mu_scale <= 0.0:
-            raise _NullModelUnidentifiedError(
-                "Cannot identify the hierarchical status-quo null: the "
-                f"{n_folds} completed placebo fold(s) have no between-fold "
-                "spread in their cumulative impacts (np.nanstd(fold_means) is "
-                "not positive). Use more folds or a longer pre-intervention "
-                "span so the placebo windows differ."
-            )
-
-        scale = self.prior_scale
-        coords = {"fold": np.arange(n_folds)}
-
-        with pm.Model(coords=coords) as model:
-            observed_fold_means = pm.Data(
-                "observed_fold_means", fold_means, dims="fold"
-            )
-            observed_fold_sd = pm.Data("observed_fold_sd", fold_sds, dims="fold")
-
-            mu_status_quo = pm.Normal(
-                "mu_status_quo",
-                mu=prior_mu_center,
-                sigma=5.0 * scale * prior_mu_scale,
-            )
-            tau_status_quo = pm.HalfNormal(
-                "tau_status_quo",
-                sigma=2.0 * scale * prior_mu_scale,
-            )
-
-            fold_z = pm.Normal("fold_z", mu=0.0, sigma=1.0, dims="fold")
-            fold_true_effect = pm.Deterministic(
-                "fold_true_effect",
-                mu_status_quo + tau_status_quo * fold_z,
-                dims="fold",
-            )
-
-            pm.Normal(
-                "likelihood_fold_means",
-                mu=fold_true_effect,
-                sigma=observed_fold_sd,
-                observed=observed_fold_means,
-                dims="fold",
-            )
-
-            sample_kwargs = dict(self.sample_kwargs)
-            if "random_seed" not in sample_kwargs and self.random_seed is not None:
-                sample_kwargs["random_seed"] = self.random_seed
-            idata = pm.sample(**sample_kwargs)
-
-        with model:
-            model.add_coords({"new_period": np.arange(1)})
-            pm.Normal(
-                "theta_new",
-                mu=mu_status_quo,
-                sigma=tau_status_quo,
-                dims="new_period",
-            )
-            posterior_predictive_seed = self.random_seed
-            if posterior_predictive_seed is None:
-                posterior_predictive_seed = sample_kwargs.get("random_seed")
-            posterior_predictive_kwargs: dict[str, Any] = {"var_names": ["theta_new"]}
-            if posterior_predictive_seed is not None:
-                posterior_predictive_kwargs["random_seed"] = posterior_predictive_seed
-            pp = pm.sample_posterior_predictive(idata, **posterior_predictive_kwargs)
-
-        theta_new_samples = (
-            pp["posterior_predictive"]["theta_new"]
-            .stack(sample=("chain", "draw"))
-            .values.squeeze()
+        return _fit_learned_null(
+            fold_means,
+            fold_sds,
+            prior_scale=self.prior_scale,
+            sample_kwargs=dict(self.sample_kwargs),
+            random_seed=self.random_seed,
         )
-
-        return idata, theta_new_samples
 
     @staticmethod
     def bayesian_rope_decision(
@@ -1616,16 +1628,23 @@ class PlaceboInTime:
         return [record.skipped_metadata() for record in skipped]
 
     def _warn_skipped_folds(self, records: list[_FoldRecord]) -> None:
-        """Explain training and selection shortfalls from recorded outcomes."""
+        """Explain training, calendar and selection shortfalls from recorded outcomes."""
         insufficient_pre_period_folds = [
             record for record in records if record.reason == "insufficient_pre_period"
+        ]
+        calendar_mismatch_folds = [
+            record for record in records if record.reason == _CALENDAR_MISMATCH_REASON
         ]
         random_selection_shortfall_folds = [
             record
             for record in records
             if record.reason == "insufficient_feasible_random_folds"
         ]
-        if insufficient_pre_period_folds or random_selection_shortfall_folds:
+        if (
+            insufficient_pre_period_folds
+            or calendar_mismatch_folds
+            or random_selection_shortfall_folds
+        ):
             warning_parts: list[str] = []
             if insufficient_pre_period_folds:
                 warning_parts.append(
@@ -1636,18 +1655,46 @@ class PlaceboInTime:
                         else "pre-treatment history shorter than one full intervention window"
                     )
                 )
+            if calendar_mismatch_folds:
+                warning_parts.append(
+                    f"{len(calendar_mismatch_folds)} fold(s) had a comparison "
+                    "window that does not match the complete "
+                    f"comparison_frequency={self.comparison_frequency!r} grid"
+                )
             if random_selection_shortfall_folds:
                 warning_parts.append(
                     f"random selection yielded only "
                     f"{sum(record.plan.start is not None for record in records)} of {self.n_folds} requested "
-                    "feasible fold(s) after eligibility and geometry constraints"
+                    "feasible fold(s) after "
+                    + (
+                        "eligibility and geometry constraints"
+                        if self.comparison_frequency is None
+                        else "eligibility, geometry and comparison_frequency="
+                        f"{self.comparison_frequency!r} grid constraints"
+                    )
                 )
+            calendar_advice = (
+                ". Check that comparison_frequency matches the data index "
+                "frequency with no missing dates"
+                if calendar_mismatch_folds
+                or (
+                    random_selection_shortfall_folds
+                    and self.comparison_frequency is not None
+                )
+                else ""
+            )
+            metadata_note = (
+                "the observed and required pre-period rows"
+                if insufficient_pre_period_folds
+                else "each skipped fold and its reason"
+            )
             warnings.warn(
                 "PlaceboInTime skipped folds because "
                 + "; ".join(warning_parts)
                 + ". Use fewer folds or an experiment_factory tailored to "
-                "the eligible fold data; skipped_folds metadata records the "
-                "observed and required pre-period rows.",
+                "the eligible fold data"
+                + calendar_advice
+                + f"; skipped_folds metadata records {metadata_note}.",
                 stacklevel=3,
             )
 
@@ -1872,7 +1919,7 @@ class PlaceboInTime:
 
         Returns
         -------
-        matplotlib.figure.Figure
+        :class:`~matplotlib.figure.Figure`
             Shared-axis comparison with a zero reference and failed-fold annotations.
         """
         if not results:
@@ -1984,7 +2031,7 @@ class PlaceboInTime:
 
         Returns
         -------
-        matplotlib.figure.Figure
+        :class:`~matplotlib.figure.Figure`
             The drawn composition.  When the run produced no null model, a
             single annotated panel is returned instead and a warning is
             emitted.
