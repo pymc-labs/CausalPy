@@ -500,10 +500,8 @@ def generate_geolift_data(seed: int | None = None) -> pd.DataFrame:
     guarantee a negative correlation with the treated unit: the sign depends
     on the factor draws and the seed. Denmark is a Dirichlet-weighted
     combination of the positively loaded countries only, so those donors
-    reconstruct it well. A contrarian country may be negatively correlated
-    with Denmark or only weakly positively correlated. The public example
-    uses seed 8927, under which only Greece is negatively correlated with
-    Denmark.
+    reconstruct it well. The public example uses seed 8927, under which
+    only Greece is negatively correlated with Denmark.
 
     This mirrors the latent factor DGP used to motivate synthetic control
     methods in Abadie (2010, 2021).
