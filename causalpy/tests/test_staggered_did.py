@@ -25,7 +25,10 @@ from matplotlib import pyplot as plt
 from sklearn.linear_model import LinearRegression
 
 import causalpy as cp
-from causalpy.checks.pre_treatment_placebo import PreTreatmentPlaceboCheck
+from causalpy.checks.pre_treatment_placebo import (
+    PreTreatmentPlaceboCheck,
+    _named_event_time,
+)
 from causalpy.data.simulate_data import generate_staggered_did_data
 from causalpy.pipeline import PipelineContext
 
@@ -2917,3 +2920,80 @@ def test_placebo_sentence_names_fractional_lag():
     assert "-0.5" in text
     assert "event times -1, 0" not in text
     assert "event times 0 " not in text
+
+
+def test_treatment_time_after_last_observation_is_rejected():
+    """A treatment time with no observation at or after it is not a period."""
+    months = pd.date_range("2020-01-01", periods=3, freq="MS")
+    late = pd.Timestamp("2021-06-01")
+    sentinel = pd.Timestamp("2099-01-01")
+    rows = [
+        {
+            "unit": unit,
+            "time": time,
+            "treated": 0,
+            "y": 0.0,
+            "treatment_time": cohort,
+        }
+        for unit, cohort in ((0, late), (1, sentinel))
+        for time in months
+    ]
+    with pytest.raises(cp.custom_exceptions.DataException, match="time.*2021-06-01"):
+        cp.StaggeredDifferenceInDifferences(
+            pd.DataFrame(rows),
+            formula="y ~ 1 + C(unit) + C(time)",
+            unit_variable_name="unit",
+            time_variable_name="time",
+            treated_variable_name="treated",
+            treatment_time_variable_name="treatment_time",
+            never_treated_value=sentinel,
+            model=LinearRegression(),
+        )
+
+
+def test_numeric_calendar_facet_marks_half_period_before_treatment():
+    """An integer calendar axis still draws the boundary half a period early."""
+    df = generate_staggered_did_data(
+        n_units=6,
+        n_time_periods=6,
+        treatment_cohorts={2: 2, 4: 2},
+        seed=1,
+    )
+    result = cp.StaggeredDifferenceInDifferences(
+        df,
+        formula="y ~ 1 + C(unit) + C(time)",
+        unit_variable_name="unit",
+        time_variable_name="time",
+        treated_variable_name="treated",
+        model=LinearRegression(),
+    ).fit()
+    fig, axes = result.plot_group_time(
+        layout="facet", x_axis="calendar_time", show=False
+    )
+    for ax, cohort in zip(axes, result.cohorts, strict=True):
+        boundaries = [
+            float(line.get_xdata()[0])
+            for line in ax.get_lines()
+            if len(line.get_xdata())
+            and np.allclose(line.get_xdata(), line.get_xdata()[0])
+        ]
+        assert cohort - 0.5 in boundaries
+    plt.close(fig)
+
+
+def test_calendar_period_returns_none_when_the_lag_is_not_a_period():
+    """Datetime period lookup refuses a missing, off-index, or fractional lag."""
+    result = _fit_month_panel(_month_start_effect_panel(pd.Timestamp("2020-05-01")))
+    cohort = result.cohorts[0]
+    assert result._calendar_period(cohort, 0.0) == cohort
+    assert result._calendar_period(pd.Timestamp("2099-01-01"), 0.0) is None
+    assert result._calendar_period(cohort, 0.5) is None
+    result._cohort_origin_time = lambda _cohort: pd.Timestamp("1990-01-01")
+    assert result._calendar_period(cohort, 0.0) is None
+
+
+def test_named_event_time_unwraps_numpy_scalar():
+    """A numpy lag becomes a Python number so prose does not keep the wrapper."""
+    named = _named_event_time(np.float64(-0.5))
+    assert named == -0.5
+    assert type(named) is float
