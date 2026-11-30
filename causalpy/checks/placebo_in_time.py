@@ -763,6 +763,14 @@ class PlaceboInTime:
             # The other checks re-fit from the caller's original data and do
             # need it, so this is dropped here rather than at the source.
             kw.pop("time_column", None)
+            # Fold data is ``index < plan.end``. The original absolute
+            # ``treatment_end_time`` is past that slice, so replaying it makes
+            # ``input_validation`` reject every fold. A placebo fold is a
+            # two-period ITS on the truncated pre-treatment slice; the check
+            # sums all of ``impact_post`` and does not need the three-period
+            # split. Do not shift the end onto ``plan.end``: that timestamp is
+            # still outside the slice.
+            kw.pop("treatment_end_time", None)
             if model_template is not None:
                 kw["model"] = self._clone_model_for_fold(
                     model_template, fold_random_seed
