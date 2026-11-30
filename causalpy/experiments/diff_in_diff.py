@@ -641,13 +641,17 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                 label="counterfactual",
             )
 
-        # The labeled arrow is the interaction contrast only when there is a
-        # single post period (the classic 2x2 case, where obs_ind=1 is that
-        # post row). With more than one post period, obs_ind=1 is not that
-        # contrast, so omit the arrow. causal_impact stays the coefficient.
+        # The labeled arrow is the interaction contrast only for one post
+        # period. Match the treated prediction at that post time: obs_ind
+        # follows time order, so a fixed index is not the post row. With
+        # more than one post period, omit the arrow. causal_impact stays
+        # the coefficient.
         if len(x_pred_counterfactual) == 1:
+            post_time = x_pred_counterfactual[self.time_variable_name].iloc[0]
+            treated_at_post = x_pred_treatment[self.time_variable_name].eq(post_time)
+            post_position = int(np.flatnonzero(treated_at_post.to_numpy())[0])
             y_pred_treatment_scalar = _as_scalar(
-                y_pred_treatment.isel(obs_ind=1).mean().data
+                y_pred_treatment.isel(obs_ind=post_position).mean().data
             )
             y_pred_counterfactual_scalar = _as_scalar(y_pred_counterfactual.mean().data)
             if with_uncertainty:
