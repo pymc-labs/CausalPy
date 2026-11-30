@@ -494,12 +494,16 @@ def generate_geolift_data(seed: int | None = None) -> pd.DataFrame:
 
     Each unit's time series is a linear combination of K=3 shared seasonal
     factors (GP draws) with unit-specific loadings, plus observation noise.
-    Most countries share positive loadings and are therefore positively
-    correlated, while 2 "contrarian" countries carry a negative loading on
-    one factor, making them negatively correlated with the majority. The
-    treated unit (Denmark) is a Dirichlet-weighted combination of the
-    positively-loaded countries only, so it is well-reconstructed by good
-    donors but poorly correlated with the contrarian ones.
+    Most countries share positive loadings on all factors and are therefore
+    positively correlated with each other. Two contrarian countries (Greece
+    and Hungary) include negative loadings. A negative loading does not
+    guarantee a negative correlation with the treated unit: the sign depends
+    on the factor draws and the seed. Denmark is a Dirichlet-weighted
+    combination of the positively loaded countries only, so those donors
+    reconstruct it well. A contrarian country may be negatively correlated
+    with Denmark or only weakly positively correlated. The public example
+    uses seed 8927, under which only Greece is negatively correlated with
+    Denmark.
 
     This mirrors the latent factor DGP used to motivate synthetic control
     methods in Abadie (2010, 2021).
