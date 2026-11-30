@@ -15,6 +15,7 @@
 Tests for reporting utilities.
 """
 
+from datetime import UTC
 from types import SimpleNamespace
 
 import numpy as np
@@ -1793,6 +1794,63 @@ def test_extract_window_does_not_truncate_float_bounds():
     pd.testing.assert_index_equal(open_stop, pd.Index([-0.25, 0.0, 0.5]))
     _, open_start = _extract_window(impact, index, slice(None, 6))
     pd.testing.assert_index_equal(open_start, pd.Index([0, 1, 2, 3, 4, 5]))
+
+
+def test_extract_window_aligns_bounds_with_index_timezone():
+    """Aware indexes accept date strings as wall times instead of raising.
+
+    ``pd.Timestamp`` on a date string is naive, and comparing it with a
+    timezone-aware index raises ``TypeError``. The same wall times must be
+    selected. An aware bound in another zone is that instant in the index
+    zone, not its clock time. A naive index still accepts date strings.
+    """
+
+    import xarray as xr
+
+    from causalpy.reporting import _extract_window
+
+    index = pd.date_range("2020-01-01", periods=40, freq="D", tz="America/New_York")
+    impact = xr.DataArray(
+        np.arange(len(index)), dims=["obs_ind"], coords={"obs_ind": index}
+    )
+    expected = pd.date_range(
+        "2020-01-15", "2020-01-20", freq="D", tz="America/New_York"
+    )
+
+    _, string_coords = _extract_window(impact, index, ("2020-01-15", "2020-01-20"))
+    pd.testing.assert_index_equal(string_coords, expected)
+    _, naive_timestamp_coords = _extract_window(
+        impact,
+        index,
+        (pd.Timestamp("2020-01-15"), pd.Timestamp("2020-01-20")),
+    )
+    pd.testing.assert_index_equal(naive_timestamp_coords, expected)
+    # 05:00 UTC is midnight in New York in January. Treating that clock time
+    # as a New York wall time would drop 2020-01-15.
+    _, converted_coords = _extract_window(
+        impact,
+        index,
+        (
+            pd.Timestamp("2020-01-15 05:00", tz=UTC),
+            pd.Timestamp("2020-01-20 05:00", tz=UTC),
+        ),
+    )
+    pd.testing.assert_index_equal(converted_coords, expected)
+    _, slice_coords = _extract_window(impact, index, slice("2020-01-15", "2020-01-20"))
+    pd.testing.assert_index_equal(slice_coords, expected)
+    _, post_coords = _extract_window(impact, index, "post")
+    pd.testing.assert_index_equal(post_coords, index)
+
+    naive_index = pd.date_range("2020-01-01", periods=40, freq="D")
+    naive_impact = xr.DataArray(
+        np.arange(len(naive_index)), dims=["obs_ind"], coords={"obs_ind": naive_index}
+    )
+    _, naive_coords = _extract_window(
+        naive_impact, naive_index, ("2020-01-15", "2020-01-20")
+    )
+    pd.testing.assert_index_equal(
+        naive_coords, pd.date_range("2020-01-15", "2020-01-20", freq="D")
+    )
 
 
 def test_datetime_window_rejects_mixed_positional_and_label_bounds():
