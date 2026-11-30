@@ -127,3 +127,85 @@ def test_mu_is_conditional_expectation_not_observation_noise():
     assert forecast_mu.std("draw").max() < 1e-8
     assert forecast_y.std("draw").max() > 1e-2
     assert not np.allclose(forecast_mu.values, forecast_y.values)
+
+
+def test_kalman_mean_accepts_a_static_design():
+    """A design without a time axis still projects onto each smoothed state."""
+    design = np.array([[[[1.0, 0.0]]]])
+    state = np.array([[[[2.0, 3.0], [4.0, 5.0]]]])
+    intercept = np.array([[[[0.5]]]])
+    result = _kalman_mean(design, state, intercept)
+    np.testing.assert_allclose(result, np.array([[[[2.5], [4.5]]]]))
+
+
+def test_insample_mean_requires_an_initialized_state_space_model():
+    """The Kalman mean is unavailable until the structural model exists."""
+    model = cp.pymc_models.StateSpaceTimeSeries(
+        level_order=1, seasonal_length=7, mode="FAST_COMPILE"
+    )
+    with pytest.raises(RuntimeError, match="State space model not initialized"):
+        model._insample_observation_mean()
+
+
+def test_insample_mean_keeps_a_time_indexed_intercept():
+    """Do not re-expand an observation intercept that already has a time axis."""
+    time = pd.date_range("2020-01-01", periods=3, freq="D")
+    design = xr.DataArray(
+        np.array([[[[[1.0, 0.0]], [[0.0, 1.0]], [[1.0, 1.0]]]]]),
+        dims=("chain", "draw", "time", "observed_state", "state"),
+        coords={"time": time},
+    )
+    intercept = xr.DataArray(
+        np.array([[[[0.5], [1.5], [2.5]]]]),
+        dims=("chain", "draw", "time", "observed_state"),
+        coords={"time": time},
+    )
+    state = xr.DataArray(
+        np.array([[[[2.0, 3.0], [4.0, 5.0], [6.0, 7.0]]]]),
+        dims=("chain", "draw", "time", "state"),
+        coords={"time": time},
+    )
+
+    class _Matrices:
+        def sample_statespace_matrices(
+            self, idata, matrix_names=None, progressbar=False
+        ):
+            return xr.DataTree.from_dict(
+                {"posterior_predictive": xr.Dataset({"Z": design, "d": intercept})}
+            )
+
+        def sample_filter_outputs(
+            self, idata, filter_output_names=None, progressbar=False
+        ):
+            return xr.DataTree.from_dict(
+                {"posterior_predictive": xr.Dataset({"smoothed_states": state})}
+            )
+
+    model = cp.pymc_models.StateSpaceTimeSeries(
+        level_order=1, seasonal_length=7, mode="FAST_COMPILE"
+    )
+    model.ss_mod = _Matrices()
+    mu = model._insample_observation_mean()
+    np.testing.assert_allclose(
+        mu.isel(treated_units=0).values, np.array([[[2.5, 6.5, 15.5]]])
+    )
+
+
+def test_forecast_rejects_an_array_scenario_for_several_exogenous_series():
+    """An array scenario is unambiguous only when one exogenous series was fit."""
+    combined = (
+        st.LevelTrend(order=1)
+        + st.FrequencySeasonality(season_length=7, name="freq")
+        + st.Regression(name="other", state_names=["z"], innovations=False)
+        + st.Regression(name="exog", state_names=["x1"], innovations=False)
+    )
+    model = cp.pymc_models.StateSpaceTimeSeries(
+        level_order=1, seasonal_length=7, mode="FAST_COMPILE"
+    )
+    model.ss_mod = combined.build(mode="FAST_COMPILE")
+    dates = pd.date_range("2020-01-01", periods=4, freq="D")
+    idata = xr.DataTree()
+    idata["observed_data"] = xr.Dataset(coords={"time": dates})
+    model.idata = idata
+    with pytest.raises(ValueError, match="more than one exogenous"):
+        model._forecast(start=dates[-1], periods=2, scenario=np.ones((2, 1)))
