@@ -39,7 +39,11 @@ from causalpy.plot_utils import (
 )
 from causalpy.pymc_models import LinearRegression, PyMCModel
 from causalpy.reporting import EffectSummary
-from causalpy.transforms import ramp, step  # noqa: F401
+from causalpy.transforms import (  # noqa: F401
+    _threshold_in_column_timezone,
+    ramp,
+    step,
+)
 
 from .base import BaseExperiment
 
@@ -298,14 +302,15 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
 
             if is_datetime:
                 try:
-                    value: int | float | pd.Timestamp = pd.to_datetime(
-                        raw_threshold, errors="raise"
-                    )
+                    parsed = pd.to_datetime(raw_threshold, errors="raise")
                 except (TypeError, ValueError) as exc:
                     raise FormulaException(
                         f"Invalid datetime threshold '{term['raw_threshold']}' for "
                         f"time variable '{time_col}'."
                     ) from exc
+                value = _threshold_in_column_timezone(
+                    parsed, self._time_column_timezone_origin(time_values, time_col)
+                )
             else:
                 try:
                     if re.fullmatch(r"[-+]?\d+", raw_threshold):
@@ -401,6 +406,42 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         )
         self._assign_bundle(group, bundle)
 
+    def _time_column_timezone_origin(
+        self, time_values: pd.Series, time_col: str
+    ) -> pd.Timestamp:
+        """First non-null time, the origin used to place a threshold in that zone."""
+        present = time_values.dropna()
+        if present.empty:
+            raise FormulaException(
+                f"Time variable '{time_col}' has no non-null values, so a datetime "
+                "threshold cannot be placed in the column's timezone."
+            )
+        return pd.Timestamp(present.iloc[0])
+
+    def _index_post_window_on_time_column(self) -> None:
+        """Window the post period on the formula time column, not the row index.
+
+        ``datapost`` is masked by that column but otherwise keeps the caller's
+        index. A RangeIndex from pandas, or the one ``to_pandas`` assigns to
+        Polars and PyArrow, is then one step off the model's clock, and a date
+        window cannot be compared with it. Unique times become the post index
+        that ``effect_summary`` and the post ``obs_ind`` coordinates already
+        read. An index that already equals the time column is left alone.
+        """
+        time_values = self.data[self.time_col]
+        if time_values.duplicated().any():
+            raise FormulaException(
+                f"Time variable '{self.time_col}' has duplicate values. PiecewiseITS "
+                "windows effects on that column, so each time must be unique."
+            )
+        if self.datapost.empty:
+            return
+        time_index = pd.Index(self.datapost[self.time_col])
+        if self.datapost.index.equals(time_index):
+            return
+        self.datapost.index = time_index
+        self.datapost.index.name = "obs_ind"
+
     def _earliest_interruption_time(self) -> int | float | pd.Timestamp:
         """Return the earliest interruption, independent of formula order."""
         return min(self.interruption_times)
@@ -415,6 +456,7 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         if not self.interruption_times:
             # No interruptions - all data is "pre-intervention"
             self.datapost = self.data.iloc[0:0]  # Empty DataFrame
+            self.datapost.index.name = "obs_ind"
             return
 
         earliest_interruption = self._earliest_interruption_time()
@@ -425,6 +467,7 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         # Create datapost - the post-intervention data
         self.datapost = self.data[post_mask].copy()
         self.datapost.index.name = "obs_ind"
+        self._index_post_window_on_time_column()
 
     def summary(self, round_to: int | None = None) -> None:
         """Print summary of main results and model coefficients.
