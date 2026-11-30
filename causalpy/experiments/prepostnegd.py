@@ -484,9 +484,9 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
 
         # Plot raw data
         sns.scatterplot(
-            x="pre",
-            y="post",
-            hue="group",
+            x=self.pretreatment_variable_name,
+            y=self.outcome_variable_name,
+            hue=self.group_variable_name,
             alpha=0.5,
             data=self.data,
             legend=True,
@@ -554,9 +554,9 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
 
         # Plot raw data
         sns.scatterplot(
-            x="pre",
-            y="post",
-            hue="group",
+            x=self.pretreatment_variable_name,
+            y=self.outcome_variable_name,
+            hue=self.group_variable_name,
             alpha=0.5,
             data=self.data,
             legend=True,
