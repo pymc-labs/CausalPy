@@ -781,6 +781,43 @@ def test_piecewise_its_repeated_missing_times_are_not_duplicates():
         )
 
 
+def test_piecewise_its_all_missing_datetime_cannot_place_threshold():
+    """A datetime column with no observed times cannot locate a threshold."""
+    df = pd.DataFrame({"date": pd.Series([pd.NaT, pd.NaT]), "y": [0.0, 1.0]})
+    with pytest.raises(FormulaException, match="no non-null values"):
+        cp.PiecewiseITS(
+            df,
+            formula="y ~ 1 + step(date, '2020-01-15')",
+            model=LinearRegression(),
+        )
+
+
+def test_piecewise_its_empty_post_window_still_constructs():
+    """An interruption after every observed time leaves an empty post window."""
+    df = pd.DataFrame({"t": [1, 2, 3], "y": [0.0, 1.0, 2.0]})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(t, 10)",
+        model=LinearRegression(),
+    )
+    assert result.datapost.empty
+    assert result.datapost.index.name == "obs_ind"
+
+
+def test_piecewise_its_names_index_when_no_interruptions_remain():
+    """The empty-interruption branch still names the post index."""
+    df = pd.DataFrame({"t": [0, 1], "y": [0.0, 1.0]})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(t, 1)",
+        model=LinearRegression(),
+    )
+    result.interruption_times = []
+    result._create_post_intervention_attributes()
+    assert result.datapost.empty
+    assert result.datapost.index.name == "obs_ind"
+
+
 def test_effect_summary_unchanged_when_time_column_is_the_index():
     """A time column that already equals the index keeps that index."""
     t = np.arange(40)
