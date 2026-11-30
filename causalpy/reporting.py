@@ -536,7 +536,10 @@ def _pre_treatment_placebo_sentence(
     A mean of zero is not evidence of parallel trends. Rows without a usable
     standard error or a stored interval that decides ``alpha`` stay untested.
     """
-    from causalpy.checks.pre_treatment_placebo import _row_judgment
+    from causalpy.checks.pre_treatment_placebo import (
+        _named_event_time,
+        _row_judgment,
+    )
 
     usable = pre_treatment[np.isfinite(pre_treatment["att"].to_numpy(dtype=float))]
     if usable.empty:
@@ -554,10 +557,12 @@ def _pre_treatment_placebo_sentence(
     )
     tested_at_threshold = [tested for _status, tested in judgments]
     event_times = [
-        int(value) for value in usable.iloc[np.flatnonzero(differs)]["event_time"]
+        _named_event_time(value)
+        for value in usable.iloc[np.flatnonzero(differs)]["event_time"]
     ]
     untested_times = [
-        int(value) for value in usable.iloc[np.flatnonzero(untested)]["event_time"]
+        _named_event_time(value)
+        for value in usable.iloc[np.flatnonzero(untested)]["event_time"]
     ]
     if event_times:
         listed = ", ".join(str(value) for value in event_times)

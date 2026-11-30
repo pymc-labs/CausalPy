@@ -41,6 +41,14 @@ from causalpy.reporting import EffectSummary
 from .base import BaseExperiment
 
 
+def _uses_period_index(time: pd.Series) -> bool:
+    """Datetime and timedelta grids are period indexes, not numeric lags."""
+    return bool(
+        pd.api.types.is_datetime64_any_dtype(time)
+        or pd.api.types.is_timedelta64_dtype(time)
+    )
+
+
 def _event_time_table_key(value: Any) -> int | float:
     """Keep a real lag. Cast only a lag that is already an integer."""
     number = float(value)
@@ -354,21 +362,22 @@ class StaggeredDifferenceInDifferences(
     def _compute_event_times(self) -> None:
         """Compute event time for each observation.
 
-        Numeric period indexes stay ``time - G``. A datetime time column is
-        mapped to the ordered unique calendar times before that subtraction, so
-        a month is one period and a timedelta is never cast to float. Lags in
-        ``(-1, 0)`` stay fractional; only an already-integral lag is an int.
+        Numeric period indexes stay ``time - G``. A datetime or timedelta time
+        column is mapped to the ordered unique observation times before
+        subtraction, so a month is one period and a timedelta is never cast to
+        float. A treatment time that is not itself an observation uses the
+        first observation at or after it as its origin, and does not become
+        its own period. Lags in ``(-1, 0)`` stay fractional; only an
+        already-integral lag is an int.
         """
         time = self.data[self.time_variable_name]
         cohort = self.data["G"]
-        if pd.api.types.is_datetime64_any_dtype(time):
-            treated_times = cohort[cohort != self.never_treated_value]
-            ordered = pd.Index(
-                pd.concat([time, treated_times], ignore_index=True).unique()
-            ).sort_values()
-            self._calendar_period_index = ordered
+        if _uses_period_index(time):
+            self._calendar_period_index = pd.Index(time.unique()).sort_values()
+            self._reject_treatment_times_after_the_panel(cohort)
+            origin = cohort.map(self._cohort_origin_time)
             event_time = pd.Series(
-                self._period_codes(time) - self._period_codes(cohort),
+                self._period_codes(time) - self._period_codes(origin),
                 index=self.data.index,
             )
         else:
@@ -380,18 +389,51 @@ class StaggeredDifferenceInDifferences(
             cohort != self.never_treated_value, np.nan
         )
 
+    def _reject_treatment_times_after_the_panel(self, cohort: pd.Series) -> None:
+        """Reject a treatment time with no observation at or after it."""
+        treated = cohort[cohort != self.never_treated_value].drop_duplicates()
+        missing = [
+            value for value in treated if pd.isna(self._cohort_origin_time(value))
+        ]
+        if not missing:
+            return
+        listed = ", ".join(str(value) for value in missing)
+        raise DataException(
+            f"Time column '{self.time_variable_name}' has no observation at or "
+            f"after treatment time(s) {listed}, so event time cannot be "
+            "measured in periods."
+        )
+
+    def _cohort_origin_time(self, cohort: Any) -> Any:
+        """First observation time at or after ``cohort``.
+
+        Never-treated sentinels and treatment times past the panel return a
+        missing value. An on-grid treatment time is its own origin.
+        """
+        if cohort == self.never_treated_value or pd.isna(cohort):
+            return pd.NaT
+        ordered = self._calendar_period_index
+        assert ordered is not None
+        at_or_after = ordered[ordered >= cohort]
+        if len(at_or_after) == 0:
+            return pd.NaT
+        return at_or_after[0]
+
     def _period_codes(self, values: pd.Series) -> np.ndarray:
-        """Period index of calendar times. Unknown values, including a sentinel, are NaN."""
+        """Period index of observation times. Unknown values, including a sentinel, are NaN."""
         ordered = self._calendar_period_index
         assert ordered is not None
         codes = pd.Series(np.arange(len(ordered), dtype=float), index=ordered)
         return values.map(codes).to_numpy(dtype=float)
 
     def _calendar_period(self, cohort: Any, event_time: float) -> Any:
-        """Calendar time ``cohort + lag``, in period steps when time is datetime."""
+        """Calendar time at the snapped origin plus ``event_time`` periods."""
         if self._calendar_period_index is None:
             return cohort + event_time
-        origin = self._period_codes(pd.Series([cohort]))[0]
+        origin_time = self._cohort_origin_time(cohort)
+        if pd.isna(origin_time):
+            return None
+        origin = self._period_codes(pd.Series([origin_time]))[0]
         if not np.isfinite(origin):
             return None
         target = float(origin) + float(event_time)
@@ -1471,7 +1513,7 @@ class StaggeredDifferenceInDifferences(
             y_label = f"{y_label} / placebo"
 
         if x_axis == "event_time":
-            att_gt["event_time"] = att_gt["time"] - att_gt["cohort"]
+            att_gt = self._attach_stored_event_time(att_gt)
             return (
                 att_gt,
                 "event_time",
@@ -1606,9 +1648,17 @@ class StaggeredDifferenceInDifferences(
         ax.axhline(y=0, color="black", linestyle="--", linewidth=1, alpha=0.7)
         if x_axis == "event_time":
             ax.axvline(x=-0.5, color="red", linestyle="-", linewidth=1, alpha=0.5)
-        elif cohort is not None:
+        elif cohort is not None and pd.api.types.is_number(treatment_time):
             ax.axvline(
                 x=treatment_time - 0.5,
+                color="red",
+                linestyle="-",
+                linewidth=1,
+                alpha=0.5,
+            )
+        elif cohort is not None:
+            ax.axvline(
+                x=treatment_time,
                 color="red",
                 linestyle="-",
                 linewidth=1,
@@ -1633,6 +1683,20 @@ class StaggeredDifferenceInDifferences(
         if layout == "facet" and sharex and axis_index < n_axes - 1:
             return ""
         return x_label
+
+    def _attach_stored_event_time(self, att_gt: pd.DataFrame) -> pd.DataFrame:
+        """Use the period lag already stored on each cohort-time cell."""
+        lags = (
+            self.data.groupby(["G", self.time_variable_name], observed=True)[
+                "event_time"
+            ]
+            .first()
+            .rename_axis(["cohort", "time"])
+            .reset_index()
+        )
+        return att_gt.drop(columns=["event_time"], errors="ignore").merge(
+            lags, on=["cohort", "time"], how="left"
+        )
 
     def _plot_group_time_segment(
         self,

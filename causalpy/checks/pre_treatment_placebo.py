@@ -30,6 +30,13 @@ from causalpy.experiments.staggered_did import StaggeredDifferenceInDifferences
 from causalpy.pipeline import PipelineContext
 
 
+def _named_event_time(value: object) -> object:
+    """Return the lag stored on the row, without truncating it to an int."""
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
 class PreTreatmentPlaceboCheck:
     """Check that each pre-treatment event-study estimate is near zero.
 
@@ -129,10 +136,12 @@ class PreTreatmentPlaceboCheck:
         )
         tested_at_threshold = [tested for _status, tested in judgments]
         event_times = [
-            int(value) for value in usable.iloc[np.flatnonzero(differs)]["event_time"]
+            _named_event_time(value)
+            for value in usable.iloc[np.flatnonzero(differs)]["event_time"]
         ]
         untested_times = [
-            int(value) for value in usable.iloc[np.flatnonzero(untested)]["event_time"]
+            _named_event_time(value)
+            for value in usable.iloc[np.flatnonzero(untested)]["event_time"]
         ]
         mean_pre_att = float(usable["att"].mean())
         max_abs_pre_att = float(usable["att"].abs().max())
