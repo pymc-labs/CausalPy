@@ -3661,7 +3661,7 @@ class StateSpaceTimeSeries(PyMCModel):
         self,
         start: pd.Timestamp,
         periods: int,
-        scenario: np.ndarray | None = None,
+        scenario: np.ndarray | dict[str, np.ndarray | None] | None = None,
     ) -> xr.Dataset:
         """Forecast future values and their conditional means.
 
