@@ -65,6 +65,22 @@ class _KeptRowNAAction(NAAction):
         )
 
 
+def _group_means_vanished(
+    frame: pd.DataFrame,
+    data: pd.DataFrame,
+    columns: list[int],
+    group_vars: list[str],
+    tolerance: np.ndarray,
+) -> bool:
+    """Whether each transformed column's group means are within tolerance."""
+    for group_var in group_vars:
+        means = frame.groupby(data[group_var], observed=True)[columns].transform("mean")
+        max_abs = np.max(np.abs(means.to_numpy(dtype=float)), axis=0)
+        if np.any(max_abs > tolerance):
+            return False
+    return True
+
+
 class PanelRegression(BaseExperiment[ResultBundle]):
     """Panel regression with fixed effects estimation.
 
@@ -138,17 +154,12 @@ class PanelRegression(BaseExperiment[ResultBundle]):
     **Balanced vs unbalanced panels**: A panel is *balanced* when every unit
     is observed in every time period; otherwise it is *unbalanced* (e.g. unit
     entry/exit, missing waves). When both unit and time fixed effects are
-    requested with ``fe_method="demeaned"``, sequential demeaning of the
-    constructed formula columns (first by unit, then by time) is algebraically
-    equivalent to the standard two-way within transformation only for balanced
-    panels. The interaction ``treatment:x`` is the within transform of the
-    product, not the product of the within-transformed factors. For unbalanced
-    panels, iterative alternating demeaning would be needed for exact
-    convergence; the single-pass approximation used here may introduce small
-    biases. Unbalanced panels are common in practice (e.g. firm or worker
-    panels with attrition); for heavily unbalanced data, consider checking
-    sensitivity or using dedicated FE packages that implement iterative
-    two-way demeaning (e.g. reghdfe, pyfixest).
+    requested with ``fe_method="demeaned"``, the constructed formula columns
+    are demeaned by alternating unit and time means until that transform is
+    the two-way within residual. A balanced panel reaches that residual in
+    one sweep, matching the one-pass transform. The interaction
+    ``treatment:x`` is the within transform of the product, not the product
+    of the within-transformed factors.
 
     **Lazy lifecycle**
 
@@ -342,8 +353,10 @@ class PanelRegression(BaseExperiment[ResultBundle]):
 
         For ``fe_method="demeaned"`` the formula is evaluated on the raw
         columns, then the outcome and each constructed regressor — except the
-        intercept — are sequentially demeaned. That is the within transform of
-        the formula. Demeaning the raw columns first would make ``treatment:x``
+        intercept — are demeaned by the requested groups. Unit effects alone
+        take one pass. Unit and time effects repeat that sweep until it is
+        the two-way within residual. That is the within transform of the
+        formula. Demeaning the raw columns first would make ``treatment:x``
         the product of demeaned factors, which is not the dummy-variable
         within estimator of the same formula.
 
@@ -371,8 +384,6 @@ class PanelRegression(BaseExperiment[ResultBundle]):
         if self.fe_method == "demeaned":
             group_vars = [self.unit_fe_variable]
             if self.time_fe_variable:
-                # TODO: Use iterative alternating demeaning for unbalanced panels
-                # (single-pass is exact only for balanced; see docstring Notes).
                 group_vars.append(self.time_fe_variable)
             for group_var in group_vars:
                 self._record_original_group_means(group_var)
@@ -506,9 +517,10 @@ class PanelRegression(BaseExperiment[ResultBundle]):
     ) -> np.ndarray:
         """Demean columns by each group variable in order.
 
-        For a balanced panel, demeaning by unit and then by time is the
-        two-way within transformation. For an unbalanced panel the same
-        single pass is only an approximation.
+        One grouping variable is the within transform, including on an
+        unbalanced panel. Two grouping variables repeat that sweep until the
+        transformed columns have no group mean left. That residual is the
+        two-way within transform, and a balanced panel reaches it in one sweep.
         """
         values = np.asarray(values, dtype=float)
         squeeze = values.ndim == 1
@@ -520,13 +532,27 @@ class PanelRegression(BaseExperiment[ResultBundle]):
         columns = [
             column for column, use in zip(frame.columns, keep, strict=True) if use
         ]
-        for group_var in group_vars:
-            if not columns:
-                break
-            means = frame.groupby(data[group_var], observed=True)[columns].transform(
-                "mean"
-            )
-            frame[columns] = frame[columns] - means
+        if columns and group_vars:
+            alternating = len(group_vars) > 1
+            sweeps = 1000 if alternating else 1
+            origin = np.maximum(np.max(np.abs(values[:, keep]), axis=0), 1.0)
+            float_floor = 32 * np.finfo(np.float64).eps * origin
+            tolerance = np.maximum(1e-12, float_floor)
+            for _ in range(sweeps):
+                for group_var in group_vars:
+                    means = frame.groupby(data[group_var], observed=True)[
+                        columns
+                    ].transform("mean")
+                    frame[columns] = frame[columns] - means
+                if not alternating or _group_means_vanished(
+                    frame, data, columns, group_vars, tolerance
+                ):
+                    break
+            else:
+                raise ValueError(
+                    "Two-way demeaning did not reach the within transform after "
+                    f"{sweeps} sweeps. The incomplete transform is not returned."
+                )
         transformed = frame.to_numpy(dtype=float)
         if squeeze:
             return transformed.reshape(-1)

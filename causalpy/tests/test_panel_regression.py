@@ -1181,6 +1181,85 @@ def test_demeaned_balanced_panel_matches_dummy_within_transform():
         assert demeaned_one_way[name] == pytest.approx(dummy_one_way_coefs[name])
 
 
+def _one_cell_hole_panel():
+    """3 by 4 panel with one control cell removed and planted effect 4."""
+    rows = []
+    for unit in range(3):
+        for time in range(4):
+            if unit == 1 and time == 0:
+                continue
+            treatment = int(time >= 2 and unit == 0)
+            rows.append(
+                {
+                    "unit": f"u{unit}",
+                    "time": time,
+                    "treatment": treatment,
+                    "x": float((unit + 1) * (time + 1)),
+                    "y": (
+                        3.0 * unit
+                        + float(np.sin(time)) * 2.5
+                        + 4.0 * treatment
+                        + 1.5 * (unit + 1) * (time + 1)
+                        + 2.0 * treatment * (unit + 1) * (time + 1)
+                    ),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _thirty_percent_dropped_panel():
+    """12 by 10 panel with 30% of cells dropped and planted effect 4."""
+    rng = np.random.default_rng(1)
+    rows = []
+    for unit in range(12):
+        unit_effect = float(rng.normal(0, 3))
+        for time in range(10):
+            treatment = int(time >= 5 and unit < 6)
+            rows.append(
+                {
+                    "unit": f"u{unit}",
+                    "time": time,
+                    "treatment": treatment,
+                    "y": unit_effect + float(np.sin(time)) * 2.5 + 4.0 * treatment,
+                }
+            )
+    data = pd.DataFrame(rows)
+    return data.loc[rng.random(len(data)) >= 0.30].reset_index(drop=True)
+
+
+def _assert_matches_dummy_within(data, formula, expected):
+    dummy_formula = formula.replace("1 +", "1 + C(unit) + C(time) +", 1)
+    demeaned = _named_ols_coefs(_fit_panel(data, formula, "demeaned"))
+    dummies = _named_ols_coefs(_fit_panel(data, dummy_formula, "dummies"))
+    for name, value in expected.items():
+        assert demeaned[name] == pytest.approx(value, abs=1e-8)
+        assert dummies[name] == pytest.approx(demeaned[name])
+
+
+def test_demeaned_unbalanced_two_way_matches_dummy_within():
+    """Unbalanced two-way demeaning matches the dummy-variable within coefficient.
+
+    One sweep by unit and then by time is not that coefficient once a cell is
+    missing. A 30% attrition panel and a one-cell hole are both in that class.
+    """
+    hole = _one_cell_hole_panel()
+    assert hole.groupby("unit").size().nunique() > 1
+    _assert_matches_dummy_within(
+        hole,
+        "y ~ 1 + treatment + x + treatment:x",
+        {"treatment": 4.0, "x": 1.5, "treatment:x": 2.0},
+    )
+
+    dropped = _thirty_percent_dropped_panel()
+    assert dropped.groupby("unit").size().nunique() > 1
+    assert dropped.groupby("time").size().nunique() > 1
+    _assert_matches_dummy_within(
+        dropped,
+        "y ~ 1 + treatment",
+        {"treatment": 4.0},
+    )
+
+
 def _panel_with_internal_missing_formula_values():
     """Balanced panel with missing formula values that are not the last row."""
     rows = []
@@ -1228,7 +1307,9 @@ def test_demeaned_missing_formula_rows_match_dummy_retention(formula):
 
     Patsy drops incomplete formula rows before the design matrix is built. The
     within transform has to use those rows, not the full frame index, and must
-    not assume the dropped row is last.
+    not assume the dropped row is last. Those rows are unbalanced, so the
+    transformed columns are the two-way within residual rather than one
+    sequential pass.
     """
     data = _panel_with_internal_missing_formula_values()
     assert int(data.index[-1]) not in {3, 7}
@@ -1263,24 +1344,36 @@ def test_demeaned_missing_formula_rows_match_dummy_retention(formula):
     assert demeaned.design["X"].shape[0] == retained.shape[0]
 
     demeaned_x = np.asarray(demeaned.design["X"], dtype=float)
-    within = _sequential_group_demean(retained, ["treatment", "x"], ["unit", "time"])
-    within["treatment:x"] = retained["treatment"].to_numpy(dtype=float) * retained[
-        "x"
-    ].to_numpy(dtype=float)
-    within["treatment:x"] = _sequential_group_demean(
-        within.assign(
-            unit=retained["unit"].to_numpy(), time=retained["time"].to_numpy()
-        ),
-        ["treatment:x"],
-        ["unit", "time"],
-    )["treatment:x"]
-    for name in ("treatment", "x", "treatment:x"):
+    fe_index = [
+        index
+        for index, label in enumerate(dummies.labels)
+        if label == "Intercept" or label.startswith("C(")
+    ]
+    fe = np.asarray(dummies.design["X"], dtype=float)[:, fe_index]
+
+    def within_residual(values):
+        outcome = np.asarray(values, dtype=float)
+        coef = np.linalg.lstsq(fe, outcome, rcond=None)[0]
+        return outcome - fe @ coef
+
+    np.testing.assert_allclose(
+        np.asarray(demeaned.design["y"], dtype=float).reshape(-1),
+        within_residual(retained["y"]),
+        atol=1e-8,
+    )
+    raw_columns = {
+        "treatment": retained["treatment"].to_numpy(dtype=float),
+        "x": retained["x"].to_numpy(dtype=float),
+        "treatment:x": retained["treatment"].to_numpy(dtype=float)
+        * retained["x"].to_numpy(dtype=float),
+    }
+    for name, raw in raw_columns.items():
         if name not in demeaned.labels:
             continue
         column = demeaned.labels.index(name)
         np.testing.assert_allclose(
             demeaned_x[:, column],
-            within[name].to_numpy(dtype=float),
+            within_residual(raw),
             atol=1e-8,
         )
 
