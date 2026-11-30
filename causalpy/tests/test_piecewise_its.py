@@ -739,6 +739,48 @@ def test_piecewise_its_rejects_duplicate_times():
         )
 
 
+def test_piecewise_its_repeated_missing_times_are_not_duplicates():
+    """Two missing clocks still construct; two identical observed times do not."""
+    frames = (
+        pd.DataFrame(
+            {"t": [1.0, 2.0, np.nan, np.nan, 4.0], "y": [0.0, 1.0, 2.0, 3.0, 4.0]}
+        ),
+        pd.DataFrame(
+            {
+                "t": pd.Series([1, 2, pd.NA, pd.NA, 4], dtype="Int64"),
+                "y": [0.0, 1.0, 2.0, 3.0, 4.0],
+            }
+        ),
+        pd.DataFrame(
+            {
+                "date": [
+                    pd.Timestamp("2020-01-01"),
+                    pd.NaT,
+                    pd.NaT,
+                    pd.Timestamp("2020-01-04"),
+                ],
+                "y": [0.0, 1.0, 2.0, 3.0],
+            }
+        ),
+    )
+    formulas = (
+        "y ~ 1 + step(t, 2)",
+        "y ~ 1 + step(t, 2)",
+        "y ~ 1 + step(date, '2020-01-02')",
+    )
+    for df, formula in zip(frames, formulas, strict=True):
+        result = cp.PiecewiseITS(df, formula=formula, model=LinearRegression())
+        assert result.datapost[result.time_col].notna().all()
+        assert result.datapost[result.time_col].is_unique
+
+    with pytest.raises(FormulaException, match="duplicate observed times"):
+        cp.PiecewiseITS(
+            pd.DataFrame({"week": [1, 2, 2, 3], "y": [0.0, 1.0, 1.0, 2.0]}),
+            formula="y ~ 1 + step(week, 2)",
+            model=LinearRegression(),
+        )
+
+
 def test_effect_summary_unchanged_when_time_column_is_the_index():
     """A time column that already equals the index keeps that index."""
     t = np.arange(40)

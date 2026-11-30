@@ -429,10 +429,13 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         read. An index that already equals the time column is left alone.
         """
         time_values = self.data[self.time_col]
-        if time_values.duplicated().any():
+        # Nulls are not times: ``duplicated`` would treat a repeated NaN/NaT/NA
+        # as a duplicate, but a missing clock never becomes a post-window label.
+        if time_values.dropna().duplicated().any():
             raise FormulaException(
-                f"Time variable '{self.time_col}' has duplicate values. PiecewiseITS "
-                "windows effects on that column, so each time must be unique."
+                f"Time variable '{self.time_col}' has duplicate observed times. "
+                "PiecewiseITS windows effects on that column, so each observed "
+                "time must be unique."
             )
         if self.datapost.empty:
             return
