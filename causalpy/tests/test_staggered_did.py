@@ -2705,3 +2705,73 @@ def test_staggered_did_att_event_time_includes_pre_and_post_treatment():
     fig, axes = result.plot()
     assert len(axes) == 1
     plt.close(fig)
+
+
+def test_fractional_pre_period_lag_is_not_event_time_zero():
+    """A lag in (-1, 0) stays pre-treatment and out of the post ATT."""
+    times = np.arange(0, 2.01, 0.25)
+    rows = []
+    for unit, cohort in ((0, 1.0), (1, np.inf)):
+        for time in times:
+            treated = int(unit == 0 and time >= 1.0)
+            rows.append(
+                {
+                    "unit": unit,
+                    "time": time,
+                    "treated": treated,
+                    "y": 6.0 if treated else 0.0,
+                    "treatment_time": cohort,
+                }
+            )
+    result = cp.StaggeredDifferenceInDifferences(
+        pd.DataFrame(rows),
+        formula="y ~ 1 + C(unit) + C(time)",
+        unit_variable_name="unit",
+        time_variable_name="time",
+        treated_variable_name="treated",
+        treatment_time_variable_name="treatment_time",
+        model=LinearRegression(),
+    ).fit()
+
+    table = result.result.att_event_time
+    assert -0.25 in set(table["event_time"])
+    assert table.loc[table["event_time"] == -0.25, "att"].iloc[0] == pytest.approx(0.0)
+    post = table[table["event_time"] >= 0]
+    assert (post["event_time"] < 0).sum() == 0
+    assert -0.25 not in set(post["event_time"])
+    assert post["att"].mean() == pytest.approx(6.0)
+    assert "was 6" in result.effect_summary().text
+    assert "was 3.75" not in result.effect_summary().text
+
+
+def test_datetime_time_column_uses_period_index():
+    """Month-start timestamps become period lags, not a timedelta cast."""
+    months = pd.date_range("2020-01-01", periods=6, freq="MS")
+    sentinel = pd.Timestamp("2099-01-01")
+    adoption = pd.Timestamp("2020-04-01")
+    rows = []
+    for unit, cohort in ((0, adoption), (1, sentinel)):
+        for time in months:
+            treated = int(unit == 0 and time >= adoption)
+            rows.append(
+                {
+                    "unit": unit,
+                    "time": time,
+                    "treated": treated,
+                    "y": 4.0 if treated else 1.0,
+                    "treatment_time": cohort,
+                }
+            )
+    result = cp.StaggeredDifferenceInDifferences(
+        pd.DataFrame(rows),
+        formula="y ~ 1 + C(unit) + C(time)",
+        unit_variable_name="unit",
+        time_variable_name="time",
+        treated_variable_name="treated",
+        treatment_time_variable_name="treatment_time",
+        never_treated_value=sentinel,
+        model=LinearRegression(),
+    )
+    treated = result.data[result.data["unit"] == 0]
+    assert treated["event_time"].tolist() == [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0]
+    assert result.data.loc[result.data["unit"] == 1, "event_time"].isna().all()

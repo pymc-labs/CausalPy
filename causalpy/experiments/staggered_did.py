@@ -41,6 +41,22 @@ from causalpy.reporting import EffectSummary
 from .base import BaseExperiment
 
 
+def _event_time_table_key(value: Any) -> int | float:
+    """Keep a real lag. Cast only a lag that is already an integer."""
+    number = float(value)
+    if number.is_integer():
+        return int(number)
+    return number
+
+
+def _label_event_time_column(values: pd.Series) -> pd.Series:
+    """Table keys for lags, integral on an integer grid and fractional otherwise."""
+    labels = [_event_time_table_key(value) for value in values]
+    if all(isinstance(label, int) for label in labels):
+        return pd.Series(labels, index=values.index, dtype="int64")
+    return pd.Series(labels, index=values.index, dtype="float64")
+
+
 class StaggeredDifferenceInDifferences(
     BaseExperiment[StaggeredDifferenceInDifferencesResult]
 ):
@@ -222,7 +238,7 @@ class StaggeredDifferenceInDifferences(
         # Step 1: Compute treatment time G_i for each unit
         self._compute_treatment_times()
 
-        # Step 2: Compute event time for each observation
+        self._calendar_period_index: pd.Index | None = None
         self._compute_event_times()
 
         # Step 3: Identify untreated observations (training set)
@@ -336,13 +352,55 @@ class StaggeredDifferenceInDifferences(
         )
 
     def _compute_event_times(self) -> None:
-        """Compute event time (t - G) for each observation."""
-        # Construct a floating result before adding missing never-treated values:
-        # pandas 3 disallows dtype-changing in-place assignment.
-        event_time = (self.data[self.time_variable_name] - self.data["G"]).astype(float)
+        """Compute event time for each observation.
+
+        Numeric period indexes stay ``time - G``. A datetime time column is
+        mapped to the ordered unique calendar times before that subtraction, so
+        a month is one period and a timedelta is never cast to float. Lags in
+        ``(-1, 0)`` stay fractional; only an already-integral lag is an int.
+        """
+        time = self.data[self.time_variable_name]
+        cohort = self.data["G"]
+        if pd.api.types.is_datetime64_any_dtype(time):
+            treated_times = cohort[cohort != self.never_treated_value]
+            ordered = pd.Index(
+                pd.concat([time, treated_times], ignore_index=True).unique()
+            ).sort_values()
+            self._calendar_period_index = ordered
+            event_time = pd.Series(
+                self._period_codes(time) - self._period_codes(cohort),
+                index=self.data.index,
+            )
+        else:
+            self._calendar_period_index = None
+            # Floating result before missing never-treated values: pandas 3
+            # disallows dtype-changing in-place assignment.
+            event_time = (time - cohort).astype(float)
         self.data["event_time"] = event_time.where(
-            self.data["G"] != self.never_treated_value, np.nan
+            cohort != self.never_treated_value, np.nan
         )
+
+    def _period_codes(self, values: pd.Series) -> np.ndarray:
+        """Period index of calendar times. Unknown values, including a sentinel, are NaN."""
+        ordered = self._calendar_period_index
+        assert ordered is not None
+        codes = pd.Series(np.arange(len(ordered), dtype=float), index=ordered)
+        return values.map(codes).to_numpy(dtype=float)
+
+    def _calendar_period(self, cohort: Any, event_time: float) -> Any:
+        """Calendar time ``cohort + lag``, in period steps when time is datetime."""
+        if self._calendar_period_index is None:
+            return cohort + event_time
+        origin = self._period_codes(pd.Series([cohort]))[0]
+        if not np.isfinite(origin):
+            return None
+        target = float(origin) + float(event_time)
+        if not target.is_integer():
+            return None
+        position = int(target)
+        if position < 0 or position >= len(self._calendar_period_index):
+            return None
+        return self._calendar_period_index[position]
 
     def _identify_untreated_observations(self) -> None:
         """Identify untreated observations for the training set."""
@@ -439,7 +497,7 @@ class StaggeredDifferenceInDifferences(
             cohort
         ) and self._is_calendar_period_identified(period)
 
-    def _is_event_time_att_identified(self, event_time: int) -> bool:
+    def _is_event_time_att_identified(self, event_time: float) -> bool:
         """Return whether aggregated ATT(e) is identified.
 
         Observations from a cohort with no untreated observation of its own unit
@@ -453,7 +511,7 @@ class StaggeredDifferenceInDifferences(
         has_eligible = False
         calendar_ok = True
         for cohort in self.cohorts:
-            period = cohort + event_time
+            period = self._calendar_period(cohort, event_time)
             has_contributing_obs = (
                 (self.data["G"] == cohort)
                 & (self.data[self.time_variable_name] == period)
@@ -501,16 +559,19 @@ class StaggeredDifferenceInDifferences(
             ]
         if len(treated) == 0:
             return att_df
-        present = {int(event_time) for event_time in att_df["event_time"].tolist()}
+        present = {
+            _event_time_table_key(event_time)
+            for event_time in att_df["event_time"].tolist()
+        }
         rows = []
         for event_time, group in treated.groupby("event_time", observed=True):
             if self._eligible_event_positions(treated, event_time).size > 0:
                 continue
-            event_time_int = int(event_time)
-            if event_time_int in present:
+            event_time_key = _event_time_table_key(event_time)
+            if event_time_key in present:
                 continue
             row: dict[str, int | float] = {
-                "event_time": event_time_int,
+                "event_time": event_time_key,
                 "n_obs": int(len(group)),
             }
             for column in ("att", "att_lower", "att_upper", "att_std"):
@@ -520,7 +581,7 @@ class StaggeredDifferenceInDifferences(
         if not rows:
             return att_df
         extra = pd.DataFrame(rows)
-        extra["event_time"] = extra["event_time"].astype(int)
+        extra["event_time"] = _label_event_time_column(extra["event_time"])
         extra["n_obs"] = extra["n_obs"].astype(int)
         for column in ("att", "att_lower", "att_upper", "att_std"):
             if column in extra.columns:
@@ -559,7 +620,7 @@ class StaggeredDifferenceInDifferences(
                 att_df["identified"] = pd.Series(dtype=bool)
             else:
                 att_df["identified"] = att_df["event_time"].apply(
-                    lambda e: self._is_event_time_att_identified(int(e))
+                    lambda e: self._is_event_time_att_identified(float(e))
                 )
         else:
             att_df["identified"] = True
@@ -766,7 +827,7 @@ class StaggeredDifferenceInDifferences(
                 tau_e = tau_draws_pretreat[:, :, positions_arr].mean(axis=2)
                 att_et_rows.append(
                     {
-                        "event_time": int(e),
+                        "event_time": _event_time_table_key(e),
                         "att": float(tau_e.mean()),
                         "att_lower": float(np.percentile(tau_e, lower_pct)),
                         "att_upper": float(np.percentile(tau_e, upper_pct)),
@@ -789,7 +850,7 @@ class StaggeredDifferenceInDifferences(
             tau_e = tau_draws_treated[:, :, positions_arr].mean(axis=2)
             att_et_rows.append(
                 {
-                    "event_time": int(e),
+                    "event_time": _event_time_table_key(e),
                     "att": float(tau_e.mean()),
                     "att_lower": float(np.percentile(tau_e, lower_pct)),
                     "att_upper": float(np.percentile(tau_e, upper_pct)),
@@ -883,7 +944,7 @@ class StaggeredDifferenceInDifferences(
                 .reset_index()
             )
             att_et.columns = ["event_time", "att", "att_std", "n_obs"]
-            att_et["event_time"] = att_et["event_time"].astype(int)
+            att_et["event_time"] = _label_event_time_column(att_et["event_time"])
         att_event_time = self._mark_non_identified_att_rows(att_et)
 
         return att_group_time, att_event_time
@@ -1711,7 +1772,7 @@ class StaggeredDifferenceInDifferences(
                 tau_e = tau_draws_pretreat[:, :, positions_arr].mean(axis=2)
                 att_et_rows.append(
                     {
-                        "event_time": int(e),
+                        "event_time": _event_time_table_key(e),
                         "att": float(tau_e.mean()),
                         "att_lower": float(np.percentile(tau_e, lower_pct)),
                         "att_upper": float(np.percentile(tau_e, upper_pct)),
@@ -1742,7 +1803,7 @@ class StaggeredDifferenceInDifferences(
             tau_e = tau_draws_treated[:, :, positions_arr].mean(axis=2)
             att_et_rows.append(
                 {
-                    "event_time": int(e),
+                    "event_time": _event_time_table_key(e),
                     "att": float(tau_e.mean()),
                     "att_lower": float(np.percentile(tau_e, lower_pct)),
                     "att_upper": float(np.percentile(tau_e, upper_pct)),
@@ -1797,7 +1858,7 @@ class StaggeredDifferenceInDifferences(
                 )
                 att_et_rows.append(
                     {
-                        "event_time": int(event_time),
+                        "event_time": _event_time_table_key(event_time),
                         "att": float(tau_e.mean()),
                         "att_lower": lower,
                         "att_upper": upper,
@@ -1825,7 +1886,7 @@ class StaggeredDifferenceInDifferences(
             lower, upper = hdi_bounds(tau_e, prob=hdi_prob, flatten_chains_draws=True)
             att_et_rows.append(
                 {
-                    "event_time": int(event_time),
+                    "event_time": _event_time_table_key(event_time),
                     "att": float(tau_e.mean()),
                     "att_lower": lower,
                     "att_upper": upper,
@@ -1868,7 +1929,7 @@ class StaggeredDifferenceInDifferences(
 
         att_draws: list[np.ndarray] = []
         for event_time in sorted(event_times_post):
-            if not self._is_event_time_att_identified(int(event_time)):
+            if not self._is_event_time_att_identified(float(event_time)):
                 continue
             positions = self._eligible_event_positions(treated_data, event_time)
             tau_e = tau_draws_treated[:, :, positions].mean(axis=2)
