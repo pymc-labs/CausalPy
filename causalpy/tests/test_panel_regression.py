@@ -1312,6 +1312,42 @@ def test_demeaned_long_short_spell_panel_matches_dummy_within():
     assert demeaned["treatment"] == pytest.approx(dummies["treatment"], abs=1e-8)
 
 
+@pytest.mark.parametrize("istop", [3, 6, 7])
+def test_demeaned_two_way_refuses_solver_stop_before_within_residual(
+    monkeypatch, istop
+):
+    """A projection that stops before the least-squares residual is not returned."""
+
+    def stopped_lsmr(design, *_args, **_kwargs):
+        return (np.zeros(design.shape[1]), istop)
+
+    monkeypatch.setattr("causalpy.experiments.panel_regression.lsmr", stopped_lsmr)
+    rows = []
+    for unit in range(3):
+        for time in range(3):
+            if unit == 2 and time == 2:
+                continue
+            rows.append(
+                {
+                    "unit": f"u{unit}",
+                    "time": time,
+                    "treatment": int(unit == 0 and time >= 1),
+                    "y": float(unit + time),
+                }
+            )
+    data = pd.DataFrame(rows)
+    assert len(data) < data["unit"].nunique() * data["time"].nunique()
+    with pytest.raises(ValueError, match="did not reach the within transform"):
+        cp.PanelRegression(
+            data,
+            formula="y ~ 1 + treatment",
+            unit_fe_variable="unit",
+            time_fe_variable="time",
+            fe_method="demeaned",
+            model=LinearRegression(),
+        )
+
+
 def _panel_with_internal_missing_formula_values():
     """Balanced panel with missing formula values that are not the last row."""
     rows = []
