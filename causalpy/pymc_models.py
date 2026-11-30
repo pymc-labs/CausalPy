@@ -79,6 +79,60 @@ def _extend_datatree_left(idata: xr.DataTree, other: xr.DataTree) -> xr.DataTree
     return idata
 
 
+def _forecast_observation_mean(x0, c, d, T, Z, steps, sequence_names):
+    """Mean path of a forecast draw: ``x <- T x + c``, ``y <- Z x + d``.
+
+    Matches the forecast distribution's observation timing. Time-varying
+    matrices include the last training slice, whose observation is dropped,
+    so the first returned step is the transition out of the origin state.
+    """
+    import pytensor
+
+    names = ("c", "d", "T", "Z")
+    values = {"c": c, "d": d, "T": T, "Z": Z}
+    varying = set(sequence_names)
+    sequences = [values[name] for name in names if name in varying]
+    non_sequences = [values[name] for name in names if name not in varying]
+    n_seq = len(sequences)
+
+    def step(*args):
+        seqs, remaining = args[:n_seq], args[n_seq:]
+        state, non_seqs = remaining[0], remaining[1:]
+        ordered = {}
+        seq_i = 0
+        non_i = 0
+        for name in names:
+            if name in varying:
+                ordered[name] = seqs[seq_i]
+                seq_i += 1
+            else:
+                ordered[name] = non_seqs[non_i]
+                non_i += 1
+        observed = ordered["d"] + ordered["Z"] @ state
+        state_next = ordered["c"] + ordered["T"] @ state
+        return state_next, observed
+
+    observed = pytensor.scan(
+        step,
+        outputs_info=[x0, None],
+        sequences=sequences or None,
+        non_sequences=non_sequences,
+        n_steps=steps + 1,
+        strict=True,
+        return_updates=False,
+    )[1]
+    return observed[1:]
+
+
+def _with_treated_units(values: xr.DataArray, treated_units: list) -> xr.DataArray:
+    """Put a chain/draw/time path on CausalPy's treated-unit axis."""
+    if "time" in values.dims:
+        values = values.rename({"time": "obs_ind"})
+    return values.expand_dims({"treated_units": treated_units}).transpose(
+        "chain", "draw", "obs_ind", "treated_units"
+    )
+
+
 def _assign_group_coords(idata: xr.DataTree, group: str, **coords: Any) -> xr.DataTree:
     """Assign coordinates to a DataTree group through its Dataset."""
     idata[group] = idata[group].to_dataset().assign_coords(**coords)
@@ -3411,8 +3465,9 @@ class StateSpaceTimeSeries(PyMCModel):
         Notes
         -----
         After NUTS and posterior predictive sampling, the conditional
-        (smoothed) posterior replaces the ``posterior_predictive`` group with
-        ``y_hat`` / ``mu`` on CausalPy's canonical dimensions.
+        (smoothed) posterior replaces the ``posterior_predictive`` group.
+        ``y_hat`` keeps the noisy smoothed path. ``mu`` is the Kalman
+        observation mean, not that noisy path.
         """
         self.require_built()
         resolved = {**self.sample_kwargs, **kwargs}
@@ -3474,29 +3529,40 @@ class StateSpaceTimeSeries(PyMCModel):
             raise RuntimeError("Model must be fit before smoothing.")
 
         new_idata = self.idata.copy()
-        # Get smoothed posterior and sum over state dimension
         smoothed = self.conditional_idata.isel(observed_state=0).rename(
             {"smoothed_posterior_observed": "y_hat"}
         )
-        y_hat_summed = smoothed.y_hat.copy()
-
-        # Rename 'time' to 'obs_ind' to match CausalPy conventions
-        if "time" in y_hat_summed.dims:
-            y_hat_final = y_hat_summed.rename({"time": "obs_ind"})
-        else:
-            y_hat_final = y_hat_summed
-
-        # Add treated_units dimension for consistency with other models
-        y_hat_with_units = y_hat_final.expand_dims(
-            {"treated_units": self._treated_units}
-        ).transpose("chain", "draw", "obs_ind", "treated_units")
+        y_hat_with_units = _with_treated_units(smoothed.y_hat, self._treated_units)
+        mu_with_units = self._insample_observation_mean()
 
         new_idata["posterior_predictive"] = xr.Dataset(
-            {"y_hat": y_hat_with_units, "mu": y_hat_with_units}
+            {"y_hat": y_hat_with_units, "mu": mu_with_units}
         )
 
         self.idata = new_idata
         return self.idata
+
+    def _insample_observation_mean(self) -> xr.DataArray:
+        """Kalman observation mean ``d + Z @ smoothed_state_mean``."""
+        if self.ss_mod is None:
+            raise RuntimeError("State space model not initialized")
+        matrices = self.ss_mod.sample_statespace_matrices(
+            self.idata, matrix_names=["Z", "d"], progressbar=False
+        )
+        states = self.ss_mod.sample_filter_outputs(
+            self.idata,
+            filter_output_names="smoothed_states",
+            progressbar=False,
+        )
+        design = matrices["posterior_predictive"]["Z"]
+        intercept = matrices["posterior_predictive"]["d"]
+        state = states["posterior_predictive"]["smoothed_states"]
+        if "time" in state.dims and "time" not in design.dims:
+            design = design.expand_dims(time=state.coords["time"])
+        if "time" in state.dims and "time" not in intercept.dims:
+            intercept = intercept.expand_dims(time=state.coords["time"])
+        mean = (xr.dot(design, state, dim="state") + intercept).isel(observed_state=0)
+        return _with_treated_units(mean, self._treated_units)
 
     def _smooth(self) -> xr.Dataset:
         """
@@ -3597,21 +3663,105 @@ class StateSpaceTimeSeries(PyMCModel):
         periods: int,
         scenario: np.ndarray | None = None,
     ) -> xr.Dataset:
-        """
-        Forecast future values.
-        `start` is the timestamp of the last observed point, and `periods` is the number of steps ahead.
-        `scenario` carries the exogenous regressor values for the forecast
-        period when the model was fit with covariates.
-        Returns an xarray Dataset with 'forecast_observed'.
+        """Forecast future values and their conditional means.
+
+        `start` is the timestamp of the last observed point, and `periods` is
+        the number of steps ahead. `scenario` carries the exogenous regressor
+        values for the forecast period when the model was fit with covariates.
+
+        Returns an xarray Dataset with noisy `forecast_observed` and the mean
+        recursion `forecast_mu`.
         """
         if self.idata is None:
             raise RuntimeError("Model must be fit before forecasting.")
         if self.ss_mod is None:
             raise RuntimeError("State space model not initialized")
-        forecast = self.ss_mod.forecast(
-            self.idata, start=start, periods=periods, scenario=scenario
+
+        from pymc.model.transform.optimization import freeze_dims_and_data
+        from pymc_extras.statespace.core.fit_recovery import coords_from_idata
+        from pymc_extras.statespace.filters.utilities import scan_sequence_names
+
+        ss_mod = self.ss_mod
+        idata = self.idata
+        group = "posterior"
+        verbose = True
+        time_index = ss_mod._get_fit_time_index(idata)
+        if ss_mod._needs_exog_data and not isinstance(scenario, dict):
+            if len(ss_mod.data_names) > 1:
+                raise ValueError(
+                    "Model needs more than one exogenous data to do forecasting. In this case, you must "
+                    "pass a dictionary of scenario data."
+                )
+            [data_name] = ss_mod.data_names
+            scenario = {data_name: scenario}
+
+        scenario_coords = coords_from_idata(ss_mod, idata, "constant_data")
+        scenario = ss_mod._validate_scenario_data(
+            scenario, scenario_coords, verbose=verbose
         )
-        return forecast.to_dataset() if isinstance(forecast, xr.DataTree) else forecast
+        ss_mod._validate_forecast_args(
+            time_index=time_index,
+            start=start,
+            end=None,
+            periods=periods,
+            scenario=scenario,
+            use_scenario_index=False,
+            verbose=verbose,
+        )
+        t0, forecast_index = ss_mod._build_forecast_index(
+            time_index=time_index,
+            start=start,
+            end=None,
+            periods=periods,
+            scenario=scenario,
+            use_scenario_index=False,
+        )
+        scenario = ss_mod._finalize_scenario_initialization(
+            scenario, forecast_index, scenario_coords
+        )
+        forecast_model = ss_mod._build_forecast_model(
+            idata=idata,
+            group=group,
+            time_index=time_index,
+            t0=t0,
+            forecast_index=forecast_index,
+            scenario=scenario,
+            filter_output="smoothed",
+            mvn_method="svd",
+        )
+        combined = forecast_model["forecast_combined"]
+        x0, _p0, c, d, T, Z, *_rest = combined.owner.inputs
+        with forecast_model:
+            pm.Deterministic(
+                "forecast_mu",
+                _forecast_observation_mean(
+                    x0,
+                    c,
+                    d,
+                    T,
+                    Z,
+                    periods,
+                    scan_sequence_names(ss_mod.ssm.time_varying_names),
+                ),
+                dims=("time", "observed_state"),
+            )
+            if scenario is not None:
+                pm.set_data(
+                    scenario
+                    | {"data": np.zeros((len(forecast_index), ss_mod.k_endog))},
+                    coords={"data_time": np.arange(len(forecast_index))},
+                )
+        forecast_model.rvs_to_initial_values = dict.fromkeys(
+            forecast_model.rvs_to_initial_values
+        )
+        compile_kwargs = {"mode": ss_mod.mode}
+        with freeze_dims_and_data(forecast_model):
+            sampled = pm.sample_posterior_predictive(
+                idata[group],
+                var_names=["forecast_observed", "forecast_mu"],
+                compile_kwargs=compile_kwargs,
+            )
+        return sampled.posterior_predictive.to_dataset()
 
     def predict(
         self,
@@ -3697,14 +3847,14 @@ class StateSpaceTimeSeries(PyMCModel):
 
             # Extract the forecasted observed data and add treated_units dimension
             y_hat = forecast_copy["forecast_observed"].isel(observed_state=0)
-            y_hat_with_units = y_hat.expand_dims(
-                {"treated_units": self._treated_units}
-            ).transpose("chain", "draw", "obs_ind", "treated_units")
+            mu = forecast_copy["forecast_mu"].isel(observed_state=0)
+            y_hat_with_units = _with_treated_units(y_hat, self._treated_units)
+            mu_with_units = _with_treated_units(mu, self._treated_units)
 
             result = xr.DataTree.from_dict(
                 {
                     "posterior_predictive": xr.Dataset(
-                        {"y_hat": y_hat_with_units, "mu": y_hat_with_units}
+                        {"y_hat": y_hat_with_units, "mu": mu_with_units}
                     )
                 }
             )
