@@ -139,6 +139,11 @@ class SyntheticControl(BaseExperiment[CausalResult]):
         pandas_data.index.name = "obs_ind"
         self.data = pandas_data
         self.input_validation(pandas_data, treatment_time)
+        overlap = sorted(set(control_units) & set(treated_units))
+        if overlap:
+            raise ValueError(
+                f"control_units and treated_units overlap: {', '.join(overlap)}."
+            )
         self.treatment_time = treatment_time
         self.control_units = control_units
         self.labels = control_units
@@ -393,6 +398,8 @@ class SyntheticControl(BaseExperiment[CausalResult]):
         treatment_time : int, float, or pd.Timestamp
             The treatment time, expected to be compatible with ``data.index``.
         """
+        if not data.index.is_unique or not data.index.is_monotonic_increasing:
+            raise ValueError("data.index must be unique and monotonically increasing.")
         validate_treatment_time_against_index(data.index, treatment_time)
 
     def _pre_treatment_correlations(self) -> dict[str, float]:

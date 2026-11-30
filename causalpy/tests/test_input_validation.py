@@ -451,6 +451,112 @@ def test_sc_ols_multiple_treated_units_error(sc_data):
         )
 
 
+def _donor_panel() -> pd.DataFrame:
+    """Small sorted panel whose treated series jumps after time 10."""
+    rng = np.random.default_rng(0)
+    treated = rng.normal(size=20)
+    treated[10:] += 4
+    return pd.DataFrame(
+        {
+            "treated": treated,
+            "a": rng.normal(size=20),
+            "b": rng.normal(size=20),
+            "c": rng.normal(size=20),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "experiment",
+    [cp.SyntheticControl, cp.SyntheticDifferenceInDifferences],
+)
+def test_synthetic_experiments_reject_treated_unit_in_donor_list(experiment):
+    """A treated unit in the donor list is rejected before any weight is fit."""
+    with pytest.raises(
+        ValueError,
+        match=r"control_units and treated_units overlap: treated\.",
+    ):
+        experiment(
+            _donor_panel(),
+            10,
+            control_units=["treated", "a", "b"],
+            treated_units=["treated"],
+            model=LinearRegression(fit_intercept=False),
+        )
+
+
+@pytest.mark.parametrize(
+    "experiment",
+    [cp.SyntheticControl, cp.SyntheticDifferenceInDifferences],
+)
+def test_synthetic_experiments_reject_non_monotonic_index(experiment):
+    """A unique unsorted time index is a data error, not something to sort."""
+    frame = _donor_panel().loc[
+        list(range(10)) + [15, 10, 11, 12, 13, 14, 16, 17, 18, 19]
+    ]
+    assert frame.index.is_unique
+    assert not frame.index.is_monotonic_increasing
+    with pytest.raises(ValueError, match="unique and monotonically increasing"):
+        experiment(
+            frame,
+            10,
+            control_units=["a", "b", "c"],
+            treated_units=["treated"],
+            model=LinearRegression(fit_intercept=False),
+        )
+
+
+@pytest.mark.parametrize(
+    "experiment",
+    [cp.SyntheticControl, cp.SyntheticDifferenceInDifferences],
+)
+def test_synthetic_experiments_reject_duplicate_index(experiment):
+    """Duplicate times are not a sorted index even when values do not decrease."""
+    frame = _donor_panel()
+    frame.index = list(range(19)) + [18]
+    assert not frame.index.is_unique
+    with pytest.raises(ValueError, match="unique and monotonically increasing"):
+        experiment(
+            frame,
+            10,
+            control_units=["a", "b", "c"],
+            treated_units=["treated"],
+            model=LinearRegression(fit_intercept=False),
+        )
+
+
+def test_synthetic_control_fits_disjoint_sorted_donors():
+    """Disjoint donors on a sorted index still fit."""
+    result = cp.SyntheticControl(
+        _donor_panel(),
+        10,
+        control_units=["a", "b", "c"],
+        treated_units=["treated"],
+        model=LinearRegression(fit_intercept=False),
+    ).fit()
+    assert result.result.impact_post.sizes["obs_ind"] == 10
+
+
+def test_synthetic_did_fits_disjoint_sorted_donors():
+    """Disjoint donors on a sorted index still fit synthetic DiD."""
+    result = cp.SyntheticDifferenceInDifferences(
+        _donor_panel(),
+        10,
+        control_units=["a", "b", "c"],
+        treated_units=["treated"],
+        model=cp.pymc_models.SyntheticDifferenceInDifferencesWeightFitter(
+            sample_kwargs={
+                "tune": 10,
+                "draws": 10,
+                "chains": 1,
+                "cores": 1,
+                "progressbar": False,
+            }
+        ),
+    ).fit()
+    assert result.result.impact_post.sizes["obs_ind"] == 10
+
+
 def test_sc_brexit_input_error():
     """Confirm a BadIndexException is raised if the data index is datetime and the
     treatment time is not pd.Timestamp."""
