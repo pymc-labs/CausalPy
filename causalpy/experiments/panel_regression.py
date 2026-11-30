@@ -83,6 +83,11 @@ def _group_means_vanished(
     return True
 
 
+# LSMR stop codes that mean the least-squares residual was reached.
+# 3, 6, and 7 stop on condition or the iteration cap before that residual.
+_LSMR_WITHIN_REACHED = frozenset({0, 1, 2, 4, 5})
+
+
 def _within_residual(
     values: np.ndarray,
     data: pd.DataFrame,
@@ -109,8 +114,13 @@ def _within_residual(
     residual = np.array(values, copy=True)
     for column in columns:
         outcome = residual[:, column]
-        solution = lsmr(design, outcome, atol=1e-14, btol=1e-14, conlim=1e16)
-        residual[:, column] = outcome - design @ solution[0]
+        fitted = lsmr(design, outcome, atol=1e-14, btol=1e-14, conlim=1e16)
+        if fitted[1] not in _LSMR_WITHIN_REACHED:
+            raise ValueError(
+                "Two-way demeaning did not reach the within transform. "
+                "The incomplete transform is not returned."
+            )
+        residual[:, column] = outcome - design @ fitted[0]
     return residual
 
 
@@ -581,13 +591,6 @@ class PanelRegression(BaseExperiment[ResultBundle]):
             if needs_residual:
                 residual = _within_residual(values, data, columns, group_vars)
                 frame = pd.DataFrame(residual, index=data.index)
-                if not _group_means_vanished(
-                    frame, data, columns, group_vars, tolerance
-                ):
-                    raise ValueError(
-                        "Two-way demeaning did not reach the within transform. "
-                        "The incomplete transform is not returned."
-                    )
         transformed = frame.to_numpy(dtype=float)
         if squeeze:
             return transformed.reshape(-1)

@@ -1296,6 +1296,22 @@ def test_demeaned_short_spell_panel_matches_dummy_within(n_units):
     assert demeaned["treatment"] == pytest.approx(dummies["treatment"], abs=1e-8)
 
 
+def test_demeaned_long_short_spell_panel_matches_dummy_within():
+    """A long short-spell chain must return the dummy within coefficient.
+
+    On 1200 units the within residual already matches the dummy estimate, but
+    group-mean roundoff on the 0-1 treatment column crosses 1e-12. That noise
+    must not refuse the fit.
+    """
+    data = _short_spell_panel(1200)
+    assert len(data) < data["unit"].nunique() * data["time"].nunique()
+    demeaned = _named_ols_coefs(_fit_panel(data, "y ~ 1 + treatment", "demeaned"))
+    dummies = _named_ols_coefs(
+        _fit_panel(data, "y ~ 1 + C(unit) + C(time) + treatment", "dummies")
+    )
+    assert demeaned["treatment"] == pytest.approx(dummies["treatment"], abs=1e-8)
+
+
 def _panel_with_internal_missing_formula_values():
     """Balanced panel with missing formula values that are not the last row."""
     rows = []
