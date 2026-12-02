@@ -43,7 +43,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         Any eager dataframe Narwhals supports, such as pandas, Polars, or
         PyArrow. Converted to pandas internally.
     formula : str
-        A statistical model formula for the propensity model.
+        A statistical model formula for the propensity model. The left-hand side must be a single numeric 0/1 column or an unambiguous boolean column or expression such as ``I(trt == 1)``. Recode text and non-boolean categorical treatments as 0/1 or boolean.
     outcome_variable : str
         A string denoting the outcome variable in data to be reweighted.
     weighting_scheme : str
