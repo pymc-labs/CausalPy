@@ -28,6 +28,7 @@ import xarray as xr
 from patsy import PatsyError
 from sklearn.base import RegressorMixin
 
+from causalpy._arviz_compat import hdi_bounds
 from causalpy.constants import HDI_PROB
 from causalpy.custom_exceptions import FormulaException
 from causalpy.experiments._results import StaggeredDifferenceInDifferencesResult
@@ -37,7 +38,6 @@ from causalpy.formula_utils import build_formula_matrices
 from causalpy.input_data import DataFrameLike
 from causalpy.plot_utils import has_posterior_draws
 from causalpy.pymc_models import LinearRegression, PyMCModel
-from causalpy._arviz_compat import hdi_bounds
 
 
 class ExtendedDifferenceInDifferences(StaggeredDifferenceInDifferences):
@@ -222,13 +222,11 @@ class ExtendedDifferenceInDifferences(StaggeredDifferenceInDifferences):
         pretreatment_data = self.data.iloc[self._get_pretreatment_positions()].copy()
 
         if has_posterior_draws(coeffs):
-            att_group_time, att_event_time, hdi_prob = (
-                self._aggregate_etwfe_bayesian(
-                    coeffs=coeffs,
-                    y_pred=y_pred,
-                    treated_data=treated_data,
-                    pretreatment_data=pretreatment_data,
-                )
+            att_group_time, att_event_time, hdi_prob = self._aggregate_etwfe_bayesian(
+                coeffs=coeffs,
+                y_pred=y_pred,
+                treated_data=treated_data,
+                pretreatment_data=pretreatment_data,
             )
         else:
             att_group_time, att_event_time = self._aggregate_etwfe_ols(
@@ -452,7 +450,9 @@ class ExtendedDifferenceInDifferences(StaggeredDifferenceInDifferences):
         if len(pretreatment_data) > 0:
             mu_point = y_pred.isel(treated_units=0).to_numpy().mean(axis=(0, 1))
             pretreat_idx = self._get_pretreatment_positions()
-            tau_pre_all = self._observed_outcome.to_numpy()[pretreat_idx] - mu_point[pretreat_idx]
+            tau_pre_all = (
+                self._observed_outcome.to_numpy()[pretreat_idx] - mu_point[pretreat_idx]
+            )
             event_time_pre = np.asarray(pretreatment_data["event_time"].values)
             event_times_pre = np.unique(event_time_pre[~np.isnan(event_time_pre)])
             if self.event_window is not None:
@@ -463,7 +463,11 @@ class ExtendedDifferenceInDifferences(StaggeredDifferenceInDifferences):
             for et in sorted(event_times_pre):
                 mask = event_time_pre == et
                 vals = tau_pre_all[mask]
-                std = float(vals.std(ddof=1) / np.sqrt(len(vals))) if len(vals) > 1 else np.nan
+                std = (
+                    float(vals.std(ddof=1) / np.sqrt(len(vals)))
+                    if len(vals) > 1
+                    else np.nan
+                )
                 et_rows.append(
                     {
                         "event_time": int(et),
