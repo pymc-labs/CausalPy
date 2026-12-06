@@ -23,6 +23,8 @@ import pandas as pd
 from matplotlib.gridspec import GridSpec
 from patsy import ModelDesc, NAAction
 from scipy import stats
+from scipy.sparse import csr_matrix, hstack
+from scipy.sparse.linalg import lsmr
 from sklearn.base import RegressorMixin
 
 from causalpy._arviz_compat import hdi_bound_arrays
@@ -63,6 +65,63 @@ class _KeptRowNAAction(NAAction):
         raise ValueError(
             "Patsy dropped formula rows without reporting which rows were kept."
         )
+
+
+def _group_means_vanished(
+    frame: pd.DataFrame,
+    data: pd.DataFrame,
+    columns: list[int],
+    group_vars: list[str],
+    tolerance: np.ndarray,
+) -> bool:
+    """Whether each transformed column's group means are within tolerance."""
+    for group_var in group_vars:
+        means = frame.groupby(data[group_var], observed=True)[columns].transform("mean")
+        max_abs = np.max(np.abs(means.to_numpy(dtype=float)), axis=0)
+        if np.any(max_abs > tolerance):
+            return False
+    return True
+
+
+# LSMR stop codes that mean the least-squares residual was reached.
+# 3, 6, and 7 stop on condition or the iteration cap before that residual.
+_LSMR_WITHIN_REACHED = frozenset({0, 1, 2, 4, 5})
+
+
+def _within_residual(
+    values: np.ndarray,
+    data: pd.DataFrame,
+    columns: list[int],
+    group_vars: list[str],
+) -> np.ndarray:
+    """Remove the span of the group indicators from the selected columns.
+
+    The residual is orthogonal to every indicator of ``group_vars``. That is
+    the within transform, and the fixed point of alternating demeaning, including
+    when short spells make plain alternation slow.
+    """
+    n_rows = len(data)
+    blocks = []
+    for group_var in group_vars:
+        codes, uniques = pd.factorize(data[group_var], sort=False)
+        blocks.append(
+            csr_matrix(
+                (np.ones(n_rows, dtype=float), (np.arange(n_rows), codes)),
+                shape=(n_rows, len(uniques)),
+            )
+        )
+    design = hstack(blocks, format="csc")
+    residual = np.array(values, copy=True)
+    for column in columns:
+        outcome = residual[:, column]
+        fitted = lsmr(design, outcome, atol=1e-14, btol=1e-14, conlim=1e16)
+        if fitted[1] not in _LSMR_WITHIN_REACHED:
+            raise ValueError(
+                "Two-way demeaning did not reach the within transform. "
+                "The incomplete transform is not returned."
+            )
+        residual[:, column] = outcome - design @ fitted[0]
+    return residual
 
 
 class PanelRegression(BaseExperiment[ResultBundle]):
@@ -138,17 +197,13 @@ class PanelRegression(BaseExperiment[ResultBundle]):
     **Balanced vs unbalanced panels**: A panel is *balanced* when every unit
     is observed in every time period; otherwise it is *unbalanced* (e.g. unit
     entry/exit, missing waves). When both unit and time fixed effects are
-    requested with ``fe_method="demeaned"``, sequential demeaning of the
-    constructed formula columns (first by unit, then by time) is algebraically
-    equivalent to the standard two-way within transformation only for balanced
-    panels. The interaction ``treatment:x`` is the within transform of the
-    product, not the product of the within-transformed factors. For unbalanced
-    panels, iterative alternating demeaning would be needed for exact
-    convergence; the single-pass approximation used here may introduce small
-    biases. Unbalanced panels are common in practice (e.g. firm or worker
-    panels with attrition); for heavily unbalanced data, consider checking
-    sensitivity or using dedicated FE packages that implement iterative
-    two-way demeaning (e.g. reghdfe, pyfixest).
+    requested with ``fe_method="demeaned"``, the constructed formula columns
+    are replaced by their two-way within residual. A balanced panel reaches
+    that residual in one sweep of unit-then-time demeaning. An unbalanced
+    panel uses the residual orthogonal to the unit and time indicators, the
+    fixed point of alternating demeaning, including short entry/exit spells.
+    The interaction ``treatment:x`` is the within transform of the product,
+    not the product of the within-transformed factors.
 
     **Lazy lifecycle**
 
@@ -342,7 +397,10 @@ class PanelRegression(BaseExperiment[ResultBundle]):
 
         For ``fe_method="demeaned"`` the formula is evaluated on the raw
         columns, then the outcome and each constructed regressor — except the
-        intercept — are sequentially demeaned. That is the within transform of
+        intercept — are demeaned by the requested groups. Unit effects alone
+        take one pass. Unit and time effects use the two-way within residual:
+        one sweep when the panel is balanced, and the residual orthogonal to
+        the unit and time indicators otherwise. That is the within transform of
         the formula. Demeaning the raw columns first would make ``treatment:x``
         the product of demeaned factors, which is not the dummy-variable
         within estimator of the same formula.
@@ -371,8 +429,6 @@ class PanelRegression(BaseExperiment[ResultBundle]):
         if self.fe_method == "demeaned":
             group_vars = [self.unit_fe_variable]
             if self.time_fe_variable:
-                # TODO: Use iterative alternating demeaning for unbalanced panels
-                # (single-pass is exact only for balanced; see docstring Notes).
                 group_vars.append(self.time_fe_variable)
             for group_var in group_vars:
                 self._record_original_group_means(group_var)
@@ -506,9 +562,10 @@ class PanelRegression(BaseExperiment[ResultBundle]):
     ) -> np.ndarray:
         """Demean columns by each group variable in order.
 
-        For a balanced panel, demeaning by unit and then by time is the
-        two-way within transformation. For an unbalanced panel the same
-        single pass is only an approximation.
+        One grouping variable is the within transform, including on an
+        unbalanced panel. Two grouping variables reach the two-way within
+        residual: one sweep when the panel is balanced, and the residual
+        orthogonal to both sets of group indicators otherwise.
         """
         values = np.asarray(values, dtype=float)
         squeeze = values.ndim == 1
@@ -520,13 +577,20 @@ class PanelRegression(BaseExperiment[ResultBundle]):
         columns = [
             column for column, use in zip(frame.columns, keep, strict=True) if use
         ]
-        for group_var in group_vars:
-            if not columns:
-                break
-            means = frame.groupby(data[group_var], observed=True)[columns].transform(
-                "mean"
+        if columns and group_vars:
+            origin = np.maximum(np.max(np.abs(values[:, keep]), axis=0), 1.0)
+            tolerance = np.maximum(1e-12, 32 * np.finfo(np.float64).eps * origin)
+            for group_var in group_vars:
+                means = frame.groupby(data[group_var], observed=True)[
+                    columns
+                ].transform("mean")
+                frame[columns] = frame[columns] - means
+            needs_residual = len(group_vars) > 1 and not _group_means_vanished(
+                frame, data, columns, group_vars, tolerance
             )
-            frame[columns] = frame[columns] - means
+            if needs_residual:
+                residual = _within_residual(values, data, columns, group_vars)
+                frame = pd.DataFrame(residual, index=data.index)
         transformed = frame.to_numpy(dtype=float)
         if squeeze:
             return transformed.reshape(-1)
