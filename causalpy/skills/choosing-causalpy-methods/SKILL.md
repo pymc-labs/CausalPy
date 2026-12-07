@@ -5,7 +5,7 @@ description: Choose the appropriate CausalPy experiment class from a causal or i
 
 # Choosing CausalPy Methods
 
-Use this skill to translate a user's causal or impact question into a CausalPy experiment choice, including plain-English questions like "did the campaign work?", "what was the effect of the rollout?", or "did the policy change sales?". See [Skill triggers](reference/triggers.md) for additional discovery keywords. This is the design-intake skill, not the implementation skill. Optimize for agent use: follow the ordered routing steps, prefer explicit uncertainty over force-fitting, and do not write analysis code until the method route is matched or the user has answered the key ambiguity. Once the method is chosen, hand off to `running-causalpy-experiments` for constructor details, model configuration, priors, summaries, plots, and interpretation.
+Use this skill to translate a user's causal or impact question into a CausalPy experiment choice, including plain-English questions like "did the campaign work?", "what was the effect of the rollout?", or "did the policy change sales?". See [Skill triggers](references/triggers.md) for additional discovery keywords. This is the design-intake skill, not the implementation skill. Optimize for agent use: follow the ordered routing steps, prefer explicit uncertainty over force-fitting, and do not write analysis code until the method route is matched or the user has answered the key ambiguity. Once the method is chosen, hand off to `running-causalpy-experiments` for constructor details, model configuration, priors, summaries, plots, and interpretation.
 
 ## Required Intake
 
@@ -20,16 +20,16 @@ Before naming a method, identify these facts. If the request is missing several,
 
 ## Routing Workflow
 
-Use the canonical routing algorithm in [Decision tree](reference/decision_tree.md). It is deliberately written as text/pseudocode, not a visual decision tree, so agents can follow it linearly. Do not skip from a keyword such as "time series" or "panel" directly to a class; route through assignment mechanism, data topology, controls, and disqualifiers.
+Use the canonical routing algorithm in [Decision tree](references/decision_tree.md). It is deliberately written as text/pseudocode, not a visual decision tree, so agents can follow it linearly. Do not skip from a keyword such as "time series" or "panel" directly to a class; route through assignment mechanism, data topology, controls, and disqualifiers.
 
 When a route is close but not settled, use the disambiguation cards:
 
-- [ITS vs Piecewise ITS](reference/disambiguation/its_vs_piecewise_its.md)
-- [ITS vs Synthetic Control vs DiD](reference/disambiguation/its_vs_sc_vs_did.md)
-- [DiD vs Staggered DiD vs Panel Regression](reference/disambiguation/did_vs_staggered_vs_panel.md)
-- [Synthetic Control vs SDiD](reference/disambiguation/sc_vs_sdid.md)
-- [IPW vs IV vs Panel Regression](reference/disambiguation/ipw_vs_iv_vs_panel.md)
-- [PrePostNEGD vs DiD](reference/disambiguation/prepostnegd_vs_did.md)
+- [ITS vs Piecewise ITS](references/disambiguation/its_vs_piecewise_its.md)
+- [ITS vs Synthetic Control vs DiD](references/disambiguation/its_vs_sc_vs_did.md)
+- [DiD vs Staggered DiD vs Panel Regression](references/disambiguation/did_vs_staggered_vs_panel.md)
+- [Synthetic Control vs SDiD](references/disambiguation/sc_vs_sdid.md)
+- [IPW vs IV vs Panel Regression](references/disambiguation/ipw_vs_iv_vs_panel.md)
+- [PrePostNEGD vs DiD](references/disambiguation/prepostnegd_vs_did.md)
 
 ## Output Contracts
 
@@ -69,8 +69,8 @@ Return exactly one of these outcomes.
 
 ## References
 
-- [Skill triggers](reference/triggers.md)
-- [Decision tree](reference/decision_tree.md)
-- [Experiment decision guide](reference/experiment_decision_guide.md)
-- [Method capability matrix](reference/method_capability_matrix.md)
-- [When CausalPy has not implemented the right method](reference/not_in_causalpy.md)
+- [Skill triggers](references/triggers.md)
+- [Decision tree](references/decision_tree.md)
+- [Experiment decision guide](references/experiment_decision_guide.md)
+- [Method capability matrix](references/method_capability_matrix.md)
+- [When CausalPy has not implemented the right method](references/not_in_causalpy.md)

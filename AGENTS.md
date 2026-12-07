@@ -2,6 +2,10 @@
 
 Agent workflow for working in this repo. For codebase design and conventions, read [ARCHITECTURE.md](ARCHITECTURE.md) before core code changes. Do **not** load [CONTRIBUTING.md](CONTRIBUTING.md) by default — it is a long human-contributor guide (setup, permissions, PR etiquette). Consult it only when the task is explicitly about contributor workflow or onboarding humans.
 
+## Choosing a method
+
+Before choosing a CausalPy method, answering a causal-inference question, or writing an example or notebook, read [`causalpy/skills/choosing-causalpy-methods/SKILL.md`](causalpy/skills/choosing-causalpy-methods/SKILL.md) and follow it. Once the method is chosen, use [`causalpy/skills/running-causalpy-experiments/SKILL.md`](causalpy/skills/running-causalpy-experiments/SKILL.md). These are user-facing skills, but they apply to maintainer work on examples and docs too.
+
 ## Existing functionality and API gaps
 
 Before implementing an analysis, diagnostic, or documentation example, inspect the existing public API and relevant examples.
@@ -121,6 +125,6 @@ Repo-level agent skills are reserved for crucial CausalPy practice that does not
 
 `.agents/skills/` is the only tracked home for a future repo-level skill. Do not add one unless the practice is specific to this repository, changes an agent's decisions, and is a poor fit for `AGENTS.md` or `ARCHITECTURE.md`. There are currently no repo-level skills. See `.agents/skills/README.md`.
 
-User-facing skills live in `causalpy/skills/`. They teach agents how to use CausalPy for causal inference tasks. They are not maintainer workflows, and they are not symlinked into developer skill-discovery paths.
+User-facing skills live in `causalpy/skills/`. They teach agents how to use CausalPy for causal inference tasks. They are not maintainer workflows, and they are not symlinked into developer skill-discovery paths. `skills.sh.json` points the skills CLI (`npx skills add`) at that directory. Do not add copies or stubs of them under `.agents/skills/`: the CLI would install those in place of the real skills.
 
 Do not commit local compatibility symlinks such as `.cursor/skills`, `.claude/skills`, or `.github/skills`. Do not commit `.cursor/`; editor and agent configuration stays with the developer.

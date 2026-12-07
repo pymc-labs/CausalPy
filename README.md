@@ -67,7 +67,13 @@ pip install git+https://github.com/pymc-labs/CausalPy.git
 
 ## AI Agent Skills
 
-CausalPy includes agent skills that teach AI coding assistants how to use the library for causal inference. The skills live in `causalpy/skills/` and ship with the installed package, so you can point your agent at that directory in the source tree or in your environment's site-packages.
+CausalPy includes agent skills that teach AI coding assistants how to use the library for causal inference. They follow the [Agent Skills](https://agentskills.io) format and live in `causalpy/skills/`. Install them into Claude Code, Codex, Cursor or another agent with the [skills CLI](https://github.com/vercel-labs/skills), pinned to the CausalPy release you use (1.0.0rc1 or later; older tags hold different skills):
+
+```bash
+npx skills add pymc-labs/CausalPy@<version>
+```
+
+The skills also ship with the installed package under `causalpy/skills/`.
 
 ## Quickstart
 
