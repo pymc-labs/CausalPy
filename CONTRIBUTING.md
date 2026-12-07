@@ -91,13 +91,20 @@ For more instructions see the [Pull request checklist](#pull-request-checklist).
 This is the policy enforced by [`.github/workflows/first-pr-assignment.yml`](./.github/workflows/first-pr-assignment.yml). It applies when the pull request API reports `author_association` as `FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`, or `NONE`: no commit of theirs has been merged to this repository yet. A member token sees the first two values for a new author. The workflow token sees `NONE` for those authors, and it still sees `MEMBER`, `OWNER`, `COLLABORATOR`, or `CONTRIBUTOR` for everyone else. The check uses the value that token gets. It is an automation hook, not a judgment of the person or the change.
 
 - Anyone may open an issue.
-- A first pull request is in good standing only when its author is an assignee of an issue in this repository that the pull request fixes. Being the issue author, or having commented, is not an assignment. Comment on the issue you want to work on, and wait for a maintainer to assign you. GitHub allows assigning anyone who has commented on the issue.
+- A first pull request is in good standing only when its author is an assignee of an issue in this repository that the pull request fixes. Being the issue author, or having commented, is not an assignment. Comment on the issue you want to work on, and wait for a maintainer to assign you. Pick an issue that is free: see [Which issues are free](#which-issues-are-free). GitHub allows assigning anyone who has commented on the issue.
 - "Fixes" means a GitHub closing reference, not a bare `#123`. Use a closing keyword in the pull request description or in a commit message: `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves`, or `resolved`, followed by an issue reference such as `Fixes #123`. A keyword in the title alone does not count. A bare `#123` does not count. An issue in another repository does not count.
 - The check passes if any closing issue in this repository lists the pull request author as an assignee. The login comparison is case-insensitive.
 - The check does not apply to organization members, collaborators, owners, existing contributors, or bots. After one merged pull request, GitHub records the author as `CONTRIBUTOR` and this automatic check stops. That is a known limit. Later unsolicited pull requests are still not the desired path: comment on the issue and wait for an assignment.
 - The check does not close the pull request. A real fix can arrive without the assignment. The pull request is labeled `spam?`. That label is a triage flag, not a rejection and not a claim that the author or the change is spam. A maintainer may still review it, and removes the label by hand. The workflow does not remove the label when an assignment is added later.
 
 The rule exists to keep maintainer time for work that was asked for, rather than a flood of unsolicited pull requests. An issue comment of "do not start" is cheap. A pull request runs CI, and closing it has a social cost. We want that decision recorded before the pull request exists.
+
+### Which issues are free
+
+An issue is taken when it has an assignee, or when an open pull request that closes it is listed under Development in the issue's sidebar. [This search](https://github.com/pymc-labs/CausalPy/issues?q=is%3Aissue%20is%3Aopen%20no%3Aassignee%20-linked%3Apr) lists open issues with neither. Two workflows keep this visible, and both decide only from GitHub's own fields (`author_association`, assignees, and closing references):
+
+- [`.github/workflows/assign-pr-author.yml`](./.github/workflows/assign-pr-author.yml): when an organization member, owner, or collaborator opens a pull request that closes an issue with no assignee, the workflow assigns them to that issue. It never assigns anyone else, so it does not change the first-pull-request rule above.
+- [`.github/workflows/issue-claim-reply.yml`](./.github/workflows/issue-claim-reply.yml): when someone who is not a maintainer asks to take an issue that is taken, the workflow replies once to that person, says why the issue is taken, and links to the free issues.
 
 ## Local development steps
 
