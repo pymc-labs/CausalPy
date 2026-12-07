@@ -588,6 +588,14 @@ Contributions are welcome from the community. This section describes how contrib
 
 Admin access is reserved for project leads and is not part of the contributor pathway. Admins handle repository settings, secrets, and GitHub Actions configuration.
 
+#### GitHub Actions event policy for pull_request_target
+
+Since 2 December 2026 GitHub blocks the `pull_request_target` event by default in public repositories that have no Actions event policy ([GitHub docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)). A blocked run ends as `startup_failure` with no jobs, and `gh run view` blames the workflow file even though the file is fine. The pull request automation in `assign-pr-author.yml`, `first-pr-assignment.yml`, `pr-issue-label-sync.yml`, `pr-issue-mention.yml`, and `welcome.yml` needs this event, because it labels, comments on, and assigns pull requests from forks, and the read-only `pull_request` token cannot do that. None of these workflows checks out or runs pull request code.
+
+The policy that allows them is kept in [`.github/actions-policies/pull-request-target.json`](./.github/actions-policies/pull-request-target.json). GitHub does not read this file: an admin applies it under Settings > Actions > Policies, or with `gh api -X POST -H "X-GitHub-Api-Version: 2026-03-10" repos/pymc-labs/CausalPy/actions/policies --input .github/actions-policies/pull-request-target.json`. To change an existing policy, use `PUT repos/pymc-labs/CausalPy/actions/policies/<policy id>` with the full body.
+
+An event policy is an allowlist for the workflows it targets, and every applicable policy must allow a run. Keep the policy scoped to these files by path, and list every event they use: `welcome.yml` also runs on `issues`. A policy that targets every workflow and allows only `pull_request_target` would block the `pull_request` and `push` runs of CI. When a workflow starts or stops using `pull_request_target`, update the JSON file and the applied policy in the same pull request.
+
 ### Role expectations checklist
 
 - Communicate clearly and respectfully.
