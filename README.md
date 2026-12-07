@@ -67,7 +67,7 @@ pip install git+https://github.com/pymc-labs/CausalPy.git
 
 ## AI Agent Skills
 
-CausalPy includes agent skills that teach AI coding assistants how to use the library for causal inference. Skills are available via [Decision AI Hub](https://hub.decision.ai) and live in `causalpy/skills/` in the source tree.
+CausalPy includes agent skills that teach AI coding assistants how to use the library for causal inference. The skills live in `causalpy/skills/` and ship with the installed package, so you can point your agent at that directory in the source tree or in your environment's site-packages.
 
 ## Quickstart
 

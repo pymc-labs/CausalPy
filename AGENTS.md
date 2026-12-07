@@ -121,6 +121,6 @@ Repo-level agent skills are reserved for crucial CausalPy practice that does not
 
 `.agents/skills/` is the only tracked home for a future repo-level skill. Do not add one unless the practice is specific to this repository, changes an agent's decisions, and is a poor fit for `AGENTS.md` or `ARCHITECTURE.md`. There are currently no repo-level skills. See `.agents/skills/README.md`.
 
-User-facing skills live in `causalpy/skills/`. They teach agents how to use CausalPy for causal inference tasks. They are not maintainer workflows, they are not symlinked into developer skill-discovery paths, and they are distributed via [Decision AI Hub](https://hub.decision.ai). When they change, include a PR note or follow-up task to update the Hub copy after merge.
+User-facing skills live in `causalpy/skills/`. They teach agents how to use CausalPy for causal inference tasks. They are not maintainer workflows, and they are not symlinked into developer skill-discovery paths.
 
 Do not commit local compatibility symlinks such as `.cursor/skills`, `.claude/skills`, or `.github/skills`. Do not commit `.cursor/`; editor and agent configuration stays with the developer.
