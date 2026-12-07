@@ -92,6 +92,30 @@ def test_unknown_key_is_reported(docs_source, name, content):
     ]
 
 
+def test_pre_and_post_text_are_not_part_of_the_key(docs_source):
+    """``{pre}key{post}`` targets check only the key, even with commas in the text."""
+    (docs_source / "page.md").write_text(
+        "{cite:p}`{see}smith2020{p. 4}` {cite:p}`{see, e.g.}jones2019, {cf.}smith2021`"
+    )
+    checker = _load_checker_module()
+    assert checker.find_unknown_citations(docs_source) == [
+        (docs_source / "page.md", "smith2021")
+    ]
+
+
+def test_parent_dir_named_build_is_still_scanned(tmp_path):
+    """Only ``_build`` below the docs source is skipped, not a parent with that name."""
+    docs_source = tmp_path / "_build" / "source"
+    docs_source.mkdir(parents=True)
+    (docs_source / "conf.py").write_text('bibtex_bibfiles = ["refs.bib"]\n')
+    (docs_source / "refs.bib").write_text("@article{smith2020, title = {A}}\n")
+    (docs_source / "page.md").write_text("{cite:p}`smith2021`")
+    checker = _load_checker_module()
+    assert checker.find_unknown_citations(docs_source) == [
+        (docs_source / "page.md", "smith2021")
+    ]
+
+
 def test_bib_comment_and_string_entries_are_not_keys(docs_source):
     """``@comment`` and ``@string`` blocks do not define citable keys."""
     (docs_source / "page.md").write_text("{cite:p}`ignored` {cite:p}`jasa`")
@@ -122,4 +146,4 @@ def test_cite_key_check_cli_passes_on_repo_docs():
         text=True,
         cwd=REPO_ROOT,
     )
-    assert result.returncode == 0, result.stdout
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -26,6 +26,12 @@ _NON_ENTRY_TYPES = {"comment", "preamble", "string"}
 _CITE_ROLE = re.compile(
     r"(?:\{(?:foot)?cite(?::[a-z]+)?\}|:(?:foot)?cite(?::[a-z]+)?:)`([^`]+)`"
 )
+# Same target grammar as sphinxcontrib.bibtex.citation_target: {pre}key{post}.
+_CITE_TARGET = re.compile(
+    r"\s*([{](?P<pre>[^{}]+)[}])?"
+    r"\s*(?P<key>[^{}\s,]+)"
+    r"\s*([{](?P<post>[^{}]+)[}])?\s*"
+)
 
 
 def load_bibfiles(docs_source: Path) -> list[Path]:
@@ -63,6 +69,22 @@ def _texts(path: Path) -> list[str]:
     return [path.read_text(encoding="utf-8")]
 
 
+def _cited_keys(targets: str) -> list[str]:
+    """Return the keys in a role body, or the whole body if Sphinx cannot parse it."""
+    keys: list[str] = []
+    pos = 0
+    while True:
+        match = _CITE_TARGET.match(targets, pos)
+        if match is None or (
+            match.end() < len(targets) and targets[match.end()] != ","
+        ):
+            return [targets.strip()]
+        keys.append(match.group("key"))
+        if match.end() == len(targets):
+            return keys
+        pos = match.end() + 1
+
+
 def find_unknown_citations(docs_source: Path) -> list[tuple[Path, str]]:
     """Return ``(file, key)`` for every cited key missing from the bibliography."""
     keys = load_keys(load_bibfiles(docs_source))
@@ -71,14 +93,14 @@ def find_unknown_citations(docs_source: Path) -> list[tuple[Path, str]]:
         path
         for suffix in ("*.md", "*.rst", "*.ipynb")
         for path in docs_source.rglob(suffix)
-        if "_build" not in path.parts and ".ipynb_checkpoints" not in path.parts
+        if not {"_build", ".ipynb_checkpoints"}
+        & set(path.relative_to(docs_source).parts)
     )
     for path in paths:
         for text in _texts(path):
             for match in _CITE_ROLE.finditer(text):
-                for key in match.group(1).split(","):
-                    key = key.strip()
-                    if key and key.lower() not in keys:
+                for key in _cited_keys(match.group(1)):
+                    if key.lower() not in keys:
                         unknown.append((path, key))
     return unknown
 
