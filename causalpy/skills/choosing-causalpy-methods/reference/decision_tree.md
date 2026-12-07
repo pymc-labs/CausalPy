@@ -12,11 +12,13 @@ Use this file as the canonical routing algorithm for choosing a CausalPy experim
 
 2. Check for unsupported goals before force-fitting.
 
-   If the user needs matching, mediation, survival models, causal forests/CATE, fuzzy RD, non-absorbing staggered treatment, augmented synthetic control, matrix completion, alternative staggered DiD estimators, or continuous/multi-arm treatment outside IV or kink settings, return the Not implemented in CausalPy output.
+   If the user needs matching, mediation, survival models, causal forests/CATE, fuzzy RD, non-absorbing staggered treatment, augmented synthetic control, matrix completion, alternative staggered DiD estimators, or continuous/multi-arm treatment outside IV, kink, or known-time segmented settings, return the Not implemented in CausalPy output.
+
+   A graded or staged intervention in one outcome series is not unsupported continuous treatment when its intensity changes at known times (a phased rollout, stepped price or dose changes, a gradual ramp-up). Continue to step 3. Continuous treatment here means estimating a dose-response curve across units or a continuously varying exposure.
 
 3. If assignment is a known intervention time, route by data topology.
 
-   If data is one outcome series with no donor units, compare InterruptedTimeSeries and PiecewiseITS.
+   If data is one outcome series with no donor units, compare InterruptedTimeSeries and PiecewiseITS. If treatment intensity changes in stages at several known times, prefer PiecewiseITS with one `step()` or `ramp()` term per change.
    If data is one treated outcome series plus one or more comparison/control series used as formula predictors, route to InterruptedTimeSeries as Comparative Interrupted Time Series (CITS), then compare against SyntheticControl if the user wants constrained donor weighting.
    If data is a wide panel where columns are units and at least one untreated donor unit is available, compare SyntheticControl and SyntheticDifferenceInDifferences.
    If data is a long panel with treated and control groups, compare DifferenceInDifferences, StaggeredDifferenceInDifferences, and PanelRegression.
@@ -62,7 +64,7 @@ Use when there is one outcome series, a known intervention time, and the counter
 
 ### `PiecewiseITS`
 
-Use when there is one outcome series and the estimand is an explicit level and/or slope change at one or more known interruption times, encoded through `step()` or `ramp()` formula terms. Do not use it for unknown changepoint discovery.
+Use when there is one outcome series and the estimand is an explicit level and/or slope change at one or more known interruption times, encoded through `step()` or `ramp()` formula terms. This includes graded or staged interventions whose intensity changes at known times. Do not use it for unknown changepoint discovery or for estimating a dose-response curve.
 
 ### `DifferenceInDifferences`
 
