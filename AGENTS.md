@@ -2,9 +2,9 @@
 
 Agent workflow for working in this repo. For codebase design and conventions, read [ARCHITECTURE.md](ARCHITECTURE.md) before core code changes. Do **not** load [CONTRIBUTING.md](CONTRIBUTING.md) by default — it is a long human-contributor guide (setup, permissions, PR etiquette). Consult it only when the task is explicitly about contributor workflow or onboarding humans.
 
-## Choosing a method: read the user skill first
+## Choosing a method
 
-Before you answer a causal-inference or method-choice question, or write an example notebook or doc that uses a CausalPy method, read [`causalpy/skills/choosing-causalpy-methods/SKILL.md`](causalpy/skills/choosing-causalpy-methods/SKILL.md). This includes plain-language impact questions ("did the campaign work?", the effect, lift, or impact of a rollout or policy) and design keywords such as pre/post, interrupted time series, DiD, synthetic control, regression discontinuity, IV, or IPW (full list in its [triggers](causalpy/skills/choosing-causalpy-methods/reference/triggers.md)). Auto-discovery does not scan `causalpy/skills/`, so open these files yourself. See [Skills](#skills).
+Before choosing a CausalPy method, answering a causal-inference question, or writing an example or notebook, read [`causalpy/skills/choosing-causalpy-methods/SKILL.md`](causalpy/skills/choosing-causalpy-methods/SKILL.md) and follow it. Once the method is chosen, use [`causalpy/skills/running-causalpy-experiments/SKILL.md`](causalpy/skills/running-causalpy-experiments/SKILL.md). These are user-facing skills, but they apply to maintainer work on examples and docs too.
 
 ## Existing functionality and API gaps
 
@@ -125,8 +125,6 @@ Repo-level agent skills are reserved for crucial CausalPy practice that does not
 
 `.agents/skills/` is the only tracked home for a future repo-level skill. Do not add one unless the practice is specific to this repository, changes an agent's decisions, and is a poor fit for `AGENTS.md` or `ARCHITECTURE.md`. There are currently no repo-level skills. See `.agents/skills/README.md`.
 
-User-facing skills live in `causalpy/skills/`. They teach agents how to use CausalPy for causal inference tasks. They are not maintainer workflows, they are not symlinked into developer skill-discovery paths, and they are distributed via [Decision AI Hub](https://hub.decision.ai). When they change, include a PR note or follow-up task to update the Hub copy after merge.
-
-The split is about distribution, not discovery. Writing examples, notebooks, or docs that choose a method still needs the user skills, so agents must read them in `causalpy/skills/`, starting with `choosing-causalpy-methods`.
+User-facing skills live in `causalpy/skills/`. They teach agents how to use CausalPy for causal inference tasks. They are not maintainer workflows, and they are not symlinked into developer skill-discovery paths. `skills.sh.json` points the skills CLI (`npx skills add`) at that directory. Do not add copies or stubs of them under `.agents/skills/`: the CLI would install those in place of the real skills.
 
 Do not commit local compatibility symlinks such as `.cursor/skills`, `.claude/skills`, or `.github/skills`. Do not commit `.cursor/`; editor and agent configuration stays with the developer.
