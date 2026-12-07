@@ -43,7 +43,7 @@ def docs_source(tmp_path):
     (tmp_path / "refs.bib").write_text(
         "@comment{ignored,}\n"
         "@string{jasa = {Journal}}\n"
-        "@article{Smith2020,\n  title = {A},\n}\n"
+        "@article{smith2020,\n  title = {A},\n}\n"
         "@book{jones2019, title = {B}}\n"
     )
     return tmp_path
@@ -64,9 +64,9 @@ def _notebook(markdown: str, code: str = "") -> str:
 
 
 def test_known_keys_pass_in_every_syntax(docs_source):
-    """Known keys pass in MyST and RST roles, lists, and any case."""
+    """Known keys pass in MyST and RST roles and in lists."""
     (docs_source / "page.md").write_text(
-        "See {cite:p}`smith2020` and {cite:t}`jones2019, SMITH2020` and {footcite}`jones2019`."
+        "See {cite:p}`smith2020` and {cite:t}`jones2019, smith2020` and {footcite}`jones2019`."
     )
     (docs_source / "glossary.rst").write_text(":footcite:t:`smith2020`\n")
     (docs_source / "nb.ipynb").write_text(_notebook("{cite:p}`jones2019`"))
@@ -100,6 +100,22 @@ def test_pre_and_post_text_are_not_part_of_the_key(docs_source):
     checker = _load_checker_module()
     assert checker.find_unknown_citations(docs_source) == [
         (docs_source / "page.md", "smith2021")
+    ]
+
+
+def test_cite_needs_exact_case_but_footcite_does_not(docs_source):
+    """``cite`` roles match keys exactly, ``footcite`` roles ignore case, as in Sphinx."""
+    (docs_source / "refs.bib").write_text("@article{Smith2020, title = {A}}\n")
+    (docs_source / "page.md").write_text(
+        "{cite:p}`Smith2020` {cite:p}`smith2020` {footcite:p}`SMITH2020`"
+    )
+    (docs_source / "glossary.rst").write_text(
+        ":cite:t:`smith2020` :footcite:t:`smith2020`\n"
+    )
+    checker = _load_checker_module()
+    assert checker.find_unknown_citations(docs_source) == [
+        (docs_source / "glossary.rst", "smith2020"),
+        (docs_source / "page.md", "smith2020"),
     ]
 
 

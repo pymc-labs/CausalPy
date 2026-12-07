@@ -7,7 +7,9 @@ can render as ``[?]`` on ``main`` unnoticed (issue #911). This script reads the
 scans ``.md``, ``.rst`` and notebook markdown cells under ``docs/source`` for
 MyST (``{cite:p}`key```) and RST (``:footcite:t:`key```) citation roles.
 
-Keys are compared case-insensitively, as pybtex does when Sphinx resolves them.
+Keys match as sphinxcontrib-bibtex resolves them: ``cite`` roles need the exact
+case of the ``.bib`` key, while ``footcite`` roles go through pybtex and ignore
+case.
 """
 
 from __future__ import annotations
@@ -46,12 +48,12 @@ def load_bibfiles(docs_source: Path) -> list[Path]:
 
 
 def load_keys(bibfiles: list[Path]) -> set[str]:
-    """Return the lower-cased entry keys defined in ``bibfiles``."""
+    """Return the entry keys defined in ``bibfiles``."""
     keys: set[str] = set()
     for bibfile in bibfiles:
         for entry_type, key in _BIB_ENTRY.findall(bibfile.read_text(encoding="utf-8")):
             if entry_type.lower() not in _NON_ENTRY_TYPES:
-                keys.add(key.lower())
+                keys.add(key)
     return keys
 
 
@@ -88,6 +90,7 @@ def _cited_keys(targets: str) -> list[str]:
 def find_unknown_citations(docs_source: Path) -> list[tuple[Path, str]]:
     """Return ``(file, key)`` for every cited key missing from the bibliography."""
     keys = load_keys(load_bibfiles(docs_source))
+    lower_keys = {key.lower() for key in keys}
     unknown: list[tuple[Path, str]] = []
     paths = sorted(
         path
@@ -99,8 +102,9 @@ def find_unknown_citations(docs_source: Path) -> list[tuple[Path, str]]:
     for path in paths:
         for text in _texts(path):
             for match in _CITE_ROLE.finditer(text):
+                foot = match.group(0).lstrip("{:").startswith("foot")
                 for key in _cited_keys(match.group(1)):
-                    if key.lower() not in keys:
+                    if (key.lower() not in lower_keys) if foot else (key not in keys):
                         unknown.append((path, key))
     return unknown
 
