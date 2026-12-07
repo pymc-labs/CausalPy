@@ -21,6 +21,7 @@ CausalPy welcomes contributions from interested individuals or groups. These gui
   - [Pathway overview](#pathway-overview)
   - [Levels in detail](#levels-in-detail)
   - [Decision process](#decision-process)
+  - [GitHub Actions event policy for pull_request_target](#github-actions-event-policy-for-pull_request_target)
   - [Role expectations checklist](#role-expectations-checklist)
   - [Appendix: Quick rubric for promotion](#appendix-quick-rubric-for-promotion)
 
@@ -588,13 +589,15 @@ Contributions are welcome from the community. This section describes how contrib
 
 Admin access is reserved for project leads and is not part of the contributor pathway. Admins handle repository settings, secrets, and GitHub Actions configuration.
 
-#### GitHub Actions event policy for pull_request_target
+### GitHub Actions event policy for pull_request_target
 
 Since 2 December 2026 GitHub blocks the `pull_request_target` event by default in public repositories that have no Actions event policy ([GitHub docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)). A blocked run ends as `startup_failure` with no jobs, and `gh run view` blames the workflow file even though the file is fine. The pull request automation in `assign-pr-author.yml`, `first-pr-assignment.yml`, `pr-issue-label-sync.yml`, `pr-issue-mention.yml`, and `welcome.yml` needs this event, because it labels, comments on, and assigns pull requests from forks, and the read-only `pull_request` token cannot do that. None of these workflows checks out or runs pull request code.
 
-The policy that allows them is kept in [`.github/actions-policies/pull-request-target.json`](./.github/actions-policies/pull-request-target.json). GitHub does not read this file: an admin applies it under Settings > Actions > Policies, or with `gh api -X POST -H "X-GitHub-Api-Version: 2026-03-10" repos/pymc-labs/CausalPy/actions/policies --input .github/actions-policies/pull-request-target.json`. To change an existing policy, use `PUT repos/pymc-labs/CausalPy/actions/policies/<policy id>` with the full body.
+The policy that allows them is kept in [`.github/actions-policies/pull-request-target.json`](./.github/actions-policies/pull-request-target.json). GitHub does not read this file: an admin applies it under Settings > Actions > Policies, or with `gh api -X POST -H "X-GitHub-Api-Version: 2026-03-10" repos/pymc-labs/CausalPy/actions/policies --input .github/actions-policies/pull-request-target.json`. To change an existing policy, send `PUT repos/pymc-labs/CausalPy/actions/policies/<policy id>` with the fields to change; leaving out `workflow_path` keeps the current targeting ([REST docs](https://docs.github.com/en/rest/actions/policies)).
 
-An event policy is an allowlist for the workflows it targets, and every applicable policy must allow a run. Keep the policy scoped to these files by path, and list every event they use: `welcome.yml` also runs on `issues`. A policy that targets every workflow and allows only `pull_request_target` would block the `pull_request` and `push` runs of CI. When a workflow starts or stops using `pull_request_target`, update the JSON file and the applied policy in the same pull request.
+An event policy is an allowlist for the workflows it targets. GitHub's docs say policies layer like rulesets and that organization and repository policies add to the restrictions set above them ([GitHub docs](https://docs.github.com/en/actions/how-tos/administer/control-workflow-execution#preparing-to-add-protections)). They do not say outright that every applicable policy must allow a run; that is our reading, and it is why a repository policy cannot loosen an organization one. Keep the policy scoped to these files by path, and list every event they use: `welcome.yml` also runs on `issues`. A policy that targets every workflow and allows only `pull_request_target` would block the `pull_request` and `push` runs of CI.
+
+`causalpy/tests/test_actions_event_policy.py` checks that the JSON file targets exactly the workflows that use `pull_request_target` and allows every event they use. When a workflow starts or stops using the event, or adds another event, update the JSON file in the same pull request, and have an admin apply the change after it merges.
 
 ### Role expectations checklist
 
