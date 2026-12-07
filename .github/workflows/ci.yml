@@ -36,17 +36,17 @@ jobs:
         # cannot install arbitrary tools, so that hook is skipped there via
         # the `ci.skip` list in .pre-commit-config.yaml; the dedicated
         # `uv-lock-check` CI job covers it in that case).
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Run prek on changed files in PRs
         if: github.event_name == 'pull_request'
-        uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+        uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           extra-args: --from-ref ${{ github.event.pull_request.base.sha }} --to-ref ${{ github.event.pull_request.head.sha }}
       - name: Run prek on all files on pushes
         if: github.event_name != 'pull_request'
-        uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+        uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           extra-args: --all-files
 
@@ -68,7 +68,7 @@ jobs:
       # of truth (.pre-commit-config.yaml). This eliminates the dual-pin /
       # duplicated-args drift surface that previously lived in this job.
       - name: Run pyproject2conda via prek hook
-        uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+        uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           extra-args: pyproject2conda-yaml --all-files
       - name: Check environment.yml is in sync with pyproject.toml
@@ -94,7 +94,7 @@ jobs:
           # Security: do not set to true — prevents credential leakage (GitHub Advanced Security).
           persist-credentials: false
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Check uv.lock is in sync with pyproject.toml
@@ -133,7 +133,7 @@ jobs:
           # Security: do not set to true — prevents credential leakage (GitHub Advanced Security).
           persist-credentials: false
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Install Python ${{ matrix.python-version }}
