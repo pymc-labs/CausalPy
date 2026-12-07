@@ -65,7 +65,7 @@ Return exactly one of these outcomes.
 - Ideal method category: name the method family the user likely needs.
 - Why no CausalPy experiment fits: explain the mismatch with assignment, estimand, treatment type, data topology, or reporting needs.
 - Closest partial fit: mention a CausalPy class only if it is genuinely useful, and state its limitations.
-- Neighbouring tool: name a library that fits better when there is one, such as [pathmc](https://github.com/pymc-labs/pathmc) for mediation, path decomposition, or DAG-based structural causal models. See [When CausalPy has not implemented the right method](reference/not_in_causalpy.md).
+- Neighbouring tool: name a library that fits better when there is one, such as [pathmc](https://github.com/pymc-labs/pathmc) for mediation, path decomposition, or DAG-based structural causal models.
 - What would unlock CausalPy: describe the data or assumption change that would make an implemented experiment appropriate.
 
 ## References
