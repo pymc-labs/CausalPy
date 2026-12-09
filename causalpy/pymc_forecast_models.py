@@ -343,7 +343,7 @@ class PyMCForecastModel:
                 )
             else:
                 result = self.forecaster.forecast(
-                    future_index=X.obs_ind.values,
+                    future_index=X.indexes["obs_ind"],
                     posterior=self._posterior,
                     random_seed=self.random_seed,
                 )
@@ -367,10 +367,10 @@ class PyMCForecastModel:
         mu = samples[expected_var if expected_var in samples else latent_var]
         mu = mu.rename({time_dim: "obs_ind"})
         y_hat = y_hat.rename({time_dim: "obs_ind"})
-        return self._to_inference_data(mu, y_hat, X.obs_ind.values)
+        return self._to_inference_data(mu, y_hat, X.indexes["obs_ind"])
 
     def _to_inference_data(
-        self, mu: xr.DataArray, y_hat: xr.DataArray, obs_ind: np.ndarray
+        self, mu: xr.DataArray, y_hat: xr.DataArray, obs_ind: pd.Index | np.ndarray
     ) -> xr.DataTree:
         """Rename schema dims onto CausalPy coords and wrap as a DataTree."""
 
