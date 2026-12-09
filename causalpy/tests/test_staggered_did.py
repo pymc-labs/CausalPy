@@ -25,7 +25,12 @@ from matplotlib import pyplot as plt
 from sklearn.linear_model import LinearRegression
 
 import causalpy as cp
+from causalpy.checks.pre_treatment_placebo import (
+    PreTreatmentPlaceboCheck,
+    _named_event_time,
+)
 from causalpy.data.simulate_data import generate_staggered_did_data
+from causalpy.pipeline import PipelineContext
 
 sample_kwargs = {"tune": 20, "draws": 20, "chains": 2, "cores": 2}
 
@@ -2705,3 +2710,290 @@ def test_staggered_did_att_event_time_includes_pre_and_post_treatment():
     fig, axes = result.plot()
     assert len(axes) == 1
     plt.close(fig)
+
+
+def test_fractional_pre_period_lag_is_not_event_time_zero():
+    """A lag in (-1, 0) stays pre-treatment and out of the post ATT."""
+    times = np.arange(0, 2.01, 0.25)
+    rows = []
+    for unit, cohort in ((0, 1.0), (1, np.inf)):
+        for time in times:
+            treated = int(unit == 0 and time >= 1.0)
+            rows.append(
+                {
+                    "unit": unit,
+                    "time": time,
+                    "treated": treated,
+                    "y": 6.0 if treated else 0.0,
+                    "treatment_time": cohort,
+                }
+            )
+    result = cp.StaggeredDifferenceInDifferences(
+        pd.DataFrame(rows),
+        formula="y ~ 1 + C(unit) + C(time)",
+        unit_variable_name="unit",
+        time_variable_name="time",
+        treated_variable_name="treated",
+        treatment_time_variable_name="treatment_time",
+        model=LinearRegression(),
+    ).fit()
+
+    table = result.result.att_event_time
+    assert -0.25 in set(table["event_time"])
+    assert table.loc[table["event_time"] == -0.25, "att"].iloc[0] == pytest.approx(0.0)
+    post = table[table["event_time"] >= 0]
+    assert (post["event_time"] < 0).sum() == 0
+    assert -0.25 not in set(post["event_time"])
+    assert post["att"].mean() == pytest.approx(6.0)
+    assert "was 6" in result.effect_summary().text
+    assert "was 3.75" not in result.effect_summary().text
+
+
+def test_datetime_time_column_uses_period_index():
+    """Month-start timestamps become period lags, not a timedelta cast."""
+    months = pd.date_range("2020-01-01", periods=6, freq="MS")
+    sentinel = pd.Timestamp("2099-01-01")
+    adoption = pd.Timestamp("2020-04-01")
+    rows = []
+    for unit, cohort in ((0, adoption), (1, sentinel)):
+        for time in months:
+            treated = int(unit == 0 and time >= adoption)
+            rows.append(
+                {
+                    "unit": unit,
+                    "time": time,
+                    "treated": treated,
+                    "y": 4.0 if treated else 1.0,
+                    "treatment_time": cohort,
+                }
+            )
+    result = cp.StaggeredDifferenceInDifferences(
+        pd.DataFrame(rows),
+        formula="y ~ 1 + C(unit) + C(time)",
+        unit_variable_name="unit",
+        time_variable_name="time",
+        treated_variable_name="treated",
+        treatment_time_variable_name="treatment_time",
+        never_treated_value=sentinel,
+        model=LinearRegression(),
+    ).fit()
+    treated = result.data[result.data["unit"] == 0]
+    assert treated["event_time"].tolist() == [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0]
+    assert result.data.loc[result.data["unit"] == 1, "event_time"].isna().all()
+    fig, axes = result.plot_group_time(show=False)
+    assert axes
+    plt.close(fig)
+    fig, axes = result.plot_group_time(show=False, x_axis="calendar_time")
+    assert axes
+    plt.close(fig)
+
+
+def _post_treatment_headline(result: cp.StaggeredDifferenceInDifferences) -> float:
+    table = result.result.att_event_time
+    post = table[table["event_time"] >= 0]
+    if "identified" in post.columns:
+        post = post[post["identified"]]
+    return float(post["att"].mean())
+
+
+def _month_start_effect_panel(second_cohort: pd.Timestamp) -> pd.DataFrame:
+    months = pd.date_range("2020-03-01", periods=4, freq="MS")
+    sentinel = pd.Timestamp("2099-01-01")
+    cohorts = {
+        0: pd.Timestamp("2020-04-01"),
+        1: second_cohort,
+        2: sentinel,
+    }
+    rows = []
+    for unit, cohort in cohorts.items():
+        for time in months:
+            treated = int(cohort != sentinel and time >= cohort)
+            if not treated:
+                outcome = 0.0
+            elif time == months[months >= cohort][0]:
+                outcome = 10.0
+            else:
+                outcome = 1.0
+            rows.append(
+                {
+                    "unit": unit,
+                    "time": time,
+                    "treated": treated,
+                    "y": outcome,
+                    "treatment_time": cohort,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _fit_month_panel(frame: pd.DataFrame) -> cp.StaggeredDifferenceInDifferences:
+    return cp.StaggeredDifferenceInDifferences(
+        frame,
+        formula="y ~ 1 + C(unit) + C(time)",
+        unit_variable_name="unit",
+        time_variable_name="time",
+        treated_variable_name="treated",
+        treatment_time_variable_name="treatment_time",
+        never_treated_value=pd.Timestamp("2099-01-01"),
+        model=LinearRegression(),
+    ).fit()
+
+
+def test_off_grid_treatment_time_does_not_change_headline():
+    """A non-observation timestamp must not become its own period."""
+    on_grid = _fit_month_panel(_month_start_effect_panel(pd.Timestamp("2020-05-01")))
+    off_grid = _fit_month_panel(_month_start_effect_panel(pd.Timestamp("2020-04-15")))
+    on_headline = _post_treatment_headline(on_grid)
+    off_headline = _post_treatment_headline(off_grid)
+    assert on_headline == pytest.approx(4.0)
+    assert off_headline == pytest.approx(on_headline)
+    assert pd.Timestamp("2020-04-15") not in set(off_grid.data["time"])
+
+
+def test_timedelta_time_column_uses_period_index():
+    """A timedelta time column is a period index, not a float cast of the delta."""
+    days = pd.to_timedelta([0, 1, 2], unit="D")
+    sentinel = pd.Timedelta(days=99)
+    adoption = pd.Timedelta(days=1)
+    rows = []
+    for unit, cohort in ((0, adoption), (1, sentinel)):
+        for time in days:
+            treated = int(unit == 0 and time >= adoption)
+            rows.append(
+                {
+                    "unit": unit,
+                    "time": time,
+                    "treated": treated,
+                    "y": 3.0 if treated else 0.0,
+                    "treatment_time": cohort,
+                }
+            )
+    result = cp.StaggeredDifferenceInDifferences(
+        pd.DataFrame(rows),
+        formula="y ~ 1 + C(unit) + C(time)",
+        unit_variable_name="unit",
+        time_variable_name="time",
+        treated_variable_name="treated",
+        treatment_time_variable_name="treatment_time",
+        never_treated_value=sentinel,
+        model=LinearRegression(),
+    )
+    assert result.data.loc[result.data["unit"] == 0, "event_time"].tolist() == [
+        -1.0,
+        0.0,
+        1.0,
+    ]
+    assert result.data.loc[result.data["unit"] == 1, "event_time"].isna().all()
+
+
+def test_placebo_sentence_names_fractional_lag():
+    """A failing pre-period lag is named as stored, not truncated with int."""
+    years = [2009, 2010, 2011, 2012]
+    cohorts = {0: 2010.5, 1: 2010.5, 2: 2011.5, 3: 2011.5, 4: np.inf}
+    rows = []
+    for unit, cohort in cohorts.items():
+        for time in years:
+            last_pre_year = time < cohort and time + 1 >= cohort
+            rows.append(
+                {
+                    "unit": unit,
+                    "time": time,
+                    "treated": int(np.isfinite(cohort) and time >= cohort),
+                    "y": 5.0 if last_pre_year else 0.0,
+                    "treatment_time": cohort,
+                }
+            )
+    result = cp.StaggeredDifferenceInDifferences(
+        pd.DataFrame(rows),
+        formula="y ~ 1 + C(unit) + C(time)",
+        unit_variable_name="unit",
+        time_variable_name="time",
+        treated_variable_name="treated",
+        treatment_time_variable_name="treatment_time",
+        model=LinearRegression(),
+    ).fit()
+    text = result.effect_summary().text
+    check = PreTreatmentPlaceboCheck().run(result, PipelineContext(data=result.data))
+    differing = check.metadata["event_times_differing"]
+    assert -0.5 in differing
+    assert 0 not in differing
+    assert "-0.5" in text
+    assert "event times -1, 0" not in text
+    assert "event times 0 " not in text
+
+
+def test_treatment_time_after_last_observation_is_rejected():
+    """A treatment time with no observation at or after it is not a period."""
+    months = pd.date_range("2020-01-01", periods=3, freq="MS")
+    late = pd.Timestamp("2021-06-01")
+    sentinel = pd.Timestamp("2099-01-01")
+    rows = [
+        {
+            "unit": unit,
+            "time": time,
+            "treated": 0,
+            "y": 0.0,
+            "treatment_time": cohort,
+        }
+        for unit, cohort in ((0, late), (1, sentinel))
+        for time in months
+    ]
+    with pytest.raises(cp.custom_exceptions.DataException, match="time.*2021-06-01"):
+        cp.StaggeredDifferenceInDifferences(
+            pd.DataFrame(rows),
+            formula="y ~ 1 + C(unit) + C(time)",
+            unit_variable_name="unit",
+            time_variable_name="time",
+            treated_variable_name="treated",
+            treatment_time_variable_name="treatment_time",
+            never_treated_value=sentinel,
+            model=LinearRegression(),
+        )
+
+
+def test_numeric_calendar_facet_marks_half_period_before_treatment():
+    """An integer calendar axis still draws the boundary half a period early."""
+    df = generate_staggered_did_data(
+        n_units=6,
+        n_time_periods=6,
+        treatment_cohorts={2: 2, 4: 2},
+        seed=1,
+    )
+    result = cp.StaggeredDifferenceInDifferences(
+        df,
+        formula="y ~ 1 + C(unit) + C(time)",
+        unit_variable_name="unit",
+        time_variable_name="time",
+        treated_variable_name="treated",
+        model=LinearRegression(),
+    ).fit()
+    fig, axes = result.plot_group_time(
+        layout="facet", x_axis="calendar_time", show=False
+    )
+    for ax, cohort in zip(axes, result.cohorts, strict=True):
+        boundaries = [
+            float(line.get_xdata()[0])
+            for line in ax.get_lines()
+            if len(line.get_xdata())
+            and np.allclose(line.get_xdata(), line.get_xdata()[0])
+        ]
+        assert cohort - 0.5 in boundaries
+    plt.close(fig)
+
+
+def test_calendar_period_returns_none_when_the_lag_is_not_a_period():
+    """Datetime period lookup refuses a missing, off-index, or fractional lag."""
+    result = _fit_month_panel(_month_start_effect_panel(pd.Timestamp("2020-05-01")))
+    cohort = result.cohorts[0]
+    assert result._calendar_period(cohort, 0.0) == cohort
+    assert result._calendar_period(pd.Timestamp("2099-01-01"), 0.0) is None
+    assert result._calendar_period(cohort, 0.5) is None
+    result._cohort_origin_time = lambda _cohort: pd.Timestamp("1990-01-01")
+    assert result._calendar_period(cohort, 0.0) is None
+
+
+def test_named_event_time_unwraps_numpy_scalar():
+    """A numpy lag becomes a Python number so prose does not keep the wrapper."""
+    named = _named_event_time(np.float64(-0.5))
+    assert named == -0.5
+    assert type(named) is float
