@@ -434,6 +434,7 @@ def test_committed_report_matches_the_policy_and_the_panel_counts() -> None:
 
 
 @pytest.mark.nightly
+@pytest.mark.qualification
 def test_repeated_data_study_obeys_the_protocol() -> None:
     """Re-run the bounded study. Do not require bit-identical draws.
 
