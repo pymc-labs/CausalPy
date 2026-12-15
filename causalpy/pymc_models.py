@@ -972,17 +972,18 @@ def _graph_y_hat_prior(model: "PyMCModel") -> Prior:
         The ``y_hat`` prior to create the likelihood from.
     """
     prior = model.priors["y_hat"]
-    if prior is not getattr(model, "_data_scaled_y_hat", None):
+    scaled = getattr(model, "_data_scaled_y_hat", None)
+    if scaled is None or prior is not scaled:
         return prior
     rate = pm.Data(
         "y_hat_sigma_rate",
-        np.asarray(prior.parameters["sigma"].parameters["lam"], dtype=float),
+        np.asarray(scaled.parameters["sigma"].parameters["lam"], dtype=np.float64),
         dims="treated_units",
     )
     return Prior(
         "Normal",
         sigma=Prior("Exponential", lam=rate, dims=["treated_units"]),
-        dims=prior.dims,
+        dims=scaled.dims,
     )
 
 
@@ -1075,7 +1076,7 @@ class WeightedSumFitter(PyMCModel):
                 "Dirichlet", a=np.ones(X.shape[1]), dims=["treated_units", "coeffs"]
             ),
         }
-        self._data_scaled_y_hat = None
+        self._data_scaled_y_hat: Prior | None = None
         if _uses_stock_y_hat_default(self) and "y_hat" not in (self._user_priors or {}):
             self._data_scaled_y_hat = _data_scaled_y_hat_prior(y)
             priors["y_hat"] = self._data_scaled_y_hat
@@ -1272,7 +1273,7 @@ class SoftmaxWeightedSumFitter(PyMCModel):
                 dims=["treated_units", "coeffs_raw"],
             ),
         }
-        self._data_scaled_y_hat = None
+        self._data_scaled_y_hat: Prior | None = None
         if _uses_stock_y_hat_default(self) and "y_hat" not in (self._user_priors or {}):
             self._data_scaled_y_hat = _data_scaled_y_hat_prior(y)
             priors["y_hat"] = self._data_scaled_y_hat
