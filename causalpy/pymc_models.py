@@ -946,6 +946,46 @@ def _data_scaled_y_hat_prior(y: xr.DataArray) -> Prior:
     )
 
 
+def _graph_y_hat_prior(model: "PyMCModel") -> Prior:
+    """Return the ``y_hat`` prior to build, with a data-scaled noise rate as data.
+
+    The data-scaled default keeps each treated unit's rate as a numeric array,
+    which is what ``model.priors`` reports. Built as written, those numbers
+    would be literals in the PyMC graph, so every new dataset would compile its
+    own PyTensor and Numba functions, a cost paid again by every refit in the
+    synthetic-control planner, historical validation and power curves.
+    Registering the rates as ``pm.Data`` named
+    ``y_hat_sigma_rate`` keeps the graph the same for every dataset of one
+    shape, so compiled functions are reused. The prior and its numbers are
+    unchanged. Any other ``y_hat`` prior is returned as it is.
+
+    Call it inside the model context.
+
+    Parameters
+    ----------
+    model : PyMCModel
+        Model whose effective priors are being built.
+
+    Returns
+    -------
+    Prior
+        The ``y_hat`` prior to create the likelihood from.
+    """
+    prior = model.priors["y_hat"]
+    if prior is not getattr(model, "_data_scaled_y_hat", None):
+        return prior
+    rate = pm.Data(
+        "y_hat_sigma_rate",
+        np.asarray(prior.parameters["sigma"].parameters["lam"], dtype=float),
+        dims="treated_units",
+    )
+    return Prior(
+        "Normal",
+        sigma=Prior("Exponential", lam=rate, dims=["treated_units"]),
+        dims=prior.dims,
+    )
+
+
 def _format_treated_units(units: np.ndarray) -> str:
     """Render treated-unit labels for use in diagnostics."""
     return ", ".join(repr(str(unit)) for unit in units)
@@ -1035,8 +1075,10 @@ class WeightedSumFitter(PyMCModel):
                 "Dirichlet", a=np.ones(X.shape[1]), dims=["treated_units", "coeffs"]
             ),
         }
+        self._data_scaled_y_hat = None
         if _uses_stock_y_hat_default(self) and "y_hat" not in (self._user_priors or {}):
-            priors["y_hat"] = _data_scaled_y_hat_prior(y)
+            self._data_scaled_y_hat = _data_scaled_y_hat_prior(y)
+            priors["y_hat"] = self._data_scaled_y_hat
         return priors
 
     def build_model(
@@ -1065,7 +1107,9 @@ class WeightedSumFitter(PyMCModel):
             mu = pm.Deterministic(
                 "mu", pt.dot(X, beta.T), dims=["obs_ind", "treated_units"]
             )
-            self.priors["y_hat"].create_likelihood_variable("y_hat", mu=mu, observed=y)
+            _graph_y_hat_prior(self).create_likelihood_variable(
+                "y_hat", mu=mu, observed=y
+            )
 
 
 def _softmax_simplex_weights(
@@ -1228,8 +1272,10 @@ class SoftmaxWeightedSumFitter(PyMCModel):
                 dims=["treated_units", "coeffs_raw"],
             ),
         }
+        self._data_scaled_y_hat = None
         if _uses_stock_y_hat_default(self) and "y_hat" not in (self._user_priors or {}):
-            priors["y_hat"] = _data_scaled_y_hat_prior(y)
+            self._data_scaled_y_hat = _data_scaled_y_hat_prior(y)
+            priors["y_hat"] = self._data_scaled_y_hat
         return priors
 
     def build_model(
@@ -1274,7 +1320,7 @@ class SoftmaxWeightedSumFitter(PyMCModel):
             mu = pm.Deterministic(
                 "mu", pt.dot(X, beta.T), dims=["obs_ind", "treated_units"]
             )
-            self.priors["y_hat"].create_likelihood_variable(
+            _graph_y_hat_prior(self).create_likelihood_variable(
                 "y_hat", mu=mu, observed=y_data
             )
 
