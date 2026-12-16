@@ -30,6 +30,8 @@ import pandas as pd
 import pytest
 import xarray as xr
 from pymc_extras.prior import Prior
+from pytensor.graph.basic import Constant, equal_computations
+from pytensor.graph.traversal import graph_inputs
 
 import causalpy as cp
 from causalpy.pymc_models import (
@@ -669,3 +671,77 @@ def test_opt_out_leaves_the_callers_model_untouched(mock_pymc_sample, fitter_cls
     assert result.model is not source_model
     assert source_model._user_priors is None
     assert source_model.idata is None
+
+
+def _build_direct(fitter_cls, scale, seed, **kwargs):
+    """Build a stock fitter's graph on one treated unit without sampling."""
+    df, tt, treated = _make_data([scale], seed=seed)
+    X, y = _pre_treatment_design(df, tt, treated)
+    model = _fitter(fitter_cls, **kwargs)
+    model.build(
+        X,
+        y,
+        coords={
+            "obs_ind": X.obs_ind.values,
+            "coeffs": X.coeffs.values,
+            "treated_units": y.treated_units.values,
+        },
+    )
+    return model, df, tt, treated
+
+
+def _non_constant_inputs(model):
+    """Return the logp graph's free inputs (values and data), ordered by name."""
+    logp = model.logp()
+    inputs = [v for v in graph_inputs([logp]) if not isinstance(v, Constant)]
+    return logp, sorted(inputs, key=lambda v: str(v.name))
+
+
+@pytest.mark.parametrize("fitter_cls", FITTERS)
+def test_data_scaled_rate_enters_the_graph_as_data(fitter_cls):
+    """The rate is graph data, while ``priors`` still reports the numbers."""
+    model, df, tt, treated = _build_direct(fitter_cls, scale=1.0, seed=1)
+    expected = _expected_lam(df, tt, treated)
+    assert "y_hat_sigma_rate" in {v.name for v in model.data_vars}
+    np.testing.assert_allclose(model["y_hat_sigma_rate"].get_value(), expected)
+    lam = model.priors["y_hat"].parameters["sigma"].parameters["lam"]
+    assert isinstance(lam, np.ndarray)
+    np.testing.assert_allclose(lam, expected)
+
+
+@pytest.mark.parametrize("fitter_cls", FITTERS)
+def test_datasets_of_one_shape_build_the_same_logp_graph(fitter_cls):
+    """Refits on new data must reuse compiled functions.
+
+    PyTensor and Numba cache compiled functions by graph. When the data-scaled
+    rate was a literal in the graph, every dataset built a different graph and
+    recompiled, which made the planner's repeated fits and the nightly
+    qualification studies several times slower. Two datasets with different
+    scales and the same shape must give the same graph once their values and
+    data inputs are matched up.
+    """
+    first, *_ = _build_direct(fitter_cls, scale=1.0, seed=1)
+    second, *_ = _build_direct(fitter_cls, scale=1000.0, seed=2)
+    first_logp, first_inputs = _non_constant_inputs(first)
+    second_logp, second_inputs = _non_constant_inputs(second)
+    assert [v.name for v in first_inputs] == [v.name for v in second_inputs]
+    assert equal_computations(
+        [first_logp], [second_logp], in_xs=first_inputs, in_ys=second_inputs
+    )
+    assert not np.allclose(
+        first["y_hat_sigma_rate"].get_value(), second["y_hat_sigma_rate"].get_value()
+    )
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.parametrize("fitter_cls", FITTERS)
+def test_explicit_y_hat_prior_adds_no_rate_data(fitter_cls):
+    """Only the data-scaled default is rebuilt around a data rate."""
+    custom = Prior(
+        "Normal",
+        sigma=Prior("Exponential", lam=3.0, dims=["treated_units"]),
+        dims=["obs_ind", "treated_units"],
+    )
+    model, *_ = _build_direct(fitter_cls, scale=1.0, seed=1, priors={"y_hat": custom})
+    assert "y_hat_sigma_rate" not in {v.name for v in model.data_vars}
+    assert model.priors["y_hat"] is custom
