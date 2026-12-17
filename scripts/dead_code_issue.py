@@ -90,7 +90,7 @@ def _markdown(
     else:
         lines.append("No review candidates.")
     if prefix:
-        lines[:0] = [prefix, ""]
+        lines[:1] = [prefix, ""]
     lines.extend(
         [
             "",
@@ -276,12 +276,20 @@ def main() -> int:
     summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
     report = None
     invalid_report = False
+    report_error = ""
     if not args.failed:
         try:
             report = json.loads(Path("dead-code-report.json").read_text())
             _validate_report(report, os.environ.get("GITHUB_SHA"))
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            summary_path.write_text(f"Dead-code report invalid: {exc}\n")
+        except (
+            OSError,
+            json.JSONDecodeError,
+            ValueError,
+            KeyError,
+            AttributeError,
+            TypeError,
+        ) as exc:
+            report_error = f"Dead-code report invalid: {exc}\n\n"
             invalid_report = True
     update(
         report,
@@ -289,7 +297,7 @@ def main() -> int:
         manual,
         run_url,
         GitHub(os.environ["GITHUB_REPOSITORY"]),
-        lambda text: summary_path.write_text(text + "\n"),
+        lambda text: summary_path.write_text(report_error + text + "\n"),
     )
     return int(args.failed or invalid_report)
 
