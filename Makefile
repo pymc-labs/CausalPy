@@ -64,7 +64,7 @@ typecheck: ## Run mypy over causalpy (scope and per-module allowlist in pyprojec
 	mypy
 
 check-notebook-calls: ## Check notebook calls for unknown, missing, and excess arguments
-	ty check --python .venv --ignore all --error unknown-argument --error missing-argument --error too-many-positional-arguments docs/source/notebooks
+	ty check --python "$$(python -c 'import sys; print(sys.executable)')" --ignore all --error unknown-argument --error missing-argument --error too-many-positional-arguments docs/source/notebooks
 
 dead-code: ## Print the full Vulture scan and scoped review candidates
 	python scripts/dead_code_report.py --revision "$$(git rev-parse HEAD)"
