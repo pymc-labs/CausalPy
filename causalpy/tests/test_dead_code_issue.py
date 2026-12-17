@@ -32,7 +32,9 @@ class MockGitHub:
 
 def report(revision="abc", candidates=None):
     return {
-        "revision": revision,
+        "schema_version": 1,
+        "revision": "a" * 40,
+        "roots": ["causalpy", "scripts"],
         "candidates": candidates or [],
         "full_scan": [],
         "scanned_file_count": 4,
@@ -43,6 +45,7 @@ def candidate(line=10):
     return {
         "id": "stable-id",
         "path": "causalpy/foo.py",
+        "scope": "",
         "line": line,
         "url": f"https://example/{line}",
         "kind": "function",
@@ -57,6 +60,7 @@ def issue(title, marker, body="", number=1):
         "title": title,
         "body": marker + body,
         "user": {"login": "github-actions[bot]"},
+        "state": "open",
     }
 
 
