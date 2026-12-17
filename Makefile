@@ -8,7 +8,7 @@ PACKAGE_DIR = causalpy
 # COMMANDS                                                                      #
 #################################################################################
 
-.PHONY: init setup setup-conda lint check_lint typecheck check-exports check-architecture test test-nightly test-correctness test-patch-cov uml gallery html cleandocs doctest run_notebooks_full help release-patch release-minor release-major release-publish
+.PHONY: init setup setup-conda lint check_lint typecheck check-exports check-architecture dead-code test test-nightly test-correctness test-patch-cov uml gallery html cleandocs doctest run_notebooks_full help release-patch release-minor release-major release-publish
 
 # Patch coverage must be measured against the branch the PR actually targets.
 # While the 1.0 transition branch exists, work branched from it targets it, not
@@ -62,6 +62,9 @@ check_lint: ## Check code formatting and linting without making changes
 
 typecheck: ## Run mypy over causalpy (scope and per-module allowlist in pyproject.toml)
 	mypy
+
+dead-code: ## Print the full Vulture scan and scoped review candidates
+	python scripts/dead_code_report.py --revision "$$(git rev-parse HEAD)"
 
 check-exports: ## Verify public API export and documentation wiring
 	python scripts/check_public_exports.py --check

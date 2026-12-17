@@ -84,6 +84,7 @@ forecast = [
 ]
 dev = [
     "prek",
+    "vulture==2.16",
     # Pinned: a type checker that floats turns an untouched branch red whenever upstream ships new checks. Bump deliberately, with the allowlist in [tool.mypy] re-measured (issue #1127). TOML cannot share the value, so the same pin appears in the ``lint`` extra below and the two must be bumped together.
     "mypy==2.4.1",
     "twine",
@@ -124,6 +125,7 @@ docs = [
 # The mypy pin here must match the one in the ``dev`` extra above; TOML cannot share the value, so bump both together.
 lint = ["prek", "ruff", "mypy==2.4.1"]
 test = [
+    "vulture==2.16",
     "pytest",
     "pytest-cov",
     "pytest-xdist",
