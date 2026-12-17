@@ -1,0 +1,108 @@
+#   Copyright 2026 - 2026 The PyMC Labs Developers
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+from scripts.dead_code_issue import FAILURE_MARKER, REVIEW_MARKER, update
+
+
+class MockGitHub:
+    def __init__(self, issues=None):
+        self.data = issues or []
+        self.calls = []
+
+    def issues(self):
+        self.calls.append(("list",))
+        return self.data
+
+    def create(self, title, body):
+        self.calls.append(("create", title, body))
+
+    def edit(self, number, **data):
+        self.calls.append(("edit", number, data))
+
+
+def report(revision="abc", candidates=None):
+    return {
+        "revision": revision,
+        "candidates": candidates or [],
+        "full_scan": [],
+        "scanned_file_count": 4,
+    }
+
+
+def candidate(line=10):
+    return {
+        "id": "stable-id",
+        "path": "causalpy/foo.py",
+        "line": line,
+        "url": f"https://example/{line}",
+        "kind": "function",
+        "symbol": "unused",
+        "confidence": 100,
+    }
+
+
+def issue(title, marker, body="", number=1):
+    return {
+        "number": number,
+        "title": title,
+        "body": marker + body,
+        "user": {"login": "github-actions[bot]"},
+    }
+
+
+def test_first_candidates_create_review_issue():
+    gh = MockGitHub()
+    update(report(candidates=[candidate()]), False, False, "run", gh, lambda _: None)
+    assert gh.calls[1][0:2] == ("create", "Weekly dead-code review")
+    assert REVIEW_MARKER in gh.calls[1][2]
+
+
+def test_repeated_candidates_and_line_movement_leave_issue_untouched():
+    prior = issue(
+        "Weekly dead-code review",
+        REVIEW_MARKER,
+        '\n<!-- candidates-json:[{"id": "stable-id", "line": 10}] -->',
+    )
+    gh = MockGitHub([prior])
+    update(report(candidates=[candidate(25)]), False, False, "run", gh, lambda _: None)
+    assert gh.calls == [("list",)]
+
+
+def test_candidate_change_updates_and_empty_set_closes_review():
+    prior = issue(
+        "Weekly dead-code review", REVIEW_MARKER, "\n<!-- candidates-json:[] -->"
+    )
+    gh = MockGitHub([prior])
+    update(report(candidates=[candidate()]), False, False, "run", gh, lambda _: None)
+    assert gh.calls[-1][0] == "edit"
+    gh = MockGitHub([issue("Weekly dead-code review", REVIEW_MARKER)])
+    update(report(), False, False, "run", gh, lambda _: None)
+    assert gh.calls[-1] == ("edit", 1, {"state": "closed"})
+
+
+def test_failure_then_recovery_tracks_separate_issue():
+    gh = MockGitHub()
+    update(None, True, False, "run", gh, lambda _: None)
+    assert gh.calls[-1][1] == "Weekly dead-code scan failing"
+    failure = issue("Weekly dead-code scan failing", FAILURE_MARKER)
+    gh = MockGitHub([failure])
+    update(report(), False, False, "run", gh, lambda _: None)
+    assert gh.calls[-1] == ("edit", 1, {"state": "closed"})
+
+
+def test_manual_dispatch_only_writes_summary():
+    gh = MockGitHub()
+    summaries = []
+    update(report(candidates=[candidate()]), False, True, "run", gh, summaries.append)
+    assert gh.calls == []
+    assert summaries
