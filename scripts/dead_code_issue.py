@@ -26,10 +26,9 @@ def _managed(
         (
             issue
             for issue in issues
-            if issue.get("title") == title
-            and issue.get("user", {}).get("login") == "github-actions[bot]"
+            if issue.get("user", {}).get("login") == "github-actions[bot]"
             and not issue.get("pull_request")
-            and marker in issue.get("body", "")
+            and marker in (issue.get("body") or "")
         ),
         None,
     )
@@ -54,9 +53,11 @@ def _markdown(
         except (IndexError, ValueError, TypeError):
             old = {}
     added, removed = current.keys() - old.keys(), old.keys() - current.keys()
+    previous_body = previous.get("body", "") if previous else ""
+    prefix = previous_body.split(GENERATED_START, 1)[0].strip()
     human_notes = (
-        previous.get("body", "").split(GENERATED_END, 1)[-1].strip()
-        if previous and GENERATED_END in previous.get("body", "")
+        previous_body.split(GENERATED_END, 1)[-1].strip()
+        if GENERATED_END in previous_body
         else ""
     )
     lines = [
@@ -88,6 +89,8 @@ def _markdown(
         )
     else:
         lines.append("No review candidates.")
+    if prefix:
+        lines[:0] = [prefix, ""]
     lines.extend(
         [
             "",
@@ -178,7 +181,7 @@ def update(
             gh.edit(review["number"], body=body, state="open")
         else:
             gh.create(REVIEW_TITLE, body)
-    elif review:
+    elif review and review.get("state") == "open":
         gh.edit(review["number"], state="closed")
     failure = _managed(issues, FAILURE_TITLE, FAILURE_MARKER)
     if failure and failure.get("state") == "open":
@@ -271,36 +274,24 @@ def main() -> int:
     manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
     run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
     summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
-    try:
-        report = (
-            None
-            if args.failed
-            else json.loads(Path("dead-code-report.json").read_text())
-        )
-        update(
-            report,
-            args.failed,
-            manual,
-            run_url,
-            GitHub(os.environ["GITHUB_REPOSITORY"]),
-            lambda text: summary_path.write_text(text + "\n"),
-        )
-        if args.failed:
-            return 1
-    except Exception as exc:
-        error_text = str(exc)
-        update(
-            None,
-            True,
-            manual,
-            run_url,
-            GitHub(os.environ["GITHUB_REPOSITORY"]),
-            lambda text: summary_path.write_text(text + f"\n\n{error_text}\n"),
-        )
-        if not manual:
-            raise
-        return 1
-    return 0
+    report = None
+    invalid_report = False
+    if not args.failed:
+        try:
+            report = json.loads(Path("dead-code-report.json").read_text())
+            _validate_report(report, os.environ.get("GITHUB_SHA"))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            summary_path.write_text(f"Dead-code report invalid: {exc}\n")
+            invalid_report = True
+    update(
+        report,
+        args.failed or invalid_report,
+        manual,
+        run_url,
+        GitHub(os.environ["GITHUB_REPOSITORY"]),
+        lambda text: summary_path.write_text(text + "\n"),
+    )
+    return int(args.failed or invalid_report)
 
 
 if __name__ == "__main__":

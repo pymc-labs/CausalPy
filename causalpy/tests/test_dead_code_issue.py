@@ -153,3 +153,41 @@ def test_markdown_shows_candidate_additions_and_removals_and_preserves_notes():
     assert "Removed" in body
     assert "Human note" in body
     assert "Added" in body
+
+
+def test_markdown_preserves_human_notes_before_generated_section():
+    previous = issue(
+        "A renamed issue title",
+        REVIEW_MARKER + "\nHuman note before generated section\n"
+        "<!-- dead-code-generated:start -->\n<!-- candidates-json:[] -->\n"
+        "<!-- dead-code-generated:end -->",
+    )
+    body = _markdown(report(candidates=[candidate()]), "run", previous)
+    assert body.startswith(REVIEW_MARKER + "\nHuman note before generated section")
+
+
+def test_managed_issue_matches_marker_and_bot_even_with_null_body_and_other_titles():
+    gh = MockGitHub(
+        [
+            {
+                "number": 1,
+                "title": "Weekly dead-code review",
+                "body": None,
+                "user": {"login": "github-actions[bot]"},
+                "state": "open",
+            },
+            issue("Renamed by maintainer", REVIEW_MARKER),
+        ]
+    )
+    update(report(candidates=[candidate()]), False, False, "run", gh, lambda _: None)
+    assert gh.calls[-1][0:2] == ("edit", 1)
+
+
+def test_empty_scan_does_not_close_already_closed_review_issue():
+    prior = issue("Weekly dead-code review", REVIEW_MARKER)
+    prior["state"] = "closed"
+    gh = MockGitHub([prior])
+    update(report(), False, False, "run", gh, lambda _: None)
+    assert not any(
+        call[0] == "edit" and call[2].get("state") == "closed" for call in gh.calls
+    )
