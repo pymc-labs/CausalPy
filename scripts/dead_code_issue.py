@@ -285,6 +285,8 @@ def main() -> int:
             GitHub(os.environ["GITHUB_REPOSITORY"]),
             lambda text: summary_path.write_text(text + "\n"),
         )
+        if args.failed:
+            return 1
     except Exception as exc:
         error_text = str(exc)
         update(
