@@ -185,13 +185,17 @@ def update(
         gh.edit(failure["number"], state="closed")
 
 
-def _validate_report(report: dict[str, Any]) -> None:
+def _validate_report(
+    report: dict[str, Any], expected_revision: str | None = None
+) -> None:
     if (
         report.get("schema_version") != 1
         or not isinstance(report.get("revision"), str)
         or len(report["revision"]) != 40
     ):
         raise ValueError("Invalid dead-code report metadata")
+    if expected_revision and report["revision"] != expected_revision:
+        raise ValueError("Report revision does not match workflow revision")
     if (
         report.get("roots") != ["causalpy", "scripts"]
         or not isinstance(report.get("scanned_file_count"), int)
@@ -203,6 +207,41 @@ def _validate_report(report: dict[str, Any]) -> None:
     ):
         raise ValueError("Invalid dead-code findings")
     ids: set[str] = set()
+    findings = report["full_scan"]
+    if any(
+        not isinstance(item, dict)
+        or not {"path", "line", "name", "kind", "confidence"} <= item.keys()
+        for item in findings
+    ):
+        raise ValueError("Malformed full scan findings")
+
+    def eligible(item: dict[str, Any]) -> bool:
+        name = item["name"]
+        return (
+            item["path"].startswith("causalpy/")
+            and not item["path"].startswith("causalpy/tests/")
+            and (
+                item["confidence"] == 100
+                or (
+                    item["kind"] in {"function", "method", "class"}
+                    and name.startswith("_")
+                    and not name.startswith("__")
+                )
+            )
+        )
+
+    expected_rows = sorted(
+        (item["path"], item["line"], item["name"], item["kind"], item["confidence"])
+        for item in findings
+        if eligible(item)
+    )
+    actual_rows = sorted(
+        (item["path"], item["line"], item["symbol"], item["kind"], item["confidence"])
+        for item in report["candidates"]
+        if isinstance(item, dict)
+    )
+    if expected_rows != actual_rows:
+        raise ValueError("Candidate list does not match full scan")
     for candidate in report["candidates"]:
         if (
             not isinstance(candidate, dict)

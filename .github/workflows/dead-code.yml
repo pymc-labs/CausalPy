@@ -47,17 +47,18 @@ jobs:
 
   report:
     needs: scan
-    if: always() && github.event_name == 'schedule' && vars.DEAD_CODE_ISSUE_WRITES == 'enabled'
+    if: always() && github.event_name == 'schedule' && github.run_attempt == 1 && vars.DEAD_CODE_ISSUE_WRITES == 'enabled'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       issues: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        id: download
         if: needs.scan.result == 'success'
         continue-on-error: true
         with:
-          name: dead-code-report-${{ github.run_id }}
+          name: dead-code-report-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Fetch trusted reporter at scheduled revision
         run: curl --fail --silent --show-error "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/scripts/dead_code_issue.py" -o "$RUNNER_TEMP/dead_code_issue.py"
       - name: Update managed issues and summary
@@ -66,7 +67,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_EVENT_NAME: schedule
         run: |
-          if [ '${{ needs.scan.result }}' = success ] && [ -f dead-code-report.json ]; then
+          if [ '${{ needs.scan.result }}' = success ] && [ '${{ steps.download.outcome }}' = success ] && [ -f dead-code-report.json ]; then
             python3 "$RUNNER_TEMP/dead_code_issue.py"
           else
             python3 "$RUNNER_TEMP/dead_code_issue.py" --failed

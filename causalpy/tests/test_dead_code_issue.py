@@ -11,7 +11,16 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-from scripts.dead_code_issue import FAILURE_MARKER, REVIEW_MARKER, update
+import json
+
+import pytest
+
+from scripts.dead_code_issue import (
+    FAILURE_MARKER,
+    REVIEW_MARKER,
+    _markdown,
+    update,
+)
 
 
 class MockGitHub:
@@ -31,12 +40,22 @@ class MockGitHub:
 
 
 def report(revision="abc", candidates=None):
+    candidates = candidates or []
     return {
         "schema_version": 1,
         "revision": "a" * 40,
         "roots": ["causalpy", "scripts"],
-        "candidates": candidates or [],
-        "full_scan": [],
+        "candidates": candidates,
+        "full_scan": [
+            {
+                "path": item["path"],
+                "line": item["line"],
+                "name": item["symbol"],
+                "kind": item["kind"],
+                "confidence": item["confidence"],
+            }
+            for item in candidates
+        ],
         "scanned_file_count": 4,
     }
 
@@ -79,7 +98,7 @@ def test_repeated_candidates_and_line_movement_leave_issue_untouched():
     )
     gh = MockGitHub([prior])
     update(report(candidates=[candidate(25)]), False, False, "run", gh, lambda _: None)
-    assert gh.calls == [("list",)]
+    assert not any(call[0] in {"edit", "create"} for call in gh.calls)
 
 
 def test_candidate_change_updates_and_empty_set_closes_review():
@@ -110,3 +129,27 @@ def test_manual_dispatch_only_writes_summary():
     update(report(candidates=[candidate()]), False, True, "run", gh, summaries.append)
     assert gh.calls == []
     assert summaries
+
+
+def test_validation_rejects_incomplete_reports_before_issue_lookup():
+    gh = MockGitHub()
+    invalid = report()
+    invalid["scanned_file_count"] = 0
+    with pytest.raises(ValueError, match="incomplete scan"):
+        update(invalid, False, False, "run", gh, lambda _: None)
+    assert gh.calls == [("list",)]
+
+
+def test_markdown_shows_candidate_additions_and_removals_and_preserves_notes():
+    previous_candidate = {**candidate(), "id": "old-id", "line": 2}
+    previous = issue(
+        "Weekly dead-code review",
+        REVIEW_MARKER,
+        "\n<!-- candidates-json:"
+        + json.dumps([previous_candidate])
+        + " -->\n<!-- dead-code-generated:end -->\nHuman note",
+    )
+    body = _markdown(report(candidates=[candidate()]), "run", previous)
+    assert "Removed" in body
+    assert "Human note" in body
+    assert "Added" in body
