@@ -19,7 +19,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
-from patsy import dmatrix
 from sklearn.linear_model import LinearRegression
 
 import causalpy as cp
@@ -105,61 +104,6 @@ def test_ramp_transform_datetime():
     # Ramp in days: 0 for days before, then 0, 1, 2, 3, 4 for days at/after threshold
     expected = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0])
     np.testing.assert_array_equal(result, expected)
-
-
-@pytest.mark.skip(
-    reason="Known Python 3.13 + patsy + pytest interaction bug causes INTERNAL ERROR"
-)
-def test_transforms_with_patsy_dmatrix():
-    """Test that step and ramp work correctly with patsy dmatrix.
-
-    Note: This test works correctly but is skipped due to a pytest INTERNALERROR
-    when patsy raises errors in Python 3.13. The functionality is covered by
-    integration tests that use PiecewiseITS with formulas.
-    """
-    df = pd.DataFrame({"t": np.arange(100), "y": np.random.randn(100)})
-
-    mat = dmatrix("1 + t + step(t, 50) + ramp(t, 50)", df)
-
-    assert mat.shape[1] == 4  # Intercept, t, step, ramp
-    assert "step(t, 50)" in mat.design_info.column_names
-    assert "ramp(t, 50)" in mat.design_info.column_names
-
-    # Verify step values
-    step_col = mat[:, mat.design_info.column_names.index("step(t, 50)")]
-    assert np.all(step_col[:50] == 0)
-    assert np.all(step_col[50:] == 1)
-
-    # Verify ramp values
-    ramp_col = mat[:, mat.design_info.column_names.index("ramp(t, 50)")]
-    assert np.all(ramp_col[:50] == 0)
-    np.testing.assert_array_equal(ramp_col[50:], np.arange(50))
-
-
-@pytest.mark.skip(
-    reason="Known Python 3.13 + patsy + pytest interaction bug causes INTERNAL ERROR"
-)
-def test_transforms_with_patsy_datetime():
-    """Test that step and ramp work with datetime in patsy.
-
-    Note: This test works correctly but is skipped due to a pytest INTERNALERROR
-    when patsy raises errors in Python 3.13. The functionality is covered by
-    integration tests that use PiecewiseITS with datetime formulas.
-    """
-    df = pd.DataFrame(
-        {
-            "date": pd.date_range("2020-01-01", periods=100, freq="D"),
-            "y": np.random.randn(100),
-        }
-    )
-
-    mat = dmatrix("1 + step(date, '2020-02-20') + ramp(date, '2020-02-20')", df)
-
-    assert mat.shape[1] == 3  # Intercept, step, ramp
-    # Day 50 is 2020-02-20 (0-indexed)
-    step_col = mat[:, mat.design_info.column_names.index("step(date, '2020-02-20')")]
-    assert np.all(step_col[:50] == 0)
-    assert np.all(step_col[50:] == 1)
 
 
 # ==============================================================================
@@ -613,6 +557,87 @@ def test_piecewise_its_extract_interruption_times():
     assert 50 in result.interruption_times
     assert 100 in result.interruption_times
     assert len(result.interruption_times) == 2
+
+
+def _piecewise_post_window_frame(time, knots, time_col):
+    """Build a series whose effect is the sum of unit steps at ``knots``."""
+    time = pd.Series(time, name=time_col)
+    if isinstance(knots[0], str):
+        thresholds = pd.Series(pd.to_datetime(list(knots)))
+    else:
+        thresholds = pd.Series(knots, dtype=float)
+    outcome = np.zeros(len(time), dtype=float)
+    for threshold in thresholds:
+        outcome += (time >= threshold).astype(float)
+    return pd.DataFrame({time_col: time, "y": outcome}), thresholds
+
+
+def _step_term(time_col, knot):
+    if time_col == "date":
+        return f"step(date, '{knot}')"
+    return f"step(t, {knot})"
+
+
+@pytest.mark.parametrize(
+    ("time_col", "knots"),
+    [
+        ("t", (25, 10)),
+        ("t", (12.5, 3.5)),
+        ("t", (30, 4.25, 18)),
+        ("date", ("2020-06-01", "2020-01-15", "2020-03-01")),
+    ],
+)
+def test_piecewise_its_post_window_starts_at_earliest_interruption(time_col, knots):
+    """Post window starts at the earliest knot, not the first formula term."""
+    if time_col == "date":
+        time = pd.date_range("2020-01-01", periods=200, freq="D")
+    else:
+        time = np.unique(
+            np.concatenate([np.arange(0, 40), np.asarray(knots, dtype=float)])
+        )
+
+    df, thresholds = _piecewise_post_window_frame(time, knots, time_col)
+    earliest = min(thresholds)
+    # The cited failure is formula order. Every case keeps a later knot first.
+    assert thresholds.iloc[0] != earliest
+
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + " + " + ".join(_step_term(time_col, knot) for knot in knots),
+        model=LinearRegression(),
+    ).fit()
+
+    assert result.interruption_times[0] != earliest
+    post = df.loc[df[time_col] >= earliest]
+    assert result.datapost[time_col].iloc[0] == earliest
+    pd.testing.assert_series_equal(
+        result.datapost[time_col].reset_index(drop=True),
+        post[time_col].reset_index(drop=True),
+        check_names=False,
+    )
+
+    summary = result.effect_summary(relative=False)
+    post_outcome = post["y"].to_numpy()
+    assert summary.table.loc["average", "mean"] == pytest.approx(post_outcome.mean())
+    assert summary.table.loc["cumulative", "mean"] == pytest.approx(post_outcome.sum())
+
+
+def test_piecewise_its_cited_formula_order_probe():
+    """The reported probe: later knot first, effects 1 at 10 and 2 at 25."""
+    t = np.arange(40)
+    df = pd.DataFrame({"t": t, "y": 1 * (t >= 10) + 2 * (t >= 25)})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(t, 25) + step(t, 10)",
+        model=LinearRegression(),
+    ).fit()
+
+    assert result.interruption_times == [25, 10]
+    assert result.datapost["t"].iloc[0] == 10
+    assert len(result.datapost) == 30
+    summary = result.effect_summary(relative=False)
+    assert summary.table.loc["average", "mean"] == pytest.approx(2)
+    assert summary.table.loc["cumulative", "mean"] == pytest.approx(60)
 
 
 # ==============================================================================

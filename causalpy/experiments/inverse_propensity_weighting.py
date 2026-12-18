@@ -66,7 +66,14 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
     **Estimate extraction**
 
-    Fitting produces posterior propensity-score draws. ``get_ate()`` post-processes one draw at a time: ``"raw"`` and ``"robust"`` contrast inverse-probability-weighted mean outcomes for the treated and control potential outcomes, ``"overlap"`` contrasts overlap-weighted means for the overlap population, and ``"doubly_robust"`` augments inverse-probability weighting with separate OLS outcome regressions before averaging over all observations.
+    Fitting produces posterior propensity-score draws. ``get_ate()``
+    post-processes one draw at a time: ``"raw"`` and ``"robust"`` contrast
+    inverse-probability-weighted mean outcomes for the treated and control
+    potential outcomes, ``"overlap"`` contrasts overlap-weighted means for
+    the overlap population, and ``"doubly_robust"`` augments
+    inverse-probability weighting with separate OLS outcome regressions
+    before averaging over all observations. An unrecognized ``method`` raises
+    ``ValueError`` instead of silently returning the doubly-robust contrast.
 
     Examples
     --------
@@ -120,12 +127,21 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         """Build design matrices for the propensity score model.
 
         Uses the patsy formula stored in ``self.formula`` to construct treatment
-        and covariate matrices from ``self.data``.  Also creates an augmented
-        design matrix (``self.X_outcome``) that includes the treatment indicator,
-        for use with doubly-robust outcome modelling.
+        and covariate matrices from ``self.data``. Patsy drops rows that are
+        incomplete for that formula and keeps the rest in their original order.
+        ``self.y`` is those same stored rows, taken by position. The caller's
+        index is not used to align outcomes with propensities. Also creates an
+        augmented design matrix (``self.X_outcome``) that includes the treatment
+        indicator, for use with doubly-robust outcome modelling.
         """
+        # Positional index: the dataframe return then reports kept row positions
+        # in stored order. Aligning ``self.y`` by label would pair a propensity
+        # with another unit's outcome.
+        positional = self.data.set_axis(pd.RangeIndex(len(self.data)))
         try:
-            t, X = build_formula_matrices(self.formula, self.data)
+            t, X = build_formula_matrices(
+                self.formula, positional, return_type="dataframe"
+            )
         except PatsyError as err:
             raise DataException(
                 f"Unable to evaluate propensity formula: {err}"
@@ -134,7 +150,8 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         self._x_design_info = X.design_info
         self.labels = X.design_info.column_names
         self.t, self.X = np.asarray(t), np.asarray(X)
-        self.y = self.data[self.outcome_variable]
+        kept_rows = np.asarray(X.index)
+        self.y = np.asarray(self.data[self.outcome_variable])[kept_rows]
 
         COORDS = {"obs_ind": list(range(self.X.shape[0])), "coeffs": self.labels}
         self.coords = COORDS
@@ -248,7 +265,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         ps = self._prepare_ps(ps)  # <--- Safety Check
         X = pd.DataFrame(self.X, columns=self.labels)
         X["ps"] = ps
-        X[self.outcome_variable] = self.y
+        X[self.outcome_variable] = np.asarray(self.y)
         t = self.t.flatten()
         p_of_t = np.mean(t)
         X["i_ps"] = np.where(t == 1, (p_of_t / X["ps"]), (1 - p_of_t) / (1 - X["ps"]))
@@ -289,7 +306,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         ps = self._prepare_ps(ps)  # <--- Safety Check
         X = pd.DataFrame(self.X, columns=self.labels)
         X["ps"] = ps
-        X[self.outcome_variable] = self.y
+        X[self.outcome_variable] = np.asarray(self.y)
         t = self.t.flatten()
         X["ps"] = np.where(t, X["ps"], 1 - X["ps"])
         X["i_ps"] = 1 / X["ps"]
@@ -329,7 +346,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         ps = self._prepare_ps(ps)  # <--- Safety Check
         X = pd.DataFrame(self.X, columns=self.labels)
         X["ps"] = ps
-        X[self.outcome_variable] = self.y
+        X[self.outcome_variable] = np.asarray(self.y)
         t = self.t.flatten()
         X["i_ps"] = np.where(t, (1 - X["ps"]) * t, X["ps"] * (1 - t))
         n_ntrt = (1 - t[t == 0]) * X[t == 0]["i_ps"]
@@ -373,17 +390,18 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         X = pd.DataFrame(self.X, columns=self.labels)
         X["ps"] = ps
         t = self.t.flatten()
+        outcome = np.asarray(self.y).reshape(-1)
         m0 = sk_lin_reg(fit_intercept=False).fit(
-            X[t == 0].astype(float), self.y[t == 0]
+            X[t == 0].astype(float), outcome[t == 0]
         )
         m1 = sk_lin_reg(fit_intercept=False).fit(
-            X[t == 1].astype(float), self.y[t == 1]
+            X[t == 1].astype(float), outcome[t == 1]
         )
         m0_pred = m0.predict(X)
         m1_pred = m1.predict(X)
         ## Compromise between outcome and treatment assignment model
-        weighted_outcome0 = (1 - t) * (self.y - m0_pred) / (1 - X["ps"]) + m0_pred
-        weighted_outcome1 = t * (self.y - m1_pred) / X["ps"] + m1_pred
+        weighted_outcome0 = (1 - t) * (outcome - m0_pred) / (1 - X["ps"]) + m0_pred
+        weighted_outcome1 = t * (outcome - m1_pred) / X["ps"] + m1_pred
         return weighted_outcome0, weighted_outcome1, None, None
 
     def _compute_ate_robust(
@@ -522,7 +540,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
             DataTree containing the posterior samples, including the propensity score variable ``p``.
         method : str, optional
             Weighting scheme to use. One of 'robust', 'raw', 'overlap',
-            or 'doubly_robust'. Defaults to 'doubly_robust'. Any other value silently falls back to 'doubly_robust'.
+            or 'doubly_robust'. Defaults to 'doubly_robust'. An unknown value raises ``ValueError``.
 
         Returns
         -------
@@ -533,6 +551,11 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
             - trt: Weighted mean outcome for treated group
             - ntrt: Weighted mean outcome for non-treated group
         """
+        if method not in ("robust", "raw", "overlap", "doubly_robust"):
+            raise ValueError(
+                "method must be one of 'robust', 'raw', 'overlap', or "
+                f"'doubly_robust', got {method!r}."
+            )
         # IPW estimand is computed per-draw from propensity draws;
         # posterior-only helpers.
         self._resolve_group("posterior")
@@ -545,8 +568,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
             "doubly_robust": self._compute_ate_doubly_robust,
         }
 
-        compute_fn = ate_methods.get(method, self._compute_ate_doubly_robust)
-        ate, trt, ntrt = compute_fn(ps)
+        ate, trt, ntrt = ate_methods[method](ps)
 
         return [ate, trt, ntrt]
 
@@ -623,7 +645,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         method : str | None, optional
             Weighting scheme to apply.  One of ``'robust'``, ``'raw'``,
             ``'overlap'``, or ``'doubly_robust'``.  If ``None``, falls back
-            to ``self.weighting_scheme``.  Any other value silently falls back to ``'doubly_robust'``.
+            to ``self.weighting_scheme``.  An unknown value raises ``ValueError`` from :meth:`get_ate`.
         prop_draws : int, optional
             Number of posterior draws used for the propensity score histogram.
             Defaults to 100.
@@ -633,7 +655,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Returns
         -------
-        tuple[plt.Figure, list[plt.Axes]]
+        tuple of :class:`~matplotlib.figure.Figure` and list of :class:`~matplotlib.axes.Axes`
             The matplotlib Figure and a list of three Axes objects.
         """
         # IPW estimand is computed per-draw from propensity draws;
@@ -846,7 +868,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Returns
         -------
-        tuple[plt.Figure, list[plt.Axes]]
+        tuple of :class:`~matplotlib.figure.Figure` and list of :class:`~matplotlib.axes.Axes`
             The matplotlib Figure and a list of two Axes objects (raw ECDF on
             the left, weighted ECDF on the right).
         """
