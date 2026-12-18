@@ -1517,31 +1517,49 @@ def _generate_prose_detailed_ols(
     avg_lower = stats["avg"]["ci_lower"]
     avg_upper = stats["avg"]["ci_upper"]
     p_val = stats["avg"]["p_value"]
+    avg_interval_defined = np.isfinite(avg_lower) and np.isfinite(avg_upper)
 
     # Paragraph 1: Average effect description
     paragraphs = []
 
     if observed_avg is not None and counterfactual_avg is not None:
-        cf_interval_lower = observed_avg - avg_upper
-        cf_interval_upper = observed_avg - avg_lower
+        if avg_interval_defined:
+            cf_interval_lower = observed_avg - avg_upper
+            cf_interval_upper = observed_avg - avg_lower
+            counterfactual_sentence = (
+                f" The {ci_coverage} confidence interval of this "
+                f"counterfactual prediction is [{fmt_num(cf_interval_lower)}, "
+                f"{fmt_num(cf_interval_upper)}]."
+            )
+            effect_sentence = (
+                f" This effect is {fmt_num(avg_mean)} "
+                f"with a {ci_coverage} confidence interval of [{fmt_num(avg_lower)}, "
+                f"{fmt_num(avg_upper)}]."
+            )
+        else:
+            counterfactual_sentence = ""
+            effect_sentence = f" This effect is {fmt_num(avg_mean)}."
 
         para1 = (
             f"During the {prefix} ({window_str}), the response variable had "
             f"an average value of approx. {fmt_num(observed_avg)}. By contrast, in the "
             f"absence of an intervention, we would have expected an average response of "
-            f"{fmt_num(counterfactual_avg)}. The {ci_coverage} confidence interval of this "
-            f"counterfactual prediction is [{fmt_num(cf_interval_lower)}, "
-            f"{fmt_num(cf_interval_upper)}]. Subtracting this prediction "
+            f"{fmt_num(counterfactual_avg)}.{counterfactual_sentence} Subtracting this prediction "
             f"from the observed response yields an estimate of the causal effect the "
-            f"intervention had on the response variable. This effect is {fmt_num(avg_mean)} "
-            f"with a {ci_coverage} confidence interval of [{fmt_num(avg_lower)}, "
-            f"{fmt_num(avg_upper)}]."
+            f"intervention had on the response variable.{effect_sentence}"
         )
-    else:
+    elif avg_interval_defined:
         para1 = (
             f"During the {prefix} ({window_str}), the estimated average causal "
             f"effect of the intervention is {fmt_num(avg_mean)} "
             f"({ci_coverage} CI [{fmt_num(avg_lower)}, {fmt_num(avg_upper)}]). "
+            f"This represents the difference between the observed response and the "
+            f"counterfactual prediction of what would have occurred without the intervention."
+        )
+    else:
+        para1 = (
+            f"During the {prefix} ({window_str}), the estimated average causal "
+            f"effect of the intervention is {fmt_num(avg_mean)}. "
             f"This represents the difference between the observed response and the "
             f"counterfactual prediction of what would have occurred without the intervention."
         )
@@ -1552,31 +1570,45 @@ def _generate_prose_detailed_ols(
         cum_mean = stats["cum"]["mean"]
         cum_lower = stats["cum"]["ci_lower"]
         cum_upper = stats["cum"]["ci_upper"]
+        cum_interval_defined = np.isfinite(cum_lower) and np.isfinite(cum_upper)
 
         if observed_cum is not None and counterfactual_cum is not None:
-            cum_cf_lower = observed_cum - cum_upper
-            cum_cf_upper = observed_cum - cum_lower
+            if cum_interval_defined:
+                cum_cf_lower = observed_cum - cum_upper
+                cum_cf_upper = observed_cum - cum_lower
+                cum_interval_sentence = (
+                    f" The {ci_coverage} confidence interval "
+                    f"of this prediction is [{fmt_num(cum_cf_lower)}, {fmt_num(cum_cf_upper)}]."
+                )
+            else:
+                cum_interval_sentence = ""
 
             para2 = (
                 f"Summing up the individual data points during the {prefix}, "
                 f"the response variable had an overall value of {fmt_num(observed_cum)}. "
                 f"By contrast, had the intervention not taken place, we would have expected "
-                f"a sum of {fmt_num(counterfactual_cum)}. The {ci_coverage} confidence interval "
-                f"of this prediction is [{fmt_num(cum_cf_lower)}, {fmt_num(cum_cf_upper)}]."
+                f"a sum of {fmt_num(counterfactual_cum)}.{cum_interval_sentence}"
             )
-        else:
+        elif cum_interval_defined:
             para2 = (
                 f"The cumulative effect over the {prefix} "
                 f"was {fmt_num(cum_mean)} ({ci_coverage} CI [{fmt_num(cum_lower)}, "
                 f"{fmt_num(cum_upper)}])."
             )
+        else:
+            para2 = f"The cumulative effect over the {prefix} was {fmt_num(cum_mean)}."
         paragraphs.append(para2)
 
     # Paragraph 3: Statistical summary
-    ci_excludes_zero = (avg_lower > 0) or (avg_upper < 0)
-
     significance_parts = []
-    if ci_excludes_zero:
+    if not avg_interval_defined:
+        # A one-point window has no cross-time dispersion, so the t-interval
+        # and its p-value are unavailable. Do not treat non-finite bounds as
+        # an interval that includes zero.
+        significance_parts.append(
+            "The cross-time interval is undefined for a single time point."
+        )
+    elif (avg_lower > 0) or (avg_upper < 0):
         significance_parts.append(
             f"The {ci_coverage} confidence interval of the effect [{fmt_num(avg_lower)}, "
             f"{fmt_num(avg_upper)}] does not include zero (p-value {fmt_num(p_val, 3)})."
@@ -1591,11 +1623,17 @@ def _generate_prose_detailed_ols(
         rel_mean = stats["avg"]["relative_mean"]
         rel_lower = stats["avg"]["relative_ci_lower"]
         rel_upper = stats["avg"]["relative_ci_upper"]
-        significance_parts.append(
-            f"Relative to the counterfactual, the effect represents a "
-            f"{fmt_num(rel_mean)}% change ({ci_coverage} CI [{fmt_num(rel_lower)}%, "
-            f"{fmt_num(rel_upper)}%])."
-        )
+        if np.isfinite(rel_lower) and np.isfinite(rel_upper):
+            significance_parts.append(
+                f"Relative to the counterfactual, the effect represents a "
+                f"{fmt_num(rel_mean)}% change ({ci_coverage} CI [{fmt_num(rel_lower)}%, "
+                f"{fmt_num(rel_upper)}%])."
+            )
+        elif np.isfinite(rel_mean):
+            significance_parts.append(
+                f"Relative to the counterfactual, the effect represents a "
+                f"{fmt_num(rel_mean)}% change."
+            )
 
     para3 = " ".join(significance_parts)
     paragraphs.append(para3)
@@ -1642,8 +1680,41 @@ def _compute_statistics_ols(
     stats = {}
 
     # Average effect over window
-    avg_effect = np.mean(impact)
+    avg_effect = float(np.mean(impact))
     n = len(impact)
+    stats["avg"] = {"mean": avg_effect}
+
+    # A cross-time t-interval needs at least two points. One observation has
+    # no sample dispersion under ddof=1, so leave the interval and p-value
+    # unavailable rather than reporting a NaN interval.
+    if n < 2:
+        unavailable = float("nan")
+        stats["avg"].update(
+            ci_lower=unavailable,
+            ci_upper=unavailable,
+            p_value=unavailable,
+        )
+        if cumulative:
+            stats["cum"] = {
+                "mean": float(np.sum(impact)),
+                "ci_lower": unavailable,
+                "ci_upper": unavailable,
+                "p_value": unavailable,
+            }
+        if relative:
+            relative_effect = (impact / counterfactual) * 100
+            stats["avg"]["relative_mean"] = float(np.mean(relative_effect))
+            stats["avg"]["relative_ci_lower"] = unavailable
+            stats["avg"]["relative_ci_upper"] = unavailable
+            if cumulative:
+                cum_counterfactual = np.sum(counterfactual)
+                stats["cum"]["relative_mean"] = float(
+                    stats["cum"]["mean"] * 100.0 / cum_counterfactual
+                )
+                stats["cum"]["relative_ci_lower"] = unavailable
+                stats["cum"]["relative_ci_upper"] = unavailable
+        return stats
+
     # Calculate standard error of mean
     se_avg = np.std(impact, ddof=1) / np.sqrt(n)
     # Degrees of freedom
@@ -1656,12 +1727,11 @@ def _compute_statistics_ols(
     t_stat = avg_effect / se_avg
     p_value = 2 * (1 - t.cdf(abs(t_stat), df=df))
 
-    stats["avg"] = {
-        "mean": float(avg_effect),
-        "ci_lower": float(ci_lower),
-        "ci_upper": float(ci_upper),
-        "p_value": float(p_value),
-    }
+    stats["avg"].update(
+        ci_lower=float(ci_lower),
+        ci_upper=float(ci_upper),
+        p_value=float(p_value),
+    )
 
     # Cumulative effect
     if cumulative:

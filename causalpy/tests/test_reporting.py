@@ -1951,6 +1951,122 @@ def test_effect_summary_ols_zero_se_cumulative_p_value(mock_pymc_sample, n_post)
     assert row["p_value"] == 0.0
 
 
+def test_ols_single_time_point_leaves_interval_undefined():
+    """One observation keeps the point impact and does not invent a t-interval."""
+    from causalpy.reporting import (
+        _compute_statistics_ols,
+        _generate_prose_detailed_ols,
+    )
+
+    impact = np.array([25.72])
+    counterfactual = np.array([10.0])
+    stats = _compute_statistics_ols(
+        impact,
+        counterfactual,
+        alpha=0.05,
+        cumulative=True,
+        relative=True,
+    )
+
+    assert stats["avg"]["mean"] == pytest.approx(25.72)
+    assert stats["cum"]["mean"] == pytest.approx(25.72)
+    assert stats["avg"]["relative_mean"] == pytest.approx(257.2)
+    for row in (stats["avg"], stats["cum"]):
+        assert not np.isfinite(row["ci_lower"])
+        assert not np.isfinite(row["ci_upper"])
+        assert not np.isfinite(row["p_value"])
+        assert not np.isfinite(row["relative_ci_lower"])
+        assert not np.isfinite(row["relative_ci_upper"])
+
+    text = _generate_prose_detailed_ols(
+        stats,
+        pd.Index([33]),
+        observed_avg=35.72,
+        counterfactual_avg=10.0,
+        observed_cum=35.72,
+        counterfactual_cum=10.0,
+    )
+    bare = _generate_prose_detailed_ols(stats, pd.Index([33]))
+    for report in (text, bare):
+        assert "25.72" in report
+        assert "includes zero" not in report
+        assert "nan" not in report.lower()
+        assert "confidence interval" not in report.lower()
+        assert "The cross-time interval is undefined for a single time point." in report
+    assert "257.20% change" in text
+    assert "CI [" not in text
+
+
+def _ols_its(y, treatment_time):
+    from sklearn.linear_model import LinearRegression
+
+    df = pd.DataFrame({"t": np.arange(len(y)), "y": y})
+    return cp.InterruptedTimeSeries(
+        df,
+        treatment_time=treatment_time,
+        formula="y ~ 1",
+        model=LinearRegression(),
+    ).fit()
+
+
+def test_effect_summary_ols_one_point_window_reports_point_only():
+    """A one-point OLS window reports the impact and not a NaN interval."""
+    post = np.full(8, 25.0)
+    pre = np.full(8, 20.0)
+    windowed = _ols_its(np.concatenate([pre, post]), treatment_time=8)
+    window_summary = windowed.effect_summary(window=(10, 10))
+
+    ending = _ols_its(np.concatenate([pre, [35.0]]), treatment_time=8)
+    ending_summary = ending.effect_summary()
+
+    expected = {"window": 5.0, "ending": 15.0}
+    for name, summary in (("window", window_summary), ("ending", ending_summary)):
+        row = summary.table.loc["average"]
+        assert row["mean"] == pytest.approx(expected[name])
+        assert not np.isfinite(row["ci_lower"])
+        assert not np.isfinite(row["ci_upper"])
+        assert not np.isfinite(row["p_value"])
+        assert f"{expected[name]:.2f}" in summary.text
+        assert "includes zero" not in summary.text
+        assert "nan" not in summary.text.lower()
+        assert (
+            "The cross-time interval is undefined for a single time point."
+            in summary.text
+        )
+
+    no_cumulative = windowed.effect_summary(window=(10, 10), cumulative=False)
+    assert list(no_cumulative.table.index) == ["average"]
+    assert no_cumulative.table.loc["average", "mean"] == pytest.approx(5.0)
+    assert "includes zero" not in no_cumulative.text
+    assert "cumulative" not in no_cumulative.text.lower()
+
+    zero_base = _ols_its(np.concatenate([np.zeros(8), [15.0]]), treatment_time=8)
+    zero_summary = zero_base.effect_summary()
+    assert zero_summary.table.loc["average", "mean"] == pytest.approx(15.0)
+    assert "15.00" in zero_summary.text
+    assert "inf" not in zero_summary.text.lower()
+    assert "includes zero" not in zero_summary.text
+    assert (
+        "The cross-time interval is undefined for a single time point."
+        in zero_summary.text
+    )
+
+
+def test_ols_prose_keeps_cumulative_interval_without_observed_totals():
+    """Omitting observed totals still prints a defined cumulative interval."""
+    from causalpy.reporting import (
+        _compute_statistics_ols,
+        _generate_prose_detailed_ols,
+    )
+
+    stats = _compute_statistics_ols(np.array([1.0, 3.0]), np.array([4.0, 6.0]))
+    text = _generate_prose_detailed_ols(stats, pd.Index([0, 1]), cumulative=True)
+
+    assert "The cumulative effect over the Post-period was 4.00" in text
+    assert "CI [" in text
+    assert "nan" not in text.lower()
+
+
 def test_ols_cumulative_relative_effect_is_ratio_of_cumulative_totals(
     mock_pymc_sample,
 ):
