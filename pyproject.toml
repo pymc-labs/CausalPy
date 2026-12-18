@@ -193,6 +193,7 @@ markers = [
     "slow: mark test as slow.",
     "nightly: heavy test deselected on PRs by the default addopts; runs in .github/workflows/nightly.yml. Run locally with `make test-nightly`.",
     "correctness: mark statistical correctness and reproducibility tests.",
+    "qualification: repeated-data study that re-runs a committed evidence report; nightly.yml runs these once, in their own job.",
 ]
 
 [tool.ruff.format]
