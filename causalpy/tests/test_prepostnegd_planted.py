@@ -13,10 +13,12 @@
 #   limitations under the License.
 """Closed-form PrePostNEGD coefficient recovery. No MCMC, no OLS backend."""
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from matplotlib.collections import PathCollection
 
 import causalpy as cp
 from causalpy.pymc_models import PyMCModel
@@ -110,3 +112,102 @@ def test_prepostnegd_recovers_planted_group_shift(mock_pymc_sample):
     assert impact == pytest.approx(4.0)
     assert impact != pytest.approx(raw_contrast)
     assert impact != pytest.approx(0.0)
+
+
+def _scatter_collections(ax):
+    """Observed-data scatters, not posterior band polygons."""
+    return [
+        collection
+        for collection in ax.collections
+        if isinstance(collection, PathCollection) and len(collection.get_offsets())
+    ]
+
+
+def _assert_scatters_columns(ax, frame, x_name, y_name, hue_name):
+    """Scatter offsets are the named columns, colored by the named group."""
+    collections = _scatter_collections(ax)
+    assert len(collections) == 1
+    collection = collections[0]
+    offsets = np.asarray(collection.get_offsets())
+    colors = np.asarray(collection.get_facecolors())
+    assert len(offsets) == len(frame)
+    assert len(colors) == len(frame)
+    color_by_level = {}
+    unmatched = set(range(len(frame)))
+    for point, color in zip(offsets, colors, strict=True):
+        hits = [
+            index
+            for index in unmatched
+            if np.isclose(frame.iloc[index][x_name], point[0])
+            and np.isclose(frame.iloc[index][y_name], point[1])
+        ]
+        assert hits, f"({point[0]}, {point[1]}) is not a {x_name}/{y_name} row"
+        level = frame.iloc[hits[0]][hue_name]
+        previous = color_by_level.setdefault(level, color)
+        assert np.allclose(previous, color)
+        unmatched.remove(hits[0])
+    assert not unmatched
+    assert len(color_by_level) == frame[hue_name].nunique()
+    rounded = {tuple(np.round(color, 5)) for color in color_by_level.values()}
+    assert len(rounded) == len(color_by_level)
+
+
+def _plot_both_groups(experiment, frame, x_name, y_name, hue_name):
+    fig, axes = experiment.plot(show=False)
+    _assert_scatters_columns(axes[0], frame, x_name, y_name, hue_name)
+    plt.close(fig)
+
+    experiment.model.supports_prior_predictive = True
+    experiment._assign_bundle("prior", experiment.result)
+    fig, axes = experiment.plot(group="prior", show=False)
+    _assert_scatters_columns(axes[0], frame, x_name, y_name, hue_name)
+    plt.close(fig)
+
+
+def test_prepostnegd_plot_uses_named_columns(mock_pymc_sample):
+    """Plot scatters the constructor's columns, not hardcoded pre/post/group.
+
+    ``outcome = 1 + 3 * arm + 0.5 * baseline``. A plot that still looks up
+    ``pre`` raises before any point is drawn. Swapping the group column into
+    the outcome axis, or collapsing both arms into one scatter, fails the
+    collection check. The treatment coefficient stays the planted shift.
+    """
+    del mock_pymc_sample
+    frame = pd.DataFrame(
+        {
+            "baseline": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            "arm": [0, 0, 0, 1, 1, 1],
+            "outcome": [1.0, 1.5, 2.0, 5.5, 6.0, 6.5],
+        }
+    )
+    experiment = cp.PrePostNEGD(
+        frame,
+        formula="outcome ~ 1 + C(arm) + baseline",
+        group_variable_name="arm",
+        pretreatment_variable_name="baseline",
+        model=_ClosedFormCoefficientModel(),
+    ).fit()
+    impact = float(np.asarray(experiment.result.causal_impact).reshape(-1)[0])
+    assert impact == pytest.approx(3.0)
+    assert experiment._get_treatment_effect_coeff() == "C(arm)[T.1]"
+    _plot_both_groups(experiment, frame, "baseline", "outcome", "arm")
+
+
+def test_prepostnegd_plot_default_column_names(mock_pymc_sample):
+    """The anova1 names pre/post/group still scatter on both plot panels."""
+    del mock_pymc_sample
+    frame = pd.DataFrame(
+        {
+            "group": [0, 0, 0, 1, 1, 1],
+            "pre": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            "post": [1.5, 2.2, 2.9, 7.6, 8.3, 9.0],
+        }
+    )
+    experiment = cp.PrePostNEGD(
+        frame,
+        formula="post ~ 1 + C(group) + pre",
+        group_variable_name="group",
+        pretreatment_variable_name="pre",
+        model=_ClosedFormCoefficientModel(),
+    ).fit()
+    _plot_both_groups(experiment, frame, "pre", "post", "group")
