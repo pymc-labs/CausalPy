@@ -144,11 +144,26 @@ Geolift (geographical lift testing) is a method for measuring the causal impact 
 :link: up-down-control-geolift-pymc
 :link-type: doc
 :::
+::::
 
-:::{grid-item-card} Geo spend bundles with randomized markets
+## Multi-channel lift tests
+
+When several channels change together, estimate the effect of the whole spend plan. Choose the national example if every market switched or the geo example if some markets kept their usual spend.
+
+::::{grid} 1 2 3 3
+:gutter: 3
+
+:::{grid-item-card} One national launch with several channels
 :class-card: sd-card-h-100
-:img-top: ../_static/thumbnails/synthetic-control-geo-spend-bundles-pymc.png
-:link: synthetic-control-geo-spend-bundles-pymc
+:img-top: ../_static/thumbnails/interrupted-time-series-national-spend-bundles-pymc.png
+:link: interrupted-time-series-national-spend-bundles-pymc
+:link-type: doc
+:::
+
+:::{grid-item-card} A multi-channel campaign in selected markets
+:class-card: sd-card-h-100
+:img-top: ../_static/thumbnails/interrupted-time-series-geo-spend-bundles-pymc.png
+:link: interrupted-time-series-geo-spend-bundles-pymc
 :link-type: doc
 :::
 ::::
@@ -214,13 +229,6 @@ A quasi-experimental design that uses time series methods to generate counterfac
 :class-card: sd-card-h-100
 :img-top: ../_static/thumbnails/interrupted-time-series-lift-test.png
 :link: interrupted-time-series-lift-test
-:link-type: doc
-:::
-
-:::{grid-item-card} National spend bundles with interrupted time series
-:class-card: sd-card-h-100
-:img-top: ../_static/thumbnails/interrupted-time-series-national-spend-bundles-pymc.png
-:link: interrupted-time-series-national-spend-bundles-pymc
 :link-type: doc
 :::
 
@@ -496,7 +504,15 @@ interrupted-time-series-causalpy-vs-causalimpact.ipynb
 geolift-single-cell.ipynb
 multi-cell-geolift.ipynb
 up-down-control-geolift-pymc.ipynb
-synthetic-control-geo-spend-bundles-pymc.ipynb
+:::
+
+:::{toctree}
+:hidden:
+:caption: Multi-channel lift tests
+:maxdepth: 1
+
+interrupted-time-series-national-spend-bundles-pymc.ipynb
+interrupted-time-series-geo-spend-bundles-pymc.ipynb
 :::
 
 :::{toctree}
@@ -518,7 +534,6 @@ interrupted-time-series-pymc.ipynb
 interrupted-time-series-post-intervention-analysis.ipynb
 interrupted-time-series-covid.ipynb
 interrupted-time-series-lift-test.ipynb
-interrupted-time-series-national-spend-bundles-pymc.ipynb
 interrupted-time-series-placebo-in-time-analysis.ipynb
 :::
 
