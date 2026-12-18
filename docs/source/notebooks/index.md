@@ -146,6 +146,28 @@ Geolift (geographical lift testing) is a method for measuring the causal impact 
 :::
 ::::
 
+## Multi-channel lift tests
+
+When several channels change together, estimate the effect of the whole spend plan. Choose the national example if every market switched or the geo example if some markets kept their usual spend.
+
+::::{grid} 1 2 3 3
+:gutter: 3
+
+:::{grid-item-card} One national launch with several channels
+:class-card: sd-card-h-100
+:img-top: ../_static/thumbnails/interrupted-time-series-national-spend-bundles-pymc.png
+:link: interrupted-time-series-national-spend-bundles-pymc
+:link-type: doc
+:::
+
+:::{grid-item-card} A multi-channel campaign in selected markets
+:class-card: sd-card-h-100
+:img-top: ../_static/thumbnails/interrupted-time-series-geo-spend-bundles-pymc.png
+:link: interrupted-time-series-geo-spend-bundles-pymc
+:link-type: doc
+:::
+::::
+
 ## Difference in Differences
 
 Analysis where the treatment effect is estimated as a difference between treatment conditions in the differences between pre-treatment to post treatment observations.
@@ -482,6 +504,15 @@ interrupted-time-series-causalpy-vs-causalimpact.ipynb
 geolift-single-cell.ipynb
 multi-cell-geolift.ipynb
 up-down-control-geolift-pymc.ipynb
+:::
+
+:::{toctree}
+:hidden:
+:caption: Multi-channel lift tests
+:maxdepth: 1
+
+interrupted-time-series-national-spend-bundles-pymc.ipynb
+interrupted-time-series-geo-spend-bundles-pymc.ipynb
 :::
 
 :::{toctree}
