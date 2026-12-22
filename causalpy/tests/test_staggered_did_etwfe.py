@@ -675,7 +675,7 @@ def fit_ols(data: pd.DataFrame, **kwargs):
         model=SklearnLinearRegression(fit_intercept=False),
         estimator="etwfe",
         **{**BASE_KWARGS, **kwargs},
-    )
+    ).fit()
 
 
 @pytest.fixture(scope="module")
@@ -705,14 +705,14 @@ def test_etwfe_ols_recovers_true_tau_surface_exactly(ols_result):
         .mean()
     )
 
-    surface = ols_result.tau_surface_
+    surface = ols_result.result.tau_surface
     assert len(surface) == len(truth)
     for _, row in surface.iterrows():
         expected = truth.loc[(row["cohort"], row["event_time"])]
         assert row["att"] == pytest.approx(expected, abs=1e-8)
 
     true_att = df.loc[df["treated"] == 1, "tau"].mean()
-    assert ols_result.att_ == pytest.approx(true_att, abs=1e-8)
+    assert ols_result.result.att == pytest.approx(true_att, abs=1e-8)
 
 
 def test_etwfe_ols_exact_with_covariates_and_leads():
@@ -721,10 +721,10 @@ def test_etwfe_ols_exact_with_covariates_and_leads():
     result = fit_ols(df, covariates=["x1", "x2"], n_leads=3)
 
     true_att = df.loc[df["treated"] == 1, "tau"].mean()
-    assert result.att_ == pytest.approx(true_att, abs=1e-8)
+    assert result.result.att == pytest.approx(true_att, abs=1e-8)
 
     # With no anticipation and no noise, every lead coefficient is exactly zero.
-    leads = result.tau_surface_[result.tau_surface_["event_time"] < 0]
+    leads = result.result.tau_surface[result.result.tau_surface["event_time"] < 0]
     assert len(leads) > 0
     np.testing.assert_allclose(leads["att"].to_numpy(), 0.0, atol=1e-8)
 
@@ -739,7 +739,7 @@ def test_etwfe_ols_exact_on_unbalanced_panel():
     )
     result = fit_ols(unbalanced)
     true_att = unbalanced.loc[unbalanced["treated"] == 1, "tau"].mean()
-    assert result.att_ == pytest.approx(true_att, abs=1e-8)
+    assert result.result.att == pytest.approx(true_att, abs=1e-8)
 
 
 # ---------------------------------------------------------------------------
@@ -751,18 +751,18 @@ def test_etwfe_ols_smoke(ols_result):
     """The OLS ETWFE fit exposes the full documented attribute surface."""
     assert ols_result.estimator == "etwfe"
     assert ols_result.conditioning == "dummy"
-    assert isinstance(ols_result.att_, float)
-    assert isinstance(ols_result.att_se_, float)
-    assert ols_result.att_se_ >= 0.0
+    assert isinstance(ols_result.result.att, float)
+    assert isinstance(ols_result.result.att_se, float)
+    assert ols_result.result.att_se >= 0.0
 
-    assert list(ols_result.att_event_time_.columns) == [
+    assert list(ols_result.result.att_event_time.columns) == [
         "event_time",
         "att",
         "att_std",
         "n_obs",
         "identified",
     ]
-    assert list(ols_result.att_group_time_.columns) == [
+    assert list(ols_result.result.att_group_time.columns) == [
         "cohort",
         "time",
         "att",
@@ -770,7 +770,7 @@ def test_etwfe_ols_smoke(ols_result):
         "n_obs",
         "identified",
     ]
-    assert set(ols_result.tau_surface_.columns) == {
+    assert set(ols_result.result.tau_surface.columns) == {
         "cohort",
         "event_time",
         "att",
@@ -781,13 +781,20 @@ def test_etwfe_ols_smoke(ols_result):
     assert ols_result.att_weights_.to_numpy().sum() == pytest.approx(1.0)
     assert isinstance(ols_result.event_time_grid_, np.ndarray)
     assert ols_result.etwfe_formula_.startswith("y ~ 1 + C(unit) + C(time)")
-    assert "y_hat0" in ols_result.data_.columns
-    assert "tau_hat" in ols_result.data_.columns
-    assert not hasattr(ols_result, "hdi_prob_")
+    # Draw-derived state lives on the bundle, never on the experiment itself
+    assert not hasattr(ols_result, "att_")
+    assert ols_result.result.tau_draws.dims == ("chain", "draw", "cohorts", "ev")
+    assert ols_result.result.y_pred.dims == (
+        "chain",
+        "draw",
+        "obs_ind",
+        "treated_units",
+    )
 
     # group-time cells are post-treatment only and satisfy t = g + k
     assert (
-        ols_result.att_group_time_["time"] >= ols_result.att_group_time_["cohort"]
+        ols_result.result.att_group_time["time"]
+        >= ols_result.result.att_group_time["cohort"]
     ).all()
 
 
@@ -796,9 +803,9 @@ def test_etwfe_ols_att_is_weighted_sum_of_surface(ols_result):
     weights = ols_result.att_weights_
     total = sum(
         weights.loc[row["cohort"], row["event_time"]] * row["att"]
-        for _, row in ols_result.tau_surface_.iterrows()
+        for _, row in ols_result.result.tau_surface.iterrows()
     )
-    assert ols_result.att_ == pytest.approx(total, abs=1e-10)
+    assert ols_result.result.att == pytest.approx(total, abs=1e-10)
 
 
 def test_etwfe_ols_column_weights_sum_to_one(ols_result):
@@ -813,16 +820,16 @@ def test_etwfe_ols_column_weights_sum_to_one(ols_result):
 
 
 def test_etwfe_tau_hat_reproduces_true_effect(ols_result):
-    """On a perfect fit ``tau_hat`` equals the model-implied cell effect."""
+    """On a perfect fit ``y - y_pred`` equals the true cell effect.
+
+    ``y_pred`` is the model-implied counterfactual ``mu - E * tau[g, k]``, so its
+    residual against the observed outcome is the cell effect plus the fit
+    residual, which vanishes on noise-free data.
+    """
     df = noise_free_panel()
-    treated = ols_result.data_["treated"] == 1
-    np.testing.assert_allclose(
-        ols_result.data_.loc[treated, "tau_hat"].to_numpy(),
-        df.loc[treated.to_numpy(), "tau"].to_numpy(),
-        atol=1e-8,
-    )
-    # untreated rows keep the imputation path's NaN convention
-    assert ols_result.data_.loc[~treated, "tau_hat"].isna().all()
+    y_hat0 = ols_result.result.y_pred.isel(chain=0, draw=0, treated_units=0).values
+    tau_hat = df["y"].to_numpy() - y_hat0
+    np.testing.assert_allclose(tau_hat, df["tau"].to_numpy(), atol=1e-8)
 
 
 # ---------------------------------------------------------------------------
@@ -832,7 +839,7 @@ def test_etwfe_tau_hat_reproduces_true_effect(ols_result):
 
 def test_etwfe_no_reference_row_and_no_leads_by_default(ols_result):
     """Without leads the event-time table is post-treatment only."""
-    event_times = ols_result.att_event_time_["event_time"].to_numpy()
+    event_times = ols_result.result.att_event_time["event_time"].to_numpy()
     assert (event_times >= 0).all()
     assert -1 not in event_times
 
@@ -840,10 +847,10 @@ def test_etwfe_no_reference_row_and_no_leads_by_default(ols_result):
 def test_etwfe_leads_add_negative_rows_but_never_the_reference():
     """``n_leads=3`` estimates -3 and -2; the reference -1 is omitted entirely."""
     result = fit_ols(noise_free_panel(), n_leads=3)
-    event_times = set(result.att_event_time_["event_time"].tolist())
+    event_times = set(result.result.att_event_time["event_time"].tolist())
     assert {-3, -2}.issubset(event_times)
     assert -1 not in event_times
-    assert -1 not in set(result.tau_surface_["event_time"].tolist())
+    assert -1 not in set(result.result.tau_surface["event_time"].tolist())
     assert -1 not in set(result.event_time_grid_.tolist())
 
 
@@ -855,18 +862,19 @@ def test_etwfe_max_event_time_binning_preserves_treated_n_obs():
 
     assert binned.event_time_grid_.max() == 2
     assert (
-        binned.att_event_time_["n_obs"].sum() == unbinned.att_event_time_["n_obs"].sum()
+        binned.result.att_event_time["n_obs"].sum()
+        == unbinned.result.att_event_time["n_obs"].sum()
     )
-    assert binned.att_event_time_["n_obs"].sum() == int(df["treated"].sum())
+    assert binned.result.att_event_time["n_obs"].sum() == int(df["treated"].sum())
 
 
 def test_etwfe_event_window_filters_reporting_only():
     """``event_window`` trims the report; it does not change what is estimated."""
     df = noise_free_panel()
     result = fit_ols(df, n_leads=3, event_window=(0, 2))
-    assert result.att_event_time_["event_time"].tolist() == [0, 1, 2]
+    assert result.result.att_event_time["event_time"].tolist() == [0, 1, 2]
     # the leads were still estimated, they are just not reported
-    assert -3 in set(result.tau_surface_["event_time"].tolist())
+    assert -3 in set(result.result.tau_surface["event_time"].tolist())
 
 
 # ---------------------------------------------------------------------------
@@ -906,8 +914,8 @@ def test_etwfe_cluster_se_exceeds_classical_under_serial_correlation():
     cluster = fit_ols(df, se_type="cluster")
     classical = fit_ols(df, se_type="classical")
 
-    assert cluster.att_ == pytest.approx(classical.att_)
-    assert cluster.att_se_ > classical.att_se_
+    assert cluster.result.att == pytest.approx(classical.result.att)
+    assert cluster.result.att_se > classical.result.att_se
 
 
 def test_etwfe_bad_se_type_raises():
@@ -956,7 +964,7 @@ def test_imputation_rejects_etwfe_only_arguments(kwargs, name):
             estimator="imputation",
             **BASE_KWARGS,
             **kwargs,
-        )
+        ).fit()
 
 
 def test_mundlak_conditioning_with_sklearn_raises():
@@ -973,7 +981,7 @@ def test_unknown_estimator_raises():
             model=SklearnLinearRegression(),
             estimator="wooldridge",
             **BASE_KWARGS,
-        )
+        ).fit()
 
 
 def test_etwfe_rejects_non_etwfe_pymc_model():
@@ -984,7 +992,7 @@ def test_etwfe_rejects_non_etwfe_pymc_model():
             model=LinearRegression(),
             estimator="etwfe",
             **BASE_KWARGS,
-        )
+        ).fit()
 
 
 def test_imputation_path_is_untouched():
@@ -993,12 +1001,12 @@ def test_imputation_path_is_untouched():
         noisy_panel(),
         model=SklearnLinearRegression(),
         **BASE_KWARGS,
-    )
+    ).fit()
     assert result.estimator == "imputation"
     assert result.conditioning is None
-    assert result.att_ is None
+    assert result.result.att is None
     assert not hasattr(result, "tau_surface_")
-    assert list(result.att_event_time_.columns) == [
+    assert list(result.result.att_event_time.columns) == [
         "event_time",
         "att",
         "att_std",
@@ -1037,10 +1045,10 @@ def test_etwfe_bayesian_schema(mock_pymc_sample, conditioning):
         conditioning=conditioning,
         n_leads=2,
         **BASE_KWARGS,
-    )
+    ).fit()
     assert isinstance(result.model, ETWFERegression)
     assert result.conditioning == conditioning
-    assert list(result.att_event_time_.columns) == [
+    assert list(result.result.att_event_time.columns) == [
         "event_time",
         "att",
         "att_lower",
@@ -1048,7 +1056,7 @@ def test_etwfe_bayesian_schema(mock_pymc_sample, conditioning):
         "n_obs",
         "identified",
     ]
-    assert list(result.att_group_time_.columns) == [
+    assert list(result.result.att_group_time.columns) == [
         "cohort",
         "time",
         "att",
@@ -1056,7 +1064,7 @@ def test_etwfe_bayesian_schema(mock_pymc_sample, conditioning):
         "att_upper",
         "identified",
     ]
-    assert set(result.tau_surface_.columns) == {
+    assert set(result.result.tau_surface.columns) == {
         "cohort",
         "event_time",
         "att",
@@ -1064,21 +1072,31 @@ def test_etwfe_bayesian_schema(mock_pymc_sample, conditioning):
         "att_upper",
         "n_obs",
     }
-    assert result.hdi_prob_ == pytest.approx(0.94)
-    assert -1 not in set(result.att_event_time_["event_time"].tolist())
-    assert (result.att_group_time_["time"] >= result.att_group_time_["cohort"]).all()
+    assert result.result.hdi_prob == pytest.approx(0.94)
+    assert -1 not in set(result.result.att_event_time["event_time"].tolist())
+    assert (
+        result.result.att_group_time["time"] >= result.result.att_group_time["cohort"]
+    ).all()
 
-    assert isinstance(result.att_, xr.DataArray)
-    assert {"chain", "draw"}.issubset(result.att_.dims)
-    assert result.att_se_ is None
+    assert isinstance(result.result.att, xr.DataArray)
+    assert {"chain", "draw"}.issubset(result.result.att.dims)
+    assert result.result.att_se is None
 
-    assert "y_hat0" in result.data_.columns
-    assert "tau_hat" in result.data_.columns
-    assert result.data_["y_hat0"].notna().all()
+    y_pred = result.result.y_pred
+    assert y_pred.dims == ("chain", "draw", "obs_ind", "treated_units")
+    assert np.isfinite(y_pred.values).all()
+    # The counterfactual differs from mu exactly on in-scope cells
+    mu = result.idata["posterior"]["mu"].transpose(*y_pred.dims).values
+    in_scope = result._etwfe_index.effect_indicator == 1
+    np.testing.assert_allclose(y_pred.values[:, :, ~in_scope], mu[:, :, ~in_scope])
+
+    # The prior phase fills a bundle from the prior draws of the same surface
+    assert result.prior_result.tau_draws.dims == ("chain", "draw", "cohorts", "ev")
+    assert isinstance(result.prior_result.att, xr.DataArray)
 
     if conditioning == "mundlak":
-        assert "dbar_unit" in result.data_.columns
-        assert "dbar_time" in result.data_.columns
+        assert "dbar_unit" in result.data.columns
+        assert "dbar_time" in result.data.columns
 
 
 @pytest.mark.integration
@@ -1086,7 +1104,7 @@ def test_etwfe_bayesian_default_model(mock_pymc_sample):
     """``model=None`` with ``estimator='etwfe'`` instantiates ``ETWFERegression``."""
     result = cp.StaggeredDifferenceInDifferences(
         noisy_panel(), estimator="etwfe", **BASE_KWARGS
-    )
+    ).fit()
     assert isinstance(result.model, ETWFERegression)
     assert result.conditioning == "mundlak"
     # the class default is untouched for the imputation estimator
@@ -1098,7 +1116,7 @@ def test_etwfe_bayesian_reporting_entry_points(mock_pymc_sample):
     """Every downstream reporting entry point runs on the Bayesian ETWFE path."""
     result = cp.StaggeredDifferenceInDifferences(
         noisy_panel(), estimator="etwfe", **BASE_KWARGS
-    )
+    ).fit()
     result.summary()
     fig, axes = result.plot()
     assert len(axes) == 1
@@ -1127,12 +1145,12 @@ def test_etwfe_bayesian_covariates(mock_pymc_sample):
     df = noisy_panel(n_covariates=2)
     result = cp.StaggeredDifferenceInDifferences(
         df, estimator="etwfe", covariates=["x1", "x2"], **BASE_KWARGS
-    )
+    ).fit()
     # ``labels`` advertises the whole ETWFE parameter block (see WP5); the
     # covariates are the trailing entries and are the only ones indexing ``beta``.
     assert result.labels[-2:] == ["x1", "x2"]
     assert result._etwfe_covariate_labels == ["x1", "x2"]
-    assert "beta" in result.model.idata.posterior
+    assert "beta" in result.model.idata["posterior"]
 
 
 # ===========================================================================
@@ -1148,8 +1166,8 @@ def test_effect_summary_ols_reports_in_model_att_with_se(ols_result):
     """The OLS ETWFE headline leads with the aggregated ATT and its SE."""
     summary = ols_result.effect_summary()
     assert summary.text.startswith(ATT_PHRASE)
-    assert f"{ols_result.att_:.2f}" in summary.text
-    assert f"(SE {ols_result.att_se_:.2f})" in summary.text
+    assert f"{ols_result.result.att:.2f}" in summary.text
+    assert f"(SE {ols_result.result.att_se:.2f})" in summary.text
 
 
 def test_effect_summary_table_is_unchanged_by_the_att_headline(ols_result):
@@ -1159,7 +1177,7 @@ def test_effect_summary_table_is_unchanged_by_the_att_headline(ols_result):
     the pre-treatment placebo check and both plot methods rely on it.
     """
     summary = ols_result.effect_summary()
-    pd.testing.assert_frame_equal(summary.table, ols_result.att_event_time_)
+    pd.testing.assert_frame_equal(summary.table, ols_result.result.att_event_time)
 
 
 @pytest.mark.integration
@@ -1167,28 +1185,29 @@ def test_effect_summary_bayesian_reports_in_model_att_with_hdi(mock_pymc_sample)
     """The Bayesian ETWFE headline reports the posterior of the in-model ATT."""
     result = cp.StaggeredDifferenceInDifferences(
         noisy_panel(), estimator="etwfe", **BASE_KWARGS
-    )
+    ).fit()
     summary = result.effect_summary()
     assert summary.text.startswith(ATT_PHRASE)
-    assert f"{int(result.hdi_prob_ * 100)}% HDI" in summary.text
-    assert f"{float(result.att_.mean()):.2f}" in summary.text
+    # The interval follows effect_summary's alpha, not the stored plot HDI
+    assert "95% HDI" in summary.text
+    assert "99% HDI" in result.effect_summary(alpha=0.01).text
+    assert f"{float(result.result.att.mean()):.2f}" in summary.text
     # and the table is still purely the event-time ATTs
-    assert list(summary.table.columns) == list(result.att_event_time_.columns)
+    assert list(summary.table.columns) == list(result.result.att_event_time.columns)
 
 
 def test_effect_summary_imputation_prose_is_unchanged():
     """The imputation prose must not acquire the ETWFE headline.
 
-    ``att_`` is a *class* attribute defaulting to None, so ``hasattr`` is True
-    even here; the reporting code has to gate on the value.
+    The imputation bundle leaves ``att`` as None; the reporting code has to gate
+    on the value.
     """
     result = cp.StaggeredDifferenceInDifferences(
         noisy_panel(),
         model=SklearnLinearRegression(),
         **BASE_KWARGS,
-    )
-    assert hasattr(result, "att_")
-    assert result.att_ is None
+    ).fit()
+    assert result.result.att is None
     text = result.effect_summary().text
     assert ATT_PHRASE not in text
     assert text.startswith("Staggered DiD analysis:")
@@ -1212,7 +1231,7 @@ def test_maketables_coef_draws_hook_is_none_for_imputation():
     """The escape hatch is inert unless the fit is ETWFE *and* Bayesian."""
     result = cp.StaggeredDifferenceInDifferences(
         noisy_panel(), model=SklearnLinearRegression(), **BASE_KWARGS
-    )
+    ).fit()
     assert result.__maketables_coef_draws__ is None
 
 
@@ -1241,8 +1260,8 @@ def test_maketables_coef_table_etwfe_pymc_without_covariates(mock_pymc_sample):
     """A covariate-free ETWFE fit has no ``beta``; the hook must carry it."""
     result = cp.StaggeredDifferenceInDifferences(
         noisy_panel(), estimator="etwfe", **BASE_KWARGS
-    )
-    assert "beta" not in result.model.idata.posterior
+    ).fit()
+    assert "beta" not in result.model.idata["posterior"]
 
     draws = result.__maketables_coef_draws__
     assert isinstance(draws, xr.DataArray)
@@ -1264,7 +1283,7 @@ def test_maketables_coef_table_etwfe_pymc_with_covariates(mock_pymc_sample):
         estimator="etwfe",
         covariates=["x1", "x2"],
         **BASE_KWARGS,
-    )
+    ).fit()
     table = result.__maketables_coef_table__
     assert list(table.index)[-2:] == ["x1", "x2"]
     assert np.isfinite(table["b"]).all()
@@ -1278,7 +1297,7 @@ def test_etwfe_pymc_print_coefficients_runs_with_rich_labels(mock_pymc_sample):
         estimator="etwfe",
         covariates=["x1"],
         **BASE_KWARGS,
-    )
+    ).fit()
     result.print_coefficients()
 
 
@@ -1345,8 +1364,8 @@ def test_empty_cells_are_absent_from_the_effect_surface():
         result = fit_ols(df)
     estimated = set(
         zip(
-            result.tau_surface_["cohort"],
-            result.tau_surface_["event_time"],
+            result.result.tau_surface["cohort"],
+            result.result.tau_surface["event_time"],
             strict=True,
         )
     )
@@ -1368,7 +1387,7 @@ def test_leads_without_never_treated_units_warn(mock_pymc_sample):
     with pytest.warns(UserWarning, match="no never-treated units"):
         cp.StaggeredDifferenceInDifferences(
             df, estimator="etwfe", n_leads=2, **BASE_KWARGS
-        )
+        ).fit()
 
 
 def test_leads_with_never_treated_units_do_not_warn():
@@ -1429,7 +1448,7 @@ def test_no_rhat_warning_under_mocked_sampling(mock_pymc_sample, conditioning):
             estimator="etwfe",
             conditioning=conditioning,
             **BASE_KWARGS,
-        )
+        ).fit()
     assert not any("R-hat" in str(w.message) for w in caught)
 
 
@@ -1453,7 +1472,7 @@ def test_ols_error_bars_use_the_etwfe_standard_error_directly(ols_result):
     path, where ``att_std`` is a within-group sample standard deviation -- would
     make the ETWFE error bars roughly ``sqrt(n_obs)`` times too narrow.
     """
-    table = ols_result.att_event_time_
+    table = ols_result.result.att_event_time
     np.testing.assert_allclose(
         ols_result._ols_error_bar_se(table), table["att_std"].to_numpy()
     )
@@ -1463,8 +1482,8 @@ def test_ols_error_bars_keep_dividing_by_sqrt_n_for_imputation():
     """The imputation branch is unchanged."""
     result = cp.StaggeredDifferenceInDifferences(
         noisy_panel(), model=SklearnLinearRegression(), **BASE_KWARGS
-    )
-    table = result.att_event_time_
+    ).fit()
+    table = result.result.att_event_time
     np.testing.assert_allclose(
         result._ols_error_bar_se(table),
         table["att_std"].to_numpy() / np.sqrt(table["n_obs"].to_numpy()),
@@ -1484,7 +1503,7 @@ def test_imputation_event_study_has_no_reference_marker():
     """The imputation estimator normalises nothing, so there is no marker."""
     result = cp.StaggeredDifferenceInDifferences(
         noisy_panel(), model=SklearnLinearRegression(), **BASE_KWARGS
-    )
+    ).fit()
     fig, axes = result.plot(show=False)
     labels = [text.get_text() for text in axes[0].get_legend().get_texts()]
     assert "reference (normalised)" not in labels
@@ -1520,7 +1539,7 @@ def test_plot_tau_surface_bayesian(mock_pymc_sample):
     """The Bayesian panel draws a posterior mean line plus an HDI band."""
     result = cp.StaggeredDifferenceInDifferences(
         noisy_panel(), estimator="etwfe", **BASE_KWARGS
-    )
+    ).fit()
     fig, axes = result.plot_tau_surface(hdi_prob=0.8)
     assert len(axes) == len(result.cohorts)
     labels = [text.get_text() for text in axes[0].get_legend().get_texts()]
@@ -1533,6 +1552,106 @@ def test_plot_tau_surface_raises_for_imputation():
     """There is no ``tau_surface_`` on the imputation path."""
     result = cp.StaggeredDifferenceInDifferences(
         noisy_panel(), model=SklearnLinearRegression(), **BASE_KWARGS
-    )
+    ).fit()
     with pytest.raises(ValueError, match="only available for estimator='etwfe'"):
         result.plot_tau_surface()
+
+
+# ---------------------------------------------------------------------------
+# Lazy lifecycle: grouped bundles, cohort plots and identification masking
+# ---------------------------------------------------------------------------
+
+
+def test_etwfe_construction_does_not_fit():
+    """Construction builds the ETWFE design only; draws arrive with fit()."""
+    result = cp.StaggeredDifferenceInDifferences(
+        noise_free_panel(),
+        model=SklearnLinearRegression(fit_intercept=False),
+        estimator="etwfe",
+        **BASE_KWARGS,
+    )
+    assert not result.is_fitted
+    assert result.att_weights_.to_numpy().sum() == pytest.approx(1.0)
+    with pytest.raises(cp.GroupNotSampledException, match="fit"):
+        _ = result.result
+    result.fit()
+    assert result.is_fitted
+    assert isinstance(result.result.att, float)
+
+
+@pytest.mark.integration
+def test_etwfe_prior_phase_feeds_prior_readers(mock_pymc_sample):
+    """sample_prior_predictive() alone yields a prior bundle the readers accept."""
+    result = cp.StaggeredDifferenceInDifferences(
+        noisy_panel(), estimator="etwfe", **BASE_KWARGS
+    ).sample_prior_predictive(draws=20)
+    assert not result.is_fitted
+    bundle = result.prior_result
+    assert bundle.tau_draws.sizes["draw"] == 20
+    assert isinstance(bundle.att, xr.DataArray)
+    assert result.effect_summary(group="prior").text
+    fig, axes = result.plot(group="prior", show=False)
+    assert len(axes) == 1
+    plt.close(fig)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("backend", ["ols", "pymc"])
+def test_etwfe_default_cohort_plot_runs(mock_pymc_sample, backend):
+    """plot_group_time() with its default residual placebos works for ETWFE."""
+    model = (
+        SklearnLinearRegression(fit_intercept=False)
+        if backend == "ols"
+        else ETWFERegression(sample_kwargs={"progressbar": False})
+    )
+    result = cp.StaggeredDifferenceInDifferences(
+        noisy_panel(), model=model, estimator="etwfe", n_leads=2, **BASE_KWARGS
+    ).fit()
+    fig, axes = result.plot_group_time(show=False)
+    assert len(axes) == len(result.cohorts)
+    plt.close(fig)
+
+
+def test_etwfe_cohort_error_bars_use_coefficient_se():
+    """ETWFE ATT rows carry coefficient SEs; residual placebo rows do not."""
+    result = fit_ols(noisy_panel())
+    att_rows = result.result.att_group_time.assign(type="ATT")
+    np.testing.assert_allclose(
+        result._ols_error_bar_se(att_rows), att_rows["att_std"].to_numpy()
+    )
+    placebo = result._get_group_time_placebo_data(bundle=result.result)
+    np.testing.assert_allclose(
+        result._ols_error_bar_se(placebo),
+        placebo["att_std"].to_numpy() / np.sqrt(placebo["n_obs"].to_numpy()),
+    )
+
+
+@pytest.mark.integration
+def test_etwfe_interval_mass_does_not_change_identification(mock_pymc_sample):
+    """Recomputing intervals keeps the identification mask of the stored table.
+
+    With no never-treated units and every unit treated by period six, no
+    untreated observation supports the late calendar periods, so the affected
+    event-time rows are non-identified. Changing only the interval mass must
+    not resurrect them.
+    """
+    df = generate_staggered_did_data(
+        n_units=10,
+        n_time_periods=10,
+        treatment_cohorts={3: 5, 6: 5},
+        sigma=0.4,
+        seed=7,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        result = cp.StaggeredDifferenceInDifferences(
+            df, estimator="etwfe", **BASE_KWARGS
+        ).fit()
+    stored = result.get_plot_data()
+    narrow = result.get_plot_data(hdi_prob=0.5)
+    assert not stored["identified"].all()
+    pd.testing.assert_series_equal(stored["identified"], narrow["identified"])
+    masked = ~narrow["identified"]
+    assert narrow.loc[masked, ["att", "att_lower", "att_upper"]].isna().all().all()
+    summary = result.effect_summary(alpha=0.5).table
+    pd.testing.assert_series_equal(stored["identified"], summary["identified"])

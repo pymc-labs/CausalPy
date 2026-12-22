@@ -20,7 +20,7 @@
 
 <!-- docs-start -->
 
-# Causal Inference for Quasi-Experiments
+# Causal Inference for Quasi-Experiments in Python
 
 **Research-grade causal inference workflows** for quasi-experimental designs in Python.
 
@@ -30,9 +30,14 @@ CausalPy helps you estimate causal effects with transparent assumptions, uncerta
 - **Bayesian-first estimation** via [PyMC](https://www.pymc.io/) with full uncertainty quantification, plus traditional OLS via [scikit-learn](https://scikit-learn.org)
 - **Decision-ready outputs:** Effect summaries with credible intervals (HDI), practical significance (ROPE), and publication-quality plots
 
+<!-- docs-cta-start -->
+<!-- Omitted from the docs homepage include so the project panel is not shown twice. -->
+
 ## 📞 [**Book a consulting call**](https://calendly.com/benjamin-vincent/causalpy)
 
 CausalPy is built and maintained by [PyMC Labs](https://www.pymc-labs.com). If your team is exploring a consulting engagement for lift testing, complex or high-stakes causal work, you can book an introductory call. _These calls are for consulting inquiries only. For technical usage questions and free community support, please use GitHub Discussions and the documentation below._
+
+<!-- docs-cta-end -->
 
 ## Help and documentation
 
@@ -62,7 +67,13 @@ pip install git+https://github.com/pymc-labs/CausalPy.git
 
 ## AI Agent Skills
 
-CausalPy includes agent skills that teach AI coding assistants how to use the library for causal inference. Skills are available via [Decision AI Hub](https://hub.decision.ai) and live in `causalpy/skills/` in the source tree.
+CausalPy includes agent skills that teach AI coding assistants how to use the library for causal inference. They follow the [Agent Skills](https://agentskills.io) format and live in `causalpy/skills/`. Install them into Claude Code, Codex, Cursor or another agent with the [skills CLI](https://github.com/vercel-labs/skills), pinned to the CausalPy release you use (1.0.0rc1 or later; older tags hold different skills):
+
+```bash
+npx skills add pymc-labs/CausalPy@<version>
+```
+
+The skills also ship with the installed package under `causalpy/skills/`.
 
 ## Quickstart
 
@@ -118,7 +129,7 @@ Click on the thumbnail below to watch a video about CausalPy on YouTube.
 CausalPy provides methods for common causal inference decision contexts:
 
 | Decision context | Methods |
-|------------------|---------|
+| --- | --- |
 | Focussed testing on certain units (geos, products) | Synthetic control, Geographical lift |
 | Evaluate before/after changes, launches, policy changes | Differences in Differences, Staggered DiD, Interrupted time series |
 | Exploit cutoff rules, score-based eligibility (credit, age) | Regression discontinuity, Regression kink |
@@ -128,7 +139,7 @@ CausalPy provides methods for common causal inference decision contexts:
 ### Available methods
 
 | Method | Description |
-|-|-|
+| --- | --- |
 | Synthetic control | Constructs a synthetic version of the treatment group from a weighted combination of control units. Used for causal inference in comparative case studies when a single unit is treated, and there are multiple control units. |
 | Geographical lift | Measures the impact of an intervention in a specific geographic area by comparing it to similar areas without the intervention. Commonly used in marketing to assess regional campaigns. |
 | ANCOVA | Analysis of Covariance combines ANOVA and regression to control for the effects of one or more quantitative covariates. Used when comparing group means while controlling for other variables. |
@@ -176,4 +187,4 @@ Plans for the repository can be seen in the [Issues](https://github.com/pymc-lab
   <img src="https://raw.githubusercontent.com/pymc-labs/CausalPy/main/docs/source/_static/contributors.svg" alt="CausalPy contributors" />
 </a>
 
-The contributor image is regenerated weekly by a GitHub Actions workflow (`.github/workflows/contributors.yml`) that opens a PR when the contributor list changes.
+<p class="cp-contributor-note">The contributor image is regenerated weekly by a <a href="https://github.com/pymc-labs/CausalPy/blob/main/.github/workflows/contributors.yml">GitHub Actions workflow</a>.</p>

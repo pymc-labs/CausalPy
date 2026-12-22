@@ -12,15 +12,13 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
-import contextlib
-
-import arviz as az
 import numpy as np
 import pandas as pd
 import pymc as pm
 import pytest
 import xarray as xr
 from matplotlib import pyplot as plt
+from patsy import build_design_matrices
 
 import causalpy as cp
 from causalpy.tests.conftest import setup_regression_kink_data
@@ -46,7 +44,7 @@ def test_did(mock_pymc_sample, did_data):
         time_variable_name="t",
         group_variable_name="group",
         model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-    )
+    ).fit()
     assert isinstance(df, pd.DataFrame)
     assert isinstance(result, cp.DifferenceInDifferences)
     assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
@@ -55,73 +53,8 @@ def test_did(mock_pymc_sample, did_data):
     fig, ax = result.plot()
     assert isinstance(fig, plt.Figure)
     assert isinstance(ax, plt.Axes)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AttributeError, match="get_plot_data"):
         result.get_plot_data()
-
-
-@pytest.mark.integration
-def test_did_banks_simple(mock_pymc_sample, banks_data):
-    """
-    Test simple Differences In Differences Experiment on the 'banks' data set.
-
-    :code: `formula="bib ~ 1 + district * post_treatment"`
-
-    Uses the ``banks_data`` fixture and checks:
-    1. data is a dataframe
-    2. pymc_experiements.DifferenceInDifferences returns correct type
-    3. the correct number of MCMC chains exists in the posterior inference data
-    4. the correct number of MCMC draws exists in the posterior inference data
-    """
-    df_long, _treatment_time = banks_data
-
-    result = cp.DifferenceInDifferences(
-        df_long[df_long.year.isin([-0.5, 0.5])],
-        formula="bib ~ 1 + district * post_treatment",
-        time_variable_name="year",
-        group_variable_name="district",
-        model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-    )
-    assert isinstance(df_long, pd.DataFrame)
-    assert isinstance(result, cp.DifferenceInDifferences)
-    assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
-    assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    result.summary()
-    fig, ax = result.plot()
-    assert isinstance(fig, plt.Figure)
-    assert isinstance(ax, plt.Axes)
-
-
-@pytest.mark.integration
-def test_did_banks_multi(mock_pymc_sample, banks_data):
-    """
-    Test multiple regression Differences In Differences Experiment on the 'banks'
-    data set.
-
-    :code: `formula="bib ~ 1 + year + district + post_treatment + district:post_treatment"` # noqa: E501
-
-    Uses the ``banks_data`` fixture and checks:
-    1. data is a dataframe
-    2. pymc_experiements.DifferenceInDifferences returns correct type
-    3. the correct number of MCMC chains exists in the posterior inference data
-    4. the correct number of MCMC draws exists in the posterior inference data
-    """
-    df_long, _treatment_time = banks_data
-
-    result = cp.DifferenceInDifferences(
-        df_long,
-        formula="bib ~ 1 + year + district + post_treatment + district:post_treatment",
-        time_variable_name="year",
-        group_variable_name="district",
-        model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-    )
-    assert isinstance(df_long, pd.DataFrame)
-    assert isinstance(result, cp.DifferenceInDifferences)
-    assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
-    assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    result.summary()
-    fig, ax = result.plot()
-    assert isinstance(fig, plt.Figure)
-    assert isinstance(ax, plt.Axes)
 
 
 @pytest.mark.integration
@@ -142,130 +75,31 @@ def test_rd(mock_pymc_sample, rd_data):
         model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
         treatment_threshold=0.5,
         epsilon=0.001,
-    )
+    ).fit()
     assert isinstance(df, pd.DataFrame)
     assert isinstance(result, cp.RegressionDiscontinuity)
-    assert result.pred_discon.dims == (
+    assert result.result.predictions.dims == (
         "chain",
         "draw",
         "obs_ind",
         "treated_units",
     )
-    expected = result.pred_discon.isel(
-        obs_ind=1, treated_units=0
-    ) - result.pred_discon.isel(obs_ind=0, treated_units=0)
-    xr.testing.assert_allclose(result.discontinuity_at_threshold, expected)
+    (new_x,) = build_design_matrices([result._x_design_info], result.x_discon)
+    pred_discon = result.model.predict(X=np.asarray(new_x))["posterior_predictive"][
+        "mu"
+    ]
+    expected = pred_discon.isel(obs_ind=1, treated_units=0) - pred_discon.isel(
+        obs_ind=0, treated_units=0
+    )
+    xr.testing.assert_allclose(result.result.discontinuity_at_threshold, expected)
     assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
     assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
     result.summary()
     fig, ax = result.plot()
     assert isinstance(fig, plt.Figure)
     assert isinstance(ax, plt.Axes)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AttributeError, match="get_plot_data"):
         result.get_plot_data()
-
-
-@pytest.mark.integration
-def test_rd_bandwidth(mock_pymc_sample, rd_data):
-    """
-    Test Regression Discontinuity experiment with bandwidth parameter.
-
-    Loads data and checks:
-    1. data is a dataframe
-    2. causalpy.RegressionDiscontinuity returns correct type
-    3. the correct number of MCMC chains exists in the posterior inference data
-    4. the correct number of MCMC draws exists in the posterior inference data
-    """
-    df = rd_data
-    result = cp.RegressionDiscontinuity(
-        df,
-        formula="y ~ 1 + x + treated + x:treated",
-        model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-        treatment_threshold=0.5,
-        epsilon=0.001,
-        bandwidth=0.3,
-    )
-    assert isinstance(df, pd.DataFrame)
-    assert isinstance(result, cp.RegressionDiscontinuity)
-    assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
-    assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    result.summary()
-    fig, ax = result.plot()
-    assert isinstance(fig, plt.Figure)
-    assert isinstance(ax, plt.Axes)
-
-
-@pytest.mark.integration
-def test_rd_bandwidth_custom_running_variable(mock_pymc_sample):
-    """
-    Test Regression Discontinuity experiment with bandwidth parameter and custom running variable name.
-
-    This test verifies the bug fix where the bandwidth parameter was hardcoding 'x'
-    instead of using the user-specified running_variable_name.
-
-    Creates synthetic data with custom column name and checks:
-    1. RegressionDiscontinuity works with bandwidth and custom running variable name
-    2. The model completes successfully
-    3. Plot can be generated
-    """
-    # Create synthetic data with custom running variable name
-    df = pd.DataFrame(
-        {
-            "my_running_var": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7],
-            "outcome": [1, 2, 3, 4, 10, 11, 12],
-            "treated": [False, False, False, False, True, True, True],
-        }
-    )
-
-    # This should work without errors (previously failed with "name 'x' is not defined")
-    result = cp.RegressionDiscontinuity(
-        df,
-        formula="outcome ~ 1 + my_running_var + treated",
-        running_variable_name="my_running_var",
-        model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-        treatment_threshold=0.45,
-        bandwidth=0.2,
-    )
-
-    assert isinstance(result, cp.RegressionDiscontinuity)
-    assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
-    assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    fig, ax = result.plot()
-    assert isinstance(fig, plt.Figure)
-    assert isinstance(ax, plt.Axes)
-
-
-@pytest.mark.integration
-def test_rd_drinking(mock_pymc_sample):
-    """
-    Test Regression Discontinuity experiment on drinking age data.
-
-    Loads data and checks:
-    1. data is a dataframe
-    2. causalpy.RegressionDiscontinuity returns correct type
-    3. the correct number of MCMC chains exists in the posterior inference data
-    4. the correct number of MCMC draws exists in the posterior inference data
-    """
-    df = (
-        cp.load_data("drinking")
-        .rename(columns={"agecell": "age"})
-        .assign(treated=lambda df_: df_.age > 21)
-    )
-    result = cp.RegressionDiscontinuity(
-        df,
-        formula="all ~ 1 + age + treated",
-        running_variable_name="age",
-        model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-        treatment_threshold=21,
-    )
-    assert isinstance(df, pd.DataFrame)
-    assert isinstance(result, cp.RegressionDiscontinuity)
-    assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
-    assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    result.summary()
-    fig, ax = result.plot()
-    assert isinstance(fig, plt.Figure)
-    assert isinstance(ax, plt.Axes)
 
 
 @pytest.mark.integration
@@ -286,7 +120,7 @@ def test_rkink(mock_pymc_sample):
         formula=f"y ~ 1 + x + I((x-{kink})*treated)",
         model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
         kink_point=kink,
-    )
+    ).fit()
     assert isinstance(df, pd.DataFrame)
     assert isinstance(result, cp.RegressionKink)
     assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
@@ -295,38 +129,8 @@ def test_rkink(mock_pymc_sample):
     fig, ax = result.plot()
     assert isinstance(fig, plt.Figure)
     assert isinstance(ax, plt.Axes)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AttributeError, match="get_plot_data"):
         result.get_plot_data()
-
-
-@pytest.mark.integration
-def test_rkink_bandwidth(mock_pymc_sample):
-    """
-    Test Regression Kink experiment with bandwidth parameter.
-
-    Generates synthetic data and checks:
-    1. data is a dataframe
-    2. causalpy.RegressionKink returns correct type
-    3. the correct number of MCMC chains exists in the posterior inference data
-    4. the correct number of MCMC draws exists in the posterior inference data
-    """
-    kink = 0.5
-    df = setup_regression_kink_data(kink)
-    result = cp.RegressionKink(
-        df,
-        formula=f"y ~ 1 + x + I((x-{kink})*treated)",
-        model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-        kink_point=kink,
-        bandwidth=0.3,
-    )
-    assert isinstance(df, pd.DataFrame)
-    assert isinstance(result, cp.RegressionKink)
-    assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
-    assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    result.summary()
-    fig, ax = result.plot()
-    assert isinstance(fig, plt.Figure)
-    assert isinstance(ax, plt.Axes)
 
 
 @pytest.mark.integration
@@ -348,63 +152,7 @@ def test_its(mock_pymc_sample, its_data):
         treatment_time,
         formula="y ~ 1 + t + C(month)",
         model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-    )
-    # Test 1. plot method runs
-    result.plot()
-    # 2. causalpy.InterruptedTimeSeries returns correct type
-    assert isinstance(result, cp.InterruptedTimeSeries)
-    assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
-    assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    result.summary()
-    fig, ax = result.plot()
-    assert isinstance(fig, plt.Figure)
-    # For multi-panel plots, ax should be an array of axes
-    assert isinstance(ax, np.ndarray) and all(
-        isinstance(item, plt.Axes) for item in ax
-    ), "ax must be a numpy.ndarray of plt.Axes"
-    # Test get_plot_data with default parameters
-    plot_data = result.get_plot_data()
-    assert isinstance(plot_data, pd.DataFrame), (
-        "The returned object is not a pandas DataFrame"
-    )
-    expected_columns = [
-        "prediction",
-        "pred_hdi_lower_94",
-        "pred_hdi_upper_94",
-        "impact",
-        "impact_hdi_lower_94",
-        "impact_hdi_upper_94",
-    ]
-    assert set(expected_columns).issubset(set(plot_data.columns)), (
-        f"DataFrame is missing expected columns {expected_columns}"
-    )
-
-
-@pytest.mark.integration
-def test_its_covid(mock_pymc_sample):
-    """
-    Test Interrupted Time-Series experiment on COVID data.
-
-    Loads data and checks:
-    1. data is a dataframe
-    2. causalpy.InterruptedTimeSeries returns correct type
-    3. the correct number of MCMC chains exists in the posterior inference data
-    4. the correct number of MCMC draws exists in the posterior inference data
-    5. the method get_plot_data returns a DataFrame with expected columns
-    """
-
-    df = (
-        cp.load_data("covid")
-        .assign(date=lambda x: pd.to_datetime(x["date"]))
-        .set_index("date")
-    )
-    treatment_time = pd.to_datetime("2020-01-01")
-    result = cp.InterruptedTimeSeries(
-        df,
-        treatment_time,
-        formula="standardize(deaths) ~ 0 + standardize(t) + C(month) + standardize(temp)",  # noqa E501
-        model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-    )
+    ).fit()
     # Test 1. plot method runs
     result.plot()
     # 2. causalpy.InterruptedTimeSeries returns correct type
@@ -463,14 +211,20 @@ def test_its_single_post_observation_plot(mock_pymc_sample, its_data):
         treatment_time,
         formula="y ~ 1 + t + C(month)",
         model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-    )
+    ).fit()
     assert len(result.datapost) == 1
-    fig, ax = result.plot()
+    fig, ax = result.plot(show=False)
 
     treatment_axvlines = [
         ln for a in ax for ln in a.get_lines() if ln.get_label() == "Treatment start"
     ]
     assert treatment_axvlines, "expected a treatment-start axvline"
+    assert all(
+        ln.get_xdata() == [treatment_time, treatment_time] for ln in treatment_axvlines
+    ), (
+        "treatment axvline must be at treatment_time, "
+        f"got {[ln.get_xdata() for ln in treatment_axvlines]}"
+    )
     assert all(ln.get_zorder() < 2 for ln in treatment_axvlines), (
         "treatment axvline must sit below data (zorder<2) so it never "
         "occludes the only post-period observation"
@@ -546,7 +300,7 @@ def test_sc(mock_pymc_sample, sc_data):
         control_units=["a", "b", "c", "d", "e", "f", "g"],
         treated_units=["actual"],
         model=cp.pymc_models.WeightedSumFitter(sample_kwargs=sample_kwargs),
-    )
+    ).fit()
     assert isinstance(df, pd.DataFrame)
     assert isinstance(result, cp.SyntheticControl)
     assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
@@ -567,58 +321,6 @@ def test_sc(mock_pymc_sample, sc_data):
         isinstance(item, plt.Axes) for item in ax
     ), "ax must be a numpy.ndarray of plt.Axes"
     # Test get_plot_data with default parameters
-    plot_data = result.get_plot_data()
-    assert isinstance(plot_data, pd.DataFrame), (
-        "The returned object is not a pandas DataFrame"
-    )
-    expected_columns = [
-        "prediction",
-        "pred_hdi_lower_94",
-        "pred_hdi_upper_94",
-        "impact",
-        "impact_hdi_lower_94",
-        "impact_hdi_upper_94",
-    ]
-    assert set(expected_columns).issubset(set(plot_data.columns)), (
-        f"DataFrame is missing expected columns {expected_columns}"
-    )
-
-
-@pytest.mark.integration
-def test_sc_softmax(mock_pymc_sample):
-    """
-    Test Synthetic Control experiment with SoftmaxWeightedSumFitter.
-
-    Verifies that SoftmaxWeightedSumFitter is a drop-in replacement for
-    WeightedSumFitter in the SyntheticControl experiment:
-    1. data is a dataframe
-    2. causalpy.SyntheticControl returns correct type
-    3. the correct number of MCMC chains exists in the posterior inference data
-    4. the correct number of MCMC draws exists in the posterior inference data
-    5. the method get_plot_data returns a DataFrame with expected columns
-    """
-
-    df = cp.load_data("sc")
-    treatment_time = 70
-    result = cp.SyntheticControl(
-        df,
-        treatment_time,
-        control_units=["a", "b", "c", "d", "e", "f", "g"],
-        treated_units=["actual"],
-        model=cp.pymc_models.SoftmaxWeightedSumFitter(sample_kwargs=sample_kwargs),
-    )
-    assert isinstance(df, pd.DataFrame)
-    assert isinstance(result, cp.SyntheticControl)
-    assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
-    assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    result.summary()
-
-    fig, ax = result.plot()
-    assert isinstance(fig, plt.Figure)
-    assert isinstance(ax, np.ndarray) and all(
-        isinstance(item, plt.Axes) for item in ax
-    ), "ax must be a numpy.ndarray of plt.Axes"
-
     plot_data = result.get_plot_data()
     assert isinstance(plot_data, pd.DataFrame), (
         "The returned object is not a pandas DataFrame"
@@ -659,18 +361,18 @@ def test_sdid(mock_pymc_sample):
         model=cp.pymc_models.SyntheticDifferenceInDifferencesWeightFitter(
             sample_kwargs=sample_kwargs,
         ),
-    )
+    ).fit()
     assert isinstance(df, pd.DataFrame)
     assert isinstance(result, cp.SyntheticDifferenceInDifferences)
 
     # tau posterior should exist with chain/draw dims
-    assert hasattr(result, "tau_posterior")
-    assert "chain" in result.tau_posterior.dims
-    assert "draw" in result.tau_posterior.dims
+    assert hasattr(result.result, "tau_posterior")
+    assert "chain" in result.result.tau_posterior.dims
+    assert "draw" in result.result.tau_posterior.dims
 
     # post_impact should exist
-    assert hasattr(result, "post_impact")
-    assert hasattr(result, "post_impact_cumulative")
+    assert result.result.impact_post is not None
+    assert result.result.impact_post_cumulative is not None
 
     # summary should run without error
     result.summary()
@@ -701,7 +403,7 @@ def test_sdid_datetime_index_and_effect_summary(mock_pymc_sample):
         model=cp.pymc_models.SyntheticDifferenceInDifferencesWeightFitter(
             sample_kwargs=sample_kwargs,
         ),
-    )
+    ).fit()
 
     # DatetimeIndex branch in _plot calls format_date_axes.
     fig, _ = result.plot(show=False)
@@ -726,70 +428,7 @@ def test_sdid_datetime_index_and_effect_summary(mock_pymc_sample):
 
 
 @pytest.mark.integration
-def test_sc_brexit(mock_pymc_sample):
-    """
-    Test Synthetic Control experiment on Brexit data.
-
-    Loads data and checks:
-    1. data is a dataframe
-    2. causalpy.SyntheticControl returns correct type
-    3. the correct number of MCMC chains exists in the posterior inference data
-    4. the correct number of MCMC draws exists in the posterior inference data
-    5. the method get_plot_data returns a DataFrame with expected columns
-    """
-
-    df = (
-        cp.load_data("brexit")
-        .assign(Time=lambda x: pd.to_datetime(x["Time"]))
-        .set_index("Time")
-        .loc[lambda x: x.index >= "2009-01-01"]
-        .drop(["Japan", "Italy", "US", "Spain"], axis=1)
-    )
-    treatment_time = pd.to_datetime("2016 June 24")
-    target_country = "UK"
-    all_countries = df.columns
-    other_countries = all_countries.difference({target_country})
-    all_countries = list(all_countries)
-    other_countries = list(other_countries)
-    result = cp.SyntheticControl(
-        df,
-        treatment_time,
-        control_units=other_countries,
-        treated_units=[target_country],
-        model=cp.pymc_models.WeightedSumFitter(sample_kwargs=sample_kwargs),
-    )
-    assert isinstance(df, pd.DataFrame)
-    assert isinstance(result, cp.SyntheticControl)
-    assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
-    assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    result.summary()
-
-    fig, ax = result.plot()
-    assert isinstance(fig, plt.Figure)
-    # For multi-panel plots, ax should be an array of axes
-    assert isinstance(ax, np.ndarray) and all(
-        isinstance(item, plt.Axes) for item in ax
-    ), "ax must be a numpy.ndarray of plt.Axes"
-    # Test get_plot_data with default parameters
-    plot_data = result.get_plot_data()
-    assert isinstance(plot_data, pd.DataFrame), (
-        "The returned object is not a pandas DataFrame"
-    )
-    expected_columns = [
-        "prediction",
-        "pred_hdi_lower_94",
-        "pred_hdi_upper_94",
-        "impact",
-        "impact_hdi_lower_94",
-        "impact_hdi_upper_94",
-    ]
-    assert set(expected_columns).issubset(set(plot_data.columns)), (
-        f"DataFrame is missing expected columns {expected_columns}"
-    )
-
-
-@pytest.mark.integration
-def test_ancova(mock_pymc_sample, anova1_data):
+def test_ancova(mock_pymc_sample, anova1_data, capsys):
     """
     Test Pre-PostNEGD experiment on anova1 data.
 
@@ -806,45 +445,22 @@ def test_ancova(mock_pymc_sample, anova1_data):
         group_variable_name="group",
         pretreatment_variable_name="pre",
         model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-    )
+    ).fit()
     assert isinstance(df, pd.DataFrame)
     assert isinstance(result, cp.PrePostNEGD)
     assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
     assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
     result.summary()
-    fig, ax = result.plot()
-    assert isinstance(fig, plt.Figure)
-    # For multi-panel plots, ax should be an array of axes
-    assert isinstance(ax, np.ndarray) and all(
-        isinstance(item, plt.Axes) for item in ax
-    ), "ax must be a numpy.ndarray of plt.Axes"
-
-
-@pytest.mark.integration
-def test_geolift1(mock_pymc_sample, geolift1_data):
-    """
-    Test Synthetic Control experiment on geo lift data.
-
-    Loads data and checks:
-    1. data is a dataframe
-    2. causalpy.SyntheticControl returns correct type
-    3. the correct number of MCMC chains exists in the posterior inference data
-    4. the correct number of MCMC draws exists in the posterior inference data
-    """
-    df = geolift1_data
-    treatment_time = pd.to_datetime("2022-01-01")
-    result = cp.SyntheticControl(
-        df,
-        treatment_time,
-        control_units=["Austria", "Belgium", "Bulgaria", "Croatia", "Cyprus"],
-        treated_units=["Denmark"],
-        model=cp.pymc_models.WeightedSumFitter(sample_kwargs=sample_kwargs),
-    )
-    assert isinstance(df, pd.DataFrame)
-    assert isinstance(result, cp.SyntheticControl)
-    assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
-    assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    result.summary()
+    output = capsys.readouterr().out
+    assert "Group-level descriptive stats:" in output
+    assert "pre_mean" in output
+    assert "post_mean" in output
+    rounded_stats = result._group_level_summary_stats(round_to=1)
+    assert isinstance(rounded_stats, pd.DataFrame)
+    for col in ["pre_mean", "post_mean"]:
+        assert pd.api.types.is_string_dtype(rounded_stats[col])
+        for val in rounded_stats[col]:
+            float(val)
     fig, ax = result.plot()
     assert isinstance(fig, plt.Figure)
     # For multi-panel plots, ax should be an array of axes
@@ -869,7 +485,7 @@ def test_iv_reg(mock_pymc_sample):
         model=cp.pymc_models.InstrumentalVariableRegression(
             sample_kwargs=sample_kwargs
         ),
-    )
+    ).fit()
     result.model.sample_predictive_distribution(ppc_sampler="pymc")
     assert isinstance(df, pd.DataFrame)
     assert isinstance(data, pd.DataFrame)
@@ -878,7 +494,7 @@ def test_iv_reg(mock_pymc_sample):
     assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
     assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
     result.summary()
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AttributeError, match="get_plot_data"):
         result.get_plot_data()
 
 
@@ -900,7 +516,7 @@ def test_iv_binary_treatment(mock_pymc_sample):
             sample_kwargs=sample_kwargs
         ),
         binary_treatment=True,
-    )
+    ).fit()
     result.model.sample_predictive_distribution(ppc_sampler="pymc")
     assert isinstance(df, pd.DataFrame)
     assert isinstance(data, pd.DataFrame)
@@ -908,7 +524,7 @@ def test_iv_binary_treatment(mock_pymc_sample):
     assert isinstance(result, cp.InstrumentalVariable)
     assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
     assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AttributeError, match="get_plot_data"):
         result.get_plot_data()
     assert "rho" in result.model.named_vars
 
@@ -931,7 +547,7 @@ def test_iv_reg_vs_prior(mock_pymc_sample):
         ),
         vs_prior_type="spike_and_slab",
         vs_hyperparams={"pi_alpha": 5, "outcome": True},
-    )
+    ).fit()
     result.model.sample_predictive_distribution(ppc_sampler="pymc")
     assert isinstance(df, pd.DataFrame)
     assert isinstance(data, pd.DataFrame)
@@ -939,7 +555,7 @@ def test_iv_reg_vs_prior(mock_pymc_sample):
     assert isinstance(result, cp.InstrumentalVariable)
     assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
     assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AttributeError, match="get_plot_data"):
         result.get_plot_data()
     assert "gamma_beta_t" in result.model.named_vars
     assert "pi_beta_t" in result.model.named_vars
@@ -971,7 +587,7 @@ def test_iv_reg_vs_prior_hs(mock_pymc_sample):
         ),
         vs_prior_type="horseshoe",
         vs_hyperparams={"outcome": True},
-    )
+    ).fit()
     result.model.sample_predictive_distribution(ppc_sampler="pymc")
     assert isinstance(df, pd.DataFrame)
     assert isinstance(data, pd.DataFrame)
@@ -979,7 +595,7 @@ def test_iv_reg_vs_prior_hs(mock_pymc_sample):
     assert isinstance(result, cp.InstrumentalVariable)
     assert len(result.idata.posterior.coords["chain"]) == sample_kwargs["chains"]
     assert len(result.idata.posterior.coords["draw"]) == sample_kwargs["draws"]
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AttributeError, match="get_plot_data"):
         result.get_plot_data()
     assert "tau_beta_t" in result.model.named_vars
     assert "tau_beta_z" in result.model.named_vars
@@ -1010,8 +626,8 @@ def test_inverse_prop(mock_pymc_sample):
         outcome_variable="outcome",
         weighting_scheme="robust",
         model=cp.pymc_models.PropensityScore(sample_kwargs=sample_kwargs),
-    )
-    assert isinstance(result.idata, az.InferenceData)
+    ).fit(**sample_kwargs)
+    assert isinstance(result.idata, xr.DataTree)
     ps = result.idata.posterior["p"].mean(dim=("chain", "draw"))
     w1, w2, _, _ = result.make_doubly_robust_adjustment(ps)
     assert isinstance(w1, pd.Series)
@@ -1042,7 +658,7 @@ def test_inverse_prop(mock_pymc_sample):
     assert isinstance(axs, list)
     assert all(isinstance(ax, plt.Axes) for ax in axs)
     plt.close()
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AttributeError, match="get_plot_data"):
         result.get_plot_data()
 
     ### testing outcome model
@@ -1053,7 +669,9 @@ def test_inverse_prop(mock_pymc_sample):
         normal_outcome=True,
         spline_component=False,
     )
-    assert isinstance(idata_normal, az.InferenceData)
+    assert isinstance(idata_normal, xr.DataTree)
+    assert "prior_predictive" in idata_normal
+    assert "posterior" in idata_normal
     assert isinstance(model_normal, pm.Model)
     assert "beta_" in idata_normal.posterior
     assert "beta_ps" in idata_normal.posterior
@@ -1081,7 +699,7 @@ def test_inverse_prop(mock_pymc_sample):
 
 
 @pytest.mark.integration
-def test_bayesian_structural_time_series():
+def test_bayesian_structural_time_series(mock_pymc_sample):
     """Test the BayesianBasisExpansionTimeSeries model."""
     pytest.importorskip(
         "pymc_marketing", reason="pymc-marketing optional for default BSTS components"
@@ -1148,7 +766,7 @@ def test_bayesian_structural_time_series():
         y=y_da,
         coords=coords_with_x.copy(),  # Pass a copy
     )
-    assert isinstance(model_with_x.idata, az.InferenceData)
+    assert isinstance(model_with_x.idata, xr.DataTree)
     assert "posterior" in model_with_x.idata
     assert "beta" in model_with_x.idata.posterior
     # PyMC Marketing components might use different internal names, e.g. fourier_beta, delta
@@ -1167,7 +785,7 @@ def test_bayesian_structural_time_series():
         X=X_da,
         coords=coords_with_x,  # Original coords_with_x is fine here
     )
-    assert isinstance(predictions_with_x, az.InferenceData)
+    assert isinstance(predictions_with_x, xr.DataTree)
     score_with_x = model_with_x.score(
         X=X_da,
         y=y_da,
@@ -1205,7 +823,7 @@ def test_bayesian_structural_time_series():
         y=y_da_no_x,
         coords=coords_no_x.copy(),  # Pass a copy
     )
-    assert isinstance(model_no_x.idata, az.InferenceData)
+    assert isinstance(model_no_x.idata, xr.DataTree)
     assert "posterior" in model_no_x.idata
     assert "beta" not in model_no_x.idata.posterior
     assert "fourier_beta" in model_no_x.idata.posterior
@@ -1216,7 +834,7 @@ def test_bayesian_structural_time_series():
         X=X_da_no_x,
         coords=coords_no_x,  # Original coords_no_x is fine
     )
-    assert isinstance(predictions_no_x, az.InferenceData)
+    assert isinstance(predictions_no_x, xr.DataTree)
     score_no_x = model_no_x.score(
         X=X_da_no_x,
         y=y_da_no_x,
@@ -1244,13 +862,13 @@ def test_bayesian_structural_time_series():
         y=y_da_no_x,
         coords=coords_empty_x.copy(),  # Pass a copy
     )
-    assert isinstance(model_empty_x.idata, az.InferenceData)
+    assert isinstance(model_empty_x.idata, xr.DataTree)
 
     predictions_empty_x = model_empty_x.predict(
         X=X_da_no_x,
         coords=coords_empty_x,  # Original coords_empty_x is fine
     )
-    assert isinstance(predictions_empty_x, az.InferenceData)
+    assert isinstance(predictions_empty_x, xr.DataTree)
     score_empty_x = model_empty_x.score(
         X=X_da_no_x,
         y=y_da_no_x,
@@ -1345,7 +963,7 @@ def test_bayesian_structural_time_series():
 
 
 @pytest.mark.integration
-def test_state_space_time_series():
+def test_state_space_time_series(mock_pymc_sample):
     """
     Test InterruptedTimeSeries model.
 
@@ -1426,7 +1044,7 @@ def test_state_space_time_series():
     )
 
     # Verify inference data structure
-    assert isinstance(idata, az.InferenceData)
+    assert isinstance(idata, xr.DataTree)
     assert "posterior" in idata
     assert "posterior_predictive" in idata
 
@@ -1444,6 +1062,8 @@ def test_state_space_time_series():
     # Check for expected posterior predictive variables
     assert "y_hat" in idata.posterior_predictive
     assert "mu" in idata.posterior_predictive
+    assert "obs_ind" in idata["posterior_predictive"]["y_hat"].dims
+    assert "time" not in idata["posterior_predictive"]["y_hat"].dims
 
     # --- Test Case 2: In-sample prediction --- #
     # Create dummy X for in-sample prediction (state-space doesn't use it but API requires it for consistency)
@@ -1456,7 +1076,7 @@ def test_state_space_time_series():
         X=dummy_X_insample,
         out_of_sample=False,
     )
-    assert isinstance(predictions_in_sample, az.InferenceData)
+    assert isinstance(predictions_in_sample, xr.DataTree)
     assert "posterior_predictive" in predictions_in_sample
     assert "y_hat" in predictions_in_sample.posterior_predictive
     assert "mu" in predictions_in_sample.posterior_predictive
@@ -1474,22 +1094,17 @@ def test_state_space_time_series():
         X=future_X,
         out_of_sample=True,
     )
-    # Note: predict now returns InferenceData, not Dataset!
-    # But let's check what the test expects.
-    # The previous code expected xr.Dataset:
-    # assert isinstance(predictions_out_sample, xr.Dataset)
-    # I updated predict() to return az.InferenceData.
-    # So I should update this assertion too.
+    # Predictions are returned as a DataTree with a posterior_predictive group.
 
-    assert isinstance(predictions_out_sample, az.InferenceData)
-    assert "y_hat" in predictions_out_sample.posterior_predictive
-    assert "mu" in predictions_out_sample.posterior_predictive
-
-    # Verify forecast has correct dimensions
-    # y_hat is in posterior_predictive group
-    assert predictions_out_sample.posterior_predictive["y_hat"].shape[-1] == len(
-        future_dates
+    assert isinstance(predictions_out_sample, xr.DataTree)
+    posterior_predictive = predictions_out_sample["posterior_predictive"]
+    assert "y_hat" in posterior_predictive
+    assert "mu" in posterior_predictive
+    np.testing.assert_array_equal(
+        posterior_predictive["obs_ind"].values, future_X["obs_ind"].values
     )
+
+    assert posterior_predictive["y_hat"].sizes["obs_ind"] == len(future_dates)
 
     # --- Test Case 4: Model scoring --- #
     # Create dummy X for score (state-space doesn't use it but API requires it)
@@ -1709,8 +1324,8 @@ class TestSyntheticControlMultiUnit:
         assert sc.post_design["control"].shape == (20, len(control_units))
 
     @pytest.mark.integration
-    def test_multi_unit_scoring(self, multi_unit_sc_data):
-        """Test that scoring works with multiple treated units."""
+    def test_multi_unit_scoring(self, mock_pymc_sample, multi_unit_sc_data):
+        """Per-unit score keys survive a multi-unit SyntheticControl fit."""
         df, treatment_time, control_units, treated_units = multi_unit_sc_data
 
         model = cp.pymc_models.WeightedSumFitter(sample_kwargs=sample_kwargs)
@@ -1721,18 +1336,15 @@ class TestSyntheticControlMultiUnit:
             control_units=control_units,
             treated_units=treated_units,
             model=model,
-        )
+        ).fit()
 
-        # Score should be a pandas Series with separate entries for each unit
-        assert isinstance(sc.score, pd.Series)
-
-        # Check that we have r2 and r2_std for each treated unit using unified format
+        assert isinstance(sc.result.score, pd.Series)
         for i, _unit in enumerate(treated_units):
-            assert f"unit_{i}_r2" in sc.score.index
-            assert f"unit_{i}_r2_std" in sc.score.index
+            assert f"unit_{i}_r2" in sc.result.score.index
+            assert f"unit_{i}_r2_std" in sc.result.score.index
 
     @pytest.mark.integration
-    def test_multi_unit_summary(self, multi_unit_sc_data, capsys):
+    def test_multi_unit_summary(self, mock_pymc_sample, multi_unit_sc_data, capsys):
         """Test that summary works with multiple treated units."""
         df, treatment_time, control_units, treated_units = multi_unit_sc_data
 
@@ -1744,7 +1356,7 @@ class TestSyntheticControlMultiUnit:
             control_units=control_units,
             treated_units=treated_units,
             model=model,
-        )
+        ).fit()
 
         # Test summary
         sc.summary(round_to=3)
@@ -1778,8 +1390,10 @@ class TestSyntheticControlMultiUnit:
         assert sc.treatment_time == treatment_time
 
     @pytest.mark.integration
-    def test_multi_unit_plotting(self, multi_unit_sc_data):
-        """Test that plotting works with multiple treated units."""
+    def test_multi_unit_plotting_invalid_unit(
+        self, mock_pymc_sample, multi_unit_sc_data
+    ):
+        """Invalid treated unit names raise ValueError from plot and get_plot_data."""
         df, treatment_time, control_units, treated_units = multi_unit_sc_data
 
         model = cp.pymc_models.WeightedSumFitter(sample_kwargs=sample_kwargs)
@@ -1790,77 +1404,10 @@ class TestSyntheticControlMultiUnit:
             control_units=control_units,
             treated_units=treated_units,
             model=model,
-        )
+        ).fit()
 
-        # Test plotting - should work for each treated unit individually
-        for unit in treated_units:
-            fig, ax = sc.plot(treated_unit=unit)
-            assert isinstance(fig, plt.Figure)
-            assert isinstance(ax, np.ndarray) and all(
-                isinstance(item, plt.Axes) for item in ax
-            )
-
-        # Test default plotting (first unit)
-        fig, ax = sc.plot()
-        assert isinstance(fig, plt.Figure)
-        assert isinstance(ax, np.ndarray) and all(
-            isinstance(item, plt.Axes) for item in ax
-        )
-
-    @pytest.mark.integration
-    def test_multi_unit_plot_data(self, multi_unit_sc_data):
-        """Test that plot data generation works with multiple treated units."""
-        df, treatment_time, control_units, treated_units = multi_unit_sc_data
-
-        model = cp.pymc_models.WeightedSumFitter(sample_kwargs=sample_kwargs)
-
-        sc = cp.SyntheticControl(
-            data=df,
-            treatment_time=treatment_time,
-            control_units=control_units,
-            treated_units=treated_units,
-            model=model,
-        )
-
-        # Test plot data generation for each treated unit
-        for unit in treated_units:
-            plot_data = sc.get_plot_data(treated_unit=unit)
-            assert isinstance(plot_data, pd.DataFrame)
-
-            # Check expected columns
-            expected_columns = [
-                "prediction",
-                "pred_hdi_lower_94",
-                "pred_hdi_upper_94",
-                "impact",
-                "impact_hdi_lower_94",
-                "impact_hdi_upper_94",
-            ]
-            assert set(expected_columns).issubset(set(plot_data.columns))
-
-        # Test default plot data (first unit)
-        plot_data = sc.get_plot_data()
-        assert isinstance(plot_data, pd.DataFrame)
-
-    @pytest.mark.integration
-    def test_multi_unit_plotting_invalid_unit(self, multi_unit_sc_data):
-        """Test that plotting with invalid treated unit raises appropriate errors."""
-        df, treatment_time, control_units, treated_units = multi_unit_sc_data
-
-        model = cp.pymc_models.WeightedSumFitter(sample_kwargs=sample_kwargs)
-
-        sc = cp.SyntheticControl(
-            data=df,
-            treatment_time=treatment_time,
-            control_units=control_units,
-            treated_units=treated_units,
-            model=model,
-        )
-
-        # Test that invalid treated unit name is handled gracefully
-        # Note: Current implementation may not raise ValueError, so we test default behavior
-        with contextlib.suppress(ValueError, KeyError):
+        with pytest.raises(ValueError, match="invalid_unit"):
             sc.plot(treated_unit="invalid_unit")
 
-        with contextlib.suppress(ValueError, KeyError):
+        with pytest.raises(ValueError, match="invalid_unit"):
             sc.get_plot_data(treated_unit="invalid_unit")

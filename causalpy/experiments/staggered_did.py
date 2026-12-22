@@ -19,6 +19,7 @@ different units receive treatment at different times.
 """
 
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -31,17 +32,25 @@ from patsy import PatsyError
 from sklearn.base import RegressorMixin
 
 from causalpy.constants import HDI_PROB, LEGEND_FONT_SIZE
-from causalpy.custom_exceptions import DataException, FormulaException
-from causalpy.experiments.model_adapter import build_coords
+from causalpy.custom_exceptions import (
+    DataException,
+    FormulaException,
+    GroupNotSampledException,
+)
+from causalpy.experiments._results import StaggeredDifferenceInDifferencesResult
+from causalpy.experiments.model_adapter import _print_coefficients, build_coords
 from causalpy.formula_utils import build_formula_matrices
-from causalpy.plot_utils import has_posterior_draws
+from causalpy.input_data import DataFrameLike, to_pandas
+from causalpy.plot_utils import has_posterior_draws, plot_posterior_over_x
 from causalpy.pymc_models import ETWFERegression, LinearRegression, PyMCModel
 from causalpy.reporting import EffectSummary
 
 from .base import BaseExperiment
 
 
-class StaggeredDifferenceInDifferences(BaseExperiment):
+class StaggeredDifferenceInDifferences(
+    BaseExperiment[StaggeredDifferenceInDifferencesResult]
+):
     """A class to analyse data from staggered adoption Difference-in-Differences settings.
 
     This class implements the Borusyak, Jaravel, and Spiess (BJS, 2024)
@@ -54,8 +63,10 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
     Parameters
     ----------
-    data : pd.DataFrame
-        A pandas dataframe with panel data (unit x time observations).
+    data : dataframe-like
+        Panel data (unit x time observations) as any eager dataframe Narwhals
+        supports, such as pandas, Polars, or PyArrow. Converted to pandas
+        internally.
     formula : str
         A statistical model formula. Recommended: "y ~ 1 + C(unit) + C(time)"
         for unit and time fixed effects.
@@ -110,34 +121,26 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         Standard error type for the OLS ETWFE path. ``"cluster"`` (default) is a
         cluster-by-unit sandwich estimator. Only valid when
         ``estimator="etwfe"``.
-    **kwargs
-        Additional keyword arguments forwarded to :class:`BaseExperiment`.
 
     Attributes
     ----------
-    data_ : pd.DataFrame
-        Augmented data with G (treatment time), event_time, y_hat0 (counterfactual),
-        and tau_hat (treatment effect) columns.
-    att_group_time_ : pd.DataFrame
-        Group-time ATT estimates: ATT(g, t) for each cohort g and calendar time t.
-        Includes an ``identified`` column; non-identified cells have ``NaN`` estimates.
-    att_event_time_ : pd.DataFrame
-        Event-time ATT estimates: ATT(e) for each event-time e = t - G.
-        Includes an ``identified`` column; non-identified cells have ``NaN`` estimates.
+    result : StaggeredDifferenceInDifferencesResult
+        Posterior result bundle, available after :meth:`fit`. Its
+        ``att_group_time`` and ``att_event_time`` DataFrames contain aggregated
+        estimates and an ``identified`` column; non-identified cells have
+        ``NaN`` estimates. ``y_pred`` holds counterfactual predictions and
+        ``hdi_prob`` records the interval probability used during aggregation.
+    prior_result : StaggeredDifferenceInDifferencesResult
+        Prior result bundle, available after :meth:`sample_prior_predictive`
+        (or :meth:`fit` with a prior-capable model). It exposes the same fields
+        as ``result``, computed from prior rather than posterior draws.
     non_identified_periods_ : set
         Calendar periods with no untreated observations.
     non_identified_cohorts_ : set
-        Treatment cohorts with at least one non-identified post-treatment ATT(g, t).
-    att_ : xarray.DataArray or float
-        ETWFE only. The aggregated average-over-the-treated ATT. On the PyMC path
-        this is the posterior of the in-model ``att`` deterministic; on the OLS
-        path it is the point estimate ``w'b``.
-    att_se_ : float or None
-        ETWFE only. Standard error of ``att_`` on the OLS path; ``None`` on the
-        PyMC path, where ``att_`` carries its own posterior.
-    tau_surface_ : pd.DataFrame
-        ETWFE only. Long-form ``(cohort, event_time, att, ...)`` table covering
-        every estimated cell, including lead cells.
+        Treatment cohorts with at least one non-identified post-treatment
+        ``ATT(g, t)``. A cohort is included when one of its post-treatment
+        calendar periods lacks untreated support, or when none of its own units
+        has an untreated observation.
     att_weights_ : pd.DataFrame
         ETWFE only. The average-over-the-treated weight matrix
         ``w_gk = N_gk / sum(N_gk)``, cohorts x event-times. Lead columns are zero.
@@ -149,6 +152,14 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         The resolved configuration, echoed back. ``conditioning`` is ``None``
         for the imputation estimator and the resolved ``"mundlak"`` /
         ``"dummy"`` value for ETWFE.
+
+    The draw-derived ETWFE outputs live on the result bundle
+    (:attr:`result` after :meth:`fit`): ``result.att`` is the aggregated
+    average-over-the-treated ATT (draws of the in-model ``att`` deterministic on
+    the PyMC path, the point estimate ``w'b`` with standard error
+    ``result.att_se`` on the OLS path), and ``result.tau_surface`` is the
+    long-form ``(cohort, event_time, att, ...)`` table covering every estimated
+    cell, including lead cells.
 
     Notes
     -----
@@ -171,9 +182,18 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
        :math:`\\gamma_t` for calendar period :math:`t` is identified only if at
        least one unit is untreated in that period. Without never-treated units,
        post-treatment effects for the last-treated cohort (and any calendar
-       periods where every unit is already treated) are not identified. CausalPy
-       warns when this condition fails and marks the affected ``ATT(g, t)`` and
-       ``ATT(e)`` cells as non-identified in the output tables.
+       periods where every unit is already treated) are not identified.
+    5. **Untreated observation of the cohort's own unit**: An ``ATT(g, t)``
+       cell also requires at least one untreated observation of a unit in
+       cohort :math:`g`. Calendar-period untreated support from other units is
+       not enough. A cohort treated in every period it is observed has no such
+       observation, so its unit effect is not in the untreated fit.
+
+    CausalPy warns when either condition fails and marks the affected
+    ``ATT(g, t)`` and ``ATT(e)`` cells as non-identified (``identified=False``,
+    ``NaN`` estimates) in both output tables. Cells of a cohort with no
+    untreated observation of its own unit are excluded from the event-time
+    average.
 
     **Panel Balance**: This implementation supports both balanced and unbalanced panel
     data. While balanced panels (where each unit is observed in every time period) are
@@ -212,6 +232,13 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
     better behaved, because the unit intercepts are only partially pooled and
     shrinkage identifies it, but it too is a nuisance parameter.
 
+    **Lazy lifecycle**
+
+    Construction only validates inputs and builds design matrices — no
+    sampling happens. Call :meth:`fit` to sample posterior draws and
+    populate :attr:`result`, or :meth:`sample_prior_predictive` to run a
+    prior predictive check (inspect it via ``plot(group="prior")``).
+
     References
     ----------
     Borusyak, K., Jaravel, X., & Spiess, J. (2024). Revisiting Event Study Designs:
@@ -243,12 +270,13 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
     ...             "progressbar": False,
     ...         }
     ...     ),
-    ... )  # doctest: +SKIP
+    ... ).fit()  # doctest: +SKIP
 
     The same call switched onto Wooldridge's extended two-way fixed effects
     estimator. Only ``estimator``, ``conditioning`` and the model class change;
-    the ATT is then available as ``att_``, a posterior of the in-model ``att``
-    deterministic, and the full effect surface as ``tau_surface_``:
+    the ATT is then available as ``result.att``, the draws of the in-model
+    ``att`` deterministic, and the full effect surface as
+    ``result.tau_surface``:
 
     >>> result = cp.StaggeredDifferenceInDifferences(
     ...     df,
@@ -268,9 +296,9 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
     ...             "progressbar": False,
     ...         }
     ...     ),
-    ... )  # doctest: +SKIP
-    >>> float(result.att_.mean())  # doctest: +SKIP
-    >>> result.tau_surface_.head()  # doctest: +SKIP
+    ... ).fit()  # doctest: +SKIP
+    >>> float(result.result.att.mean())  # doctest: +SKIP
+    >>> result.result.tau_surface.head()  # doctest: +SKIP
     >>> fig, axes = result.plot_tau_surface()  # doctest: +SKIP
     """
 
@@ -281,18 +309,9 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
     # so an annotated assignment reads as "no default model".
     _default_model_class = LinearRegression
 
-    #: ETWFE-only results. Declared here so that the two estimator paths, which
-    #: populate them with different types, type-check.
-    att_: "xr.DataArray | float | None" = None
-    att_se_: float | None = None
-
-    #: Model predictions. An ``arviz.InferenceData`` for PyMC models and a plain
-    #: array for scikit-learn models, hence the deliberately loose annotation.
-    y_pred: Any
-
     def __init__(
         self,
-        data: pd.DataFrame,
+        data: DataFrameLike,
         formula: str,
         unit_variable_name: str,
         time_variable_name: str,
@@ -308,10 +327,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         max_event_time: int | None = None,
         covariates: list[str] | None = None,
         se_type: Literal["cluster", "classical"] = "cluster",
-        **kwargs: Any,
     ) -> None:
-        # NOTE: kwargs is accepted for API compatibility with other experiment classes
-        # and is intentionally not used inside this constructor.
         if estimator not in ("imputation", "etwfe"):
             raise ValueError(
                 f"estimator must be 'imputation' or 'etwfe', got {estimator!r}"
@@ -341,12 +357,12 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         self._conditioning_arg = conditioning
         self.conditioning = self._resolve_conditioning(conditioning)
 
-        # Make a copy of data to avoid modifying the original
-        data = data.copy()
-        data.index.name = "obs_ind"
+        # to_pandas returns a copy, so the caller's dataframe is left alone
+        pandas_data = to_pandas(data)
+        pandas_data.index.name = "obs_ind"
 
         # Input validation
-        self.data = data
+        self.data = pandas_data
         self.input_validation()
 
         # Step 1: Compute treatment time G_i for each unit
@@ -358,8 +374,8 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         # Step 3: Identify untreated observations (training set)
         self._identify_untreated_observations()
 
-        # Step 3b: Check calendar-period identification support. This is about
-        # the panel, not the estimator, so it runs for both.
+        # Step 3b: Check calendar-period and own-unit identification support.
+        # This is about the panel, not the estimator, so it runs for both.
         self._check_att_identification()
 
         # Step 4: Build design matrices. This is the first step whose *meaning*
@@ -369,8 +385,6 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             self._build_etwfe_design()
         else:
             self._build_design_matrices()
-
-        self.algorithm()
 
     def _resolve_conditioning(
         self, conditioning: Literal["mundlak", "dummy"] | None
@@ -416,37 +430,6 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             )
         return "dummy"
 
-    def algorithm(self) -> None:
-        """Run the experiment algorithm for the selected estimator."""
-        if self.estimator == "etwfe":
-            self._algorithm_etwfe()
-        else:
-            self._algorithm_imputation()
-
-    def _algorithm_imputation(self) -> None:
-        """Fit on untreated cells, impute counterfactuals, and aggregate effects."""
-        # Step 5: Fit model on untreated observations
-        self._fit_model()
-
-        # Step 6: Predict counterfactuals for all observations
-        self._predict_counterfactuals()
-
-        # Step 7: Compute treatment effects
-        self._compute_treatment_effects()
-
-        # Step 8: Aggregate to group-time and event-time ATTs
-        self._aggregate_effects()
-
-    def _algorithm_etwfe(self) -> None:
-        """Fit the saturated ETWFE design, extract effects, and populate results."""
-        self._fit_model_etwfe()
-        self._check_etwfe_convergence()
-        self._populate_etwfe_fitted_values()
-        if self._model_backend.is_bayesian:
-            self._compute_etwfe_effects_bayesian()
-        else:
-            self._compute_etwfe_effects_ols()
-
     def input_validation(self) -> None:
         """Validate the input data and parameters."""
         # Check required columns exist
@@ -458,6 +441,10 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         for col in required_cols:
             if col not in self.data.columns:
                 raise DataException(f"Required column '{col}' not found in data")
+            if self.data[col].isna().any():
+                raise DataException(
+                    f"Required column '{col}' must not contain missing values"
+                )
 
         # Check treated variable exists (either directly or via treatment_time)
         if self.treatment_time_variable_name is not None:
@@ -466,10 +453,20 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                     f"Treatment time column '{self.treatment_time_variable_name}' "
                     "not found in data"
                 )
+            if self.data[self.treatment_time_variable_name].isna().any():
+                raise DataException(
+                    f"Treatment time column '{self.treatment_time_variable_name}' "
+                    "must not contain missing values"
+                )
         elif self.treated_variable_name not in self.data.columns:
             raise DataException(
                 f"Treated column '{self.treated_variable_name}' not found in data. "
                 "Either provide treated_variable_name or treatment_time_variable_name."
+            )
+        elif self.data[self.treated_variable_name].isna().any():
+            raise DataException(
+                f"Treated column '{self.treated_variable_name}' "
+                "must not contain missing values"
             )
 
         # Validate absorbing treatment (once treated, always treated)
@@ -504,6 +501,8 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             offenders.append("covariates")
         if self.se_type != "cluster":
             offenders.append("se_type")
+        if isinstance(self.model, ETWFERegression):
+            offenders.append("model=ETWFERegression(...)")
         if offenders:
             named = ", ".join(offenders)
             raise ValueError(
@@ -604,7 +603,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             # Use provided treatment time column
             # Get unique treatment time per unit
             g_map = (
-                self.data.groupby(self.unit_variable_name)[
+                self.data.groupby(self.unit_variable_name, observed=True)[
                     self.treatment_time_variable_name
                 ]
                 .first()
@@ -632,9 +631,12 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
     def _compute_event_times(self) -> None:
         """Compute event time (t - G) for each observation."""
-        self.data["event_time"] = self.data[self.time_variable_name] - self.data["G"]
-        # Set event_time to NaN for never-treated units
-        self.data.loc[self.data["G"] == self.never_treated_value, "event_time"] = np.nan
+        # Construct a floating result before adding missing never-treated values:
+        # pandas 3 disallows dtype-changing in-place assignment.
+        event_time = (self.data[self.time_variable_name] - self.data["G"]).astype(float)
+        self.data["event_time"] = event_time.where(
+            self.data["G"] != self.never_treated_value, np.nan
+        )
 
     def _identify_untreated_observations(self) -> None:
         """Identify untreated observations for the training set."""
@@ -669,35 +671,81 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                     break
         return non_identified_cohorts
 
+    def _get_cohorts_without_own_untreated_support(self) -> set[Any]:
+        """Return cohorts with no untreated observation of their own units."""
+        untreated_cohorts = set(self.data.loc[self.data["_is_untreated"], "G"].unique())
+        return {cohort for cohort in self.cohorts if cohort not in untreated_cohorts}
+
+    def _cohort_has_own_untreated_support(self, cohort: Any) -> bool:
+        """Return whether ``cohort`` has an untreated observation of its own unit."""
+        return cohort not in self._cohorts_without_own_untreated_
+
     def _check_att_identification(self) -> None:
         """Detect non-identified ATT cells and warn when untreated support is missing."""
         self.non_identified_periods_ = self._get_periods_without_untreated_support()
-        self.non_identified_cohorts_ = self._get_non_identified_cohorts(
+        calendar_cohorts = self._get_non_identified_cohorts(
             self.non_identified_periods_
         )
-
-        if not self.non_identified_periods_:
-            return
-
-        periods_str = ", ".join(str(p) for p in sorted(self.non_identified_periods_))
-        cohorts_str = ", ".join(str(c) for c in sorted(self.non_identified_cohorts_))
-        warnings.warn(
-            "No untreated observations in calendar period(s) "
-            f"{{{periods_str}}}; treatment effects for cohort(s) "
-            f"{{{cohorts_str}}} are not identified at the affected post-treatment "
-            "cells. Provide never-treated units or restrict the event window. "
-            "Non-identified ATT(g, t) and ATT(e) cells are marked in the output "
-            "tables (identified=False) with NaN estimates.",
-            UserWarning,
-            stacklevel=2,
+        self._cohorts_without_own_untreated_ = (
+            self._get_cohorts_without_own_untreated_support()
         )
+        self.non_identified_cohorts_ = (
+            calendar_cohorts | self._cohorts_without_own_untreated_
+        )
+
+        if self.non_identified_periods_:
+            periods_str = ", ".join(
+                str(p) for p in sorted(self.non_identified_periods_)
+            )
+            cohorts_str = ", ".join(str(c) for c in sorted(calendar_cohorts))
+            warnings.warn(
+                "No untreated observations in calendar period(s) "
+                f"{{{periods_str}}}; treatment effects for cohort(s) "
+                f"{{{cohorts_str}}} are not identified at the affected post-treatment "
+                "cells. Provide never-treated units or restrict the event window. "
+                "Non-identified ATT(g, t) and ATT(e) cells are marked in the output "
+                "tables (identified=False) with NaN estimates.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if self._cohorts_without_own_untreated_:
+            cohorts_str = ", ".join(
+                str(c) for c in sorted(self._cohorts_without_own_untreated_)
+            )
+            warnings.warn(
+                "Cohort(s) "
+                f"{{{cohorts_str}}} have no untreated observation of their own units; "
+                "calendar-period untreated support from other units is not enough. "
+                "ATT(g, t) cells for those cohorts are not identified and are excluded "
+                "from the event-time average. Non-identified ATT(g, t) and ATT(e) cells "
+                "are marked in the output tables (identified=False) with NaN estimates.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     def _is_calendar_period_identified(self, period: Any) -> bool:
         """Return whether calendar period ``period`` has untreated support."""
         return period not in self.non_identified_periods_
 
+    def _is_group_time_att_identified(self, cohort: Any, period: Any) -> bool:
+        """Return whether ``ATT(g, t)`` is identified."""
+        return self._cohort_has_own_untreated_support(
+            cohort
+        ) and self._is_calendar_period_identified(period)
+
     def _is_event_time_att_identified(self, event_time: int) -> bool:
-        """Return whether aggregated ATT(e) is identified."""
+        """Return whether aggregated ATT(e) is identified.
+
+        Observations from a cohort with no untreated observation of its own unit
+        drop out of the average. They do not identify the cell, and they do not
+        make it non-identified when an eligible cohort still contributes. A cell
+        whose only contributions come from such a cohort is non-identified. An
+        event time with no contributing cohort stays identified, matching the
+        previous empty-cell result.
+        """
+        has_any = False
+        has_eligible = False
+        calendar_ok = True
         for cohort in self.cohorts:
             period = cohort + event_time
             has_contributing_obs = (
@@ -705,26 +753,108 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                 & (self.data[self.time_variable_name] == period)
                 & (self.data["event_time"] == event_time)
             ).any()
-            if has_contributing_obs and not self._is_calendar_period_identified(period):
-                return False
-        return True
+            if not has_contributing_obs:
+                continue
+            has_any = True
+            if not self._cohort_has_own_untreated_support(cohort):
+                continue
+            has_eligible = True
+            if not self._is_calendar_period_identified(period):
+                calendar_ok = False
+        if not has_any:
+            return True
+        return has_eligible and calendar_ok
+
+    def _event_time_mean_mask(self, frame: pd.DataFrame) -> pd.Series:
+        """Rows that enter an event-time mean.
+
+        Cohorts with no untreated observation of their own unit are excluded.
+        Calendar-period non-identification is applied after aggregation.
+        """
+        return ~frame["G"].isin(self._cohorts_without_own_untreated_)
+
+    def _eligible_event_positions(
+        self, frame: pd.DataFrame, event_time: float
+    ) -> np.ndarray:
+        """Positions in ``frame`` that enter the ATT(e) mean."""
+        eligible = self._event_time_mean_mask(frame).to_numpy()
+        match = frame["event_time"].to_numpy() == event_time
+        return np.flatnonzero(match & eligible)
+
+    def _append_missing_own_unit_event_rows(self, att_df: pd.DataFrame) -> pd.DataFrame:
+        """Restore event times whose only contributions were excluded from the mean.
+
+        Aggregators omit those rows. This writer puts them back with an explicit
+        numeric dtype so a later plot cannot see an object ``n_obs``.
+        """
+        treated = self.data.loc[~self.data["_is_untreated"]]
+        if self.event_window is not None:
+            treated = treated.loc[
+                (treated["event_time"] >= self.event_window[0])
+                & (treated["event_time"] <= self.event_window[1])
+            ]
+        if len(treated) == 0:
+            return att_df
+        present = {int(event_time) for event_time in att_df["event_time"].tolist()}
+        rows = []
+        for event_time, group in treated.groupby("event_time", observed=True):
+            if self._eligible_event_positions(treated, event_time).size > 0:
+                continue
+            event_time_int = int(event_time)
+            if event_time_int in present:
+                continue
+            row: dict[str, int | float] = {
+                "event_time": event_time_int,
+                "n_obs": int(len(group)),
+            }
+            for column in ("att", "att_lower", "att_upper", "att_std"):
+                if column in att_df.columns:
+                    row[column] = np.nan
+            rows.append(row)
+        if not rows:
+            return att_df
+        extra = pd.DataFrame(rows)
+        extra["event_time"] = extra["event_time"].astype(int)
+        extra["n_obs"] = extra["n_obs"].astype(int)
+        for column in ("att", "att_lower", "att_upper", "att_std"):
+            if column in extra.columns:
+                extra[column] = extra[column].astype(float)
+        if len(att_df) == 0:
+            combined = extra.reindex(columns=list(att_df.columns))
+        else:
+            combined = pd.concat([att_df, extra], ignore_index=True)
+        return combined.sort_values("event_time").reset_index(drop=True)
 
     def _mark_non_identified_att_rows(self, att_df: pd.DataFrame) -> pd.DataFrame:
-        """Add ``identified`` column and mask non-identified point estimates."""
-        if len(att_df) == 0:
+        """Add ``identified`` and mask non-identified estimates.
+
+        An event-time frame also gains any in-window event time that has treated
+        rows, is absent from the frame, and has no row entering the mean.
+        """
+        is_event_time = (
+            "event_time" in att_df.columns and "cohort" not in att_df.columns
+        )
+        if len(att_df) == 0 and not is_event_time:
             att_df = att_df.copy()
             att_df["identified"] = pd.Series(dtype=bool)
             return att_df
 
         att_df = att_df.copy()
+        if is_event_time:
+            att_df = self._append_missing_own_unit_event_rows(att_df)
+
         if "cohort" in att_df.columns and "time" in att_df.columns:
-            att_df["identified"] = att_df["time"].map(
-                self._is_calendar_period_identified
-            )
+            att_df["identified"] = [
+                self._is_group_time_att_identified(cohort, period)
+                for cohort, period in zip(att_df["cohort"], att_df["time"], strict=True)
+            ]
         elif "event_time" in att_df.columns:
-            att_df["identified"] = att_df["event_time"].apply(
-                lambda e: self._is_event_time_att_identified(int(e))
-            )
+            if len(att_df) == 0:
+                att_df["identified"] = pd.Series(dtype=bool)
+            else:
+                att_df["identified"] = att_df["event_time"].apply(
+                    lambda e: self._is_event_time_att_identified(int(e))
+                )
         else:
             att_df["identified"] = True
 
@@ -775,6 +905,12 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         for the PyMC path or the patsy design matrices for the OLS path.
         """
         self.outcome_variable_name = self.formula.split("~")[0].strip()
+        # Shared with the imputation estimator: residual placebos, the prior
+        # check and the effect readers all difference against this.
+        self._observed_outcome = pd.Series(
+            self.data[self.outcome_variable_name].to_numpy(dtype=float),
+            index=self.data.index,
+        )
 
         index = _build_etwfe_index(
             self.data,
@@ -1054,53 +1190,63 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         divergence source, so the aggregated ATT is worth checking directly rather
         than trusting a global summary.
 
-        The finiteness guard is load-bearing: with a single chain -- which is what
-        the test suite's mocked sampler produces -- R-hat is undefined, and an
-        unguarded comparison would warn on every mocked fit.
+        The chain-count guard is load-bearing: with a single chain -- which is
+        what the test suite's mocked sampler produces -- R-hat is undefined, and
+        an unguarded comparison would warn on every mocked fit.
         """
-        if not self._model_backend.is_bayesian:
-            return
-        # The adapter's ``idata`` honestly returns None when the backend cannot
-        # supply one or has not been fit, so no getattr probing is needed.
         idata = self._model_backend.idata
-        if idata is None or "posterior" not in idata:
+        if idata is None or "posterior" not in idata.children:
             return
-        if "att" not in idata["posterior"]:  # pragma: no cover - defensive
+        posterior = idata["posterior"]
+        if "att" not in posterior:  # pragma: no cover - defensive
+            return
+        att = posterior["att"]
+        if att.sizes.get("chain", 0) < 2 or att.sizes.get("draw", 0) < 4:
             return
         try:
-            rhat = float(np.asarray(az.rhat(idata, var_names=["att"])["att"]))
-        except Exception:  # pragma: no cover - arviz refuses single-chain input
+            rhat = float(np.asarray(az.rhat(att, method="rank")))
+        except (ValueError, TypeError):  # pragma: no cover - arviz refusal
             return
         if np.isfinite(rhat) and rhat > _ETWFE_RHAT_THRESHOLD:
             warnings.warn(
                 f"R-hat for the in-model ATT is {rhat:.3f}, above "
-                f"{_ETWFE_RHAT_THRESHOLD}. The posterior for att_ may not have "
-                "converged. Increase tune/draws, raise target_accept, or switch "
-                "to conditioning='dummy'.",
+                f"{_ETWFE_RHAT_THRESHOLD}. The posterior for result.att may not "
+                "have converged. Increase tune/draws, raise target_accept, or "
+                "switch to conditioning='dummy'.",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
 
     def print_coefficients(self, round_to: int | None = None) -> None:
-        """Ask the model to print its coefficients.
+        """Print the model's posterior coefficients.
 
         Overrides :meth:`~causalpy.experiments.base.BaseExperiment.print_coefficients`
-        because on the Bayesian ETWFE path ``self.labels`` advertises the whole
-        parameter block (``att``, ``tau_bar[k]``, ``g_u``, ``g_t``, covariates) for
-        the benefit of maketables, whereas
-        :meth:`~causalpy.pymc_models.ETWFERegression.print_coefficients` expects
-        only the covariate names, which are the ones that index into ``beta``.
+        on the Bayesian ETWFE path, where the coefficient block advertised in
+        :attr:`labels` (``att``, ``tau_bar[k]``, ``g_u``, ``g_t``, covariates) is
+        assembled by :attr:`__maketables_coef_draws__` rather than read from a
+        single ``beta`` vector. Every other configuration defers to the base class.
 
         Parameters
         ----------
         round_to : int, optional
             Number of significant figures to round to. Defaults to None,
             in which case 2 significant figures are used.
+
+        Raises
+        ------
+        GroupNotSampledException
+            If the experiment has not been fitted yet.
         """
         if self.estimator == "etwfe" and self._model_backend.is_bayesian:
-            self.model.print_coefficients(
-                list(getattr(self, "_etwfe_covariate_labels", [])), round_to
-            )
+            if not self.is_fitted:
+                raise GroupNotSampledException(
+                    f"No posterior draws are available. Call "
+                    f"{type(self).__name__}.fit() before printing coefficients.",
+                    group="posterior",
+                )
+            draws = self.__maketables_coef_draws__
+            assert draws is not None  # Bayesian ETWFE always supplies its block
+            _print_coefficients(draws, self.labels, round_to)
             return
         super().print_coefficients(round_to)
 
@@ -1108,21 +1254,26 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
     def __maketables_coef_draws__(self) -> "xr.DataArray | None":
         """Posterior coefficient draws for the maketables export hook.
 
-        ``maketables_adapters._resolve_pymc_coef_draws`` looks for a ``beta``-like
+        The backend's canonical coefficient container looks for a ``beta``-like
         variable, which a covariate-free ETWFE fit simply does not have. This hook
-        is the documented escape route: it assembles the ETWFE parameters that
-        belong in a coefficient table into one array on a ``coeffs`` dimension
-        whose coordinate matches :attr:`labels`.
+        assembles the ETWFE parameters that belong in a coefficient table into one
+        ``("chain", "draw", "coeffs")`` array whose ``coeffs`` coordinate matches
+        :attr:`labels`.
 
         Returns
         -------
         xarray.DataArray or None
             ``None`` for every non-ETWFE or non-PyMC fit, which restores the
-            adapter's standard resolution path.
+            standard coefficient resolution.
+
+        Raises
+        ------
+        RuntimeError
+            If the Bayesian ETWFE model has not been fit.
         """
         if self.estimator != "etwfe" or not self._model_backend.is_bayesian:
             return None
-        posterior = self._etwfe_idata["posterior"]
+        posterior = self._model_backend.require_idata()["posterior"].to_dataset()
 
         pieces: list[xr.DataArray] = [posterior["att"]]
         tau_bar = posterior["tau_bar"]
@@ -1143,105 +1294,131 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         stacked = xr.concat(
             [piece.reset_coords(drop=True) for piece in pieces], dim="coeffs"
         )
-        return stacked.assign_coords(coeffs=self._etwfe_coef_labels())
+        return (
+            stacked.assign_coords(coeffs=self._etwfe_coef_labels())
+            .transpose("chain", "draw", "coeffs")
+            .rename("coefficients")
+        )
 
-    @property
-    def _etwfe_idata(self) -> az.InferenceData:
-        """The fitted PyMC model's inference data.
+    def _etwfe_fit_inputs(self) -> tuple[Any, Any, dict[str, Any]]:
+        """Return the ETWFE build inputs, fit on the **full sample**.
 
-        Delegates to the backend adapter rather than probing ``self.model``
-        with ``getattr``: ARCHITECTURE.md is explicit that capability is
-        discovered through ``ModelAdapter``, not through ``AttributeError``.
-
-        Raises
-        ------
-        RuntimeError
-            If the backend is not Bayesian or the model has not been fit.
+        The Bayesian path hands :class:`~causalpy.pymc_models.ETWFERegression`
+        its mapping inputs: the covariate matrix plus every panel index array,
+        with the Mundlak means included exactly when ``conditioning="mundlak"``.
+        The OLS path hands the saturated patsy design to the sklearn backend.
         """
-        return self._model_backend.require_idata()
-
-    def _fit_model_etwfe(self) -> None:
-        """Fit the ETWFE model on the full sample.
-
-        Both branches go through ``self._model_backend`` rather than touching
-        ``self.model`` directly, so backend coercion, prediction
-        canonicalisation and the ``fit_intercept=False`` clone-and-warn all stay
-        in :mod:`causalpy.experiments.model_adapter` (see ARCHITECTURE.md).
-        """
-        backend = self._model_backend
-        if backend.is_bayesian:
-            index = self._etwfe_index
-            # The panel index arrays ride the adapter's ``**fit_kwargs``
-            # passthrough; ETWFERegression.fit widens the standard signature to
-            # receive them.
-            backend.fit(
-                X=self._etwfe_X,
-                y=self._etwfe_y,
-                coords=self._etwfe_coords,
-                unit_idx=index.unit_idx,
-                time_idx=index.time_idx,
-                cohort_idx=index.cohort_idx,
-                ev_idx=index.ev_idx,
-                effect_indicator=index.effect_indicator,
-                att_weights=index.att_weights,
-                dbar_unit=self._etwfe_dbar_unit,
-                dbar_time=self._etwfe_dbar_time,
-                conditioning=self.conditioning or "mundlak",
+        if not self._model_backend.is_bayesian:
+            n_obs = self.X_full.shape[0]
+            obs_coords = {"obs_ind": np.arange(n_obs)}
+            X = xr.DataArray(
+                self.X_full,
+                dims=["obs_ind", "coeffs"],
+                coords={**obs_coords, "coeffs": self.labels},
             )
-            # ETWFE predicts in-sample only -- every index array is bound to
-            # this panel -- so pass the design back in rather than new data.
-            # The adapter returns the canonical (chain, draw, obs_ind,
-            # treated_units) container the rest of the class dispatches on via
-            # ``has_posterior_draws``.
-            self.y_pred = backend.predict(X=self._etwfe_X)
-        elif backend.is_ols:
-            backend.fit(X=self.X_full, y=self.y_full)
-            self._etwfe_coefs = np.asarray(backend.coefficients(), dtype=float).ravel()
-            # Singleton chain/draw dims, so ``has_posterior_draws`` reports
-            # False and the point-estimate branches are taken downstream.
-            self.y_pred = backend.predict(X=self.X_full)
-            self._etwfe_fitted = np.squeeze(np.asarray(self.y_pred.values, dtype=float))
-        else:  # pragma: no cover - defensive, BaseExperiment already checks
-            raise ValueError("Model type not recognized")
+            y = xr.DataArray(
+                self.y_full,
+                dims=["obs_ind", "treated_units"],
+                coords={**obs_coords, "treated_units": ["unit_0"]},
+            )
+            return X, y, build_coords(self.labels, n_obs)
 
-    def _populate_etwfe_fitted_values(self) -> None:
-        """Populate ``y_hat0`` and ``tau_hat`` from the fitted effect surface.
+        index = self._etwfe_index
+        panel_coords = {"obs_ind": self._etwfe_coords["obs_ind"]}
+        observation_arrays: dict[str, Any] = {
+            "unit_idx": index.unit_idx,
+            "time_idx": index.time_idx,
+            "cohort_idx": index.cohort_idx,
+            "ev_idx": index.ev_idx,
+            "effect_indicator": index.effect_indicator,
+        }
+        if self.conditioning == "mundlak":
+            observation_arrays["dbar_unit"] = self._etwfe_dbar_unit
+            observation_arrays["dbar_time"] = self._etwfe_dbar_time
+        inputs: dict[str, xr.DataArray] = {
+            "X": self._etwfe_X,
+            **{
+                name: xr.DataArray(
+                    np.asarray(values), dims="obs_ind", coords=panel_coords
+                )
+                for name, values in observation_arrays.items()
+            },
+            "att_weights": xr.DataArray(
+                index.att_weights,
+                dims=["cohorts", "ev"],
+                coords={"cohorts": index.cohorts, "ev": index.ev_grid},
+            ),
+        }
+        return inputs, {"y": self._etwfe_y}, self._etwfe_coords
+
+    def _finalize_etwfe(self, group: Literal["prior", "posterior"]) -> None:
+        """Assemble the ETWFE result bundle from the group's draws.
 
         Notes
         -----
-        Unlike the imputation estimator, where ``y_hat0`` is an out-of-sample
-        prediction from a model that never saw the treated cells, the ETWFE
-        ``y_hat0`` is **model-implied**: it is the in-sample fitted value with the
-        estimated cell effect subtracted back out,
-        ``y_hat0 = mu - E_it * tau[g, k]``. ``tau_hat = y - y_hat0`` therefore
-        equals the estimated cell effect plus the fit residual, and reduces to the
-        cell effect exactly when the model fits perfectly.
+        Unlike the imputation estimator, where the counterfactual is an
+        out-of-sample prediction from a model that never saw the treated cells,
+        the ETWFE ``y_pred`` is **model-implied**: the in-sample fitted value with
+        the estimated cell effect subtracted back out,
+        ``y_pred = mu - E_it * tau[g, k]``. ``y - y_pred`` therefore equals the
+        estimated cell effect plus the fit residual, which is what the shared
+        residual placebo and prior-check readers consume.
         """
         index = self._etwfe_index
-        if self._model_backend.is_bayesian:
-            idata = self._etwfe_idata
-            mu = (
-                idata["posterior_predictive"]["mu"]
-                .mean(dim=["chain", "draw"])
-                .isel(treated_units=0)
-                .values
+        backend = self._model_backend
+        if backend.is_bayesian:
+            draws = backend.require_idata()[group]
+            tau_draws = draws.dataset["tau"].transpose("chain", "draw", "cohorts", "ev")
+            # ETWFE predicts in-sample only, so X is ignored by the model.
+            mu = backend.predict(X=None, group=group)
+            att: xr.DataArray | float = draws.dataset["att"]
+            att_se = None
+            hdi_prob = float(HDI_PROB)
+            att_event_time, att_group_time, tau_surface = (
+                self._compute_etwfe_effects_bayesian(tau_draws.values, hdi_prob)
             )
-            tau_mean = idata["posterior"]["tau"].mean(dim=["chain", "draw"]).values
+            if group == "posterior":
+                self._check_etwfe_convergence()
         else:
-            mu = self._etwfe_fitted
-            tau_mean = self._etwfe_tau_matrix_ols()
+            X, _, _ = self._etwfe_fit_inputs()
+            mu = backend.predict(X=X, group=group)
+            coefs = np.asarray(backend.coefficients().values, dtype=float).ravel()
+            fitted = np.asarray(mu.values, dtype=float).ravel()
+            tau_matrix = self._etwfe_tau_matrix_ols(coefs)
+            tau_draws = xr.DataArray(
+                tau_matrix[None, None, :, :],
+                dims=("chain", "draw", "cohorts", "ev"),
+                coords={
+                    "chain": [0],
+                    "draw": [0],
+                    "cohorts": index.cohorts,
+                    "ev": index.ev_grid,
+                },
+            )
+            hdi_prob = float(HDI_PROB)
+            att, att_se, att_event_time, att_group_time, tau_surface = (
+                self._compute_etwfe_effects_ols(coefs, fitted)
+            )
 
-        tau_obs = index.effect_indicator * tau_mean[index.cohort_idx, index.ev_idx]
-        self.data["y_hat0"] = np.asarray(mu, dtype=float) - tau_obs
-        self.data["tau_hat"] = np.nan
-        treated_mask = ~self.data["_is_untreated"]
-        self.data.loc[treated_mask, "tau_hat"] = (
-            self.data.loc[treated_mask, self.outcome_variable_name]
-            - self.data.loc[treated_mask, "y_hat0"]
+        tau_obs = (
+            np.asarray(tau_draws.values)[:, :, index.cohort_idx, index.ev_idx]
+            * index.effect_indicator
         )
-        self.data_ = self.data.copy()
+        y_pred = mu.copy(data=np.asarray(mu.values) - tau_obs[..., None])
 
-    def _etwfe_tau_matrix_ols(self) -> np.ndarray:
+        bundle = StaggeredDifferenceInDifferencesResult(
+            att_group_time=att_group_time,
+            att_event_time=att_event_time,
+            y_pred=y_pred,
+            hdi_prob=hdi_prob,
+            att=att,
+            att_se=att_se,
+            tau_surface=tau_surface,
+            tau_draws=tau_draws,
+        )
+        self._assign_bundle(group, bundle)
+
+    def _etwfe_tau_matrix_ols(self, coefs: np.ndarray) -> np.ndarray:
         """Point estimates of ``tau[g, k]`` laid out as a ``(cohorts, ev)`` matrix.
 
         Cells absent from the design (no observations) are left at zero.
@@ -1249,11 +1426,16 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         index = self._etwfe_index
         tau = np.zeros((len(index.cohorts), index.ev_grid.size), dtype=float)
         for (gi, ei), column in self._etwfe_cell_columns.items():
-            tau[gi, ei] = self._etwfe_coefs[column]
+            tau[gi, ei] = coefs[column]
         return tau
 
-    def _etwfe_ols_vcov(self) -> np.ndarray:
+    def _etwfe_ols_vcov(self, fitted: np.ndarray) -> np.ndarray:
         """Variance-covariance matrix of the OLS ETWFE coefficients.
+
+        Parameters
+        ----------
+        fitted : np.ndarray
+            In-sample fitted values, one per observation.
 
         Returns
         -------
@@ -1280,7 +1462,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
         X = self.X_full
         n, p = X.shape
-        resid = self.y_full.ravel() - self._etwfe_fitted
+        resid = self.y_full.ravel() - fitted
         xtx_inv = np.linalg.pinv(X.T @ X)
         rank = int(np.linalg.matrix_rank(X))
         dof = max(n - rank, 1)
@@ -1335,18 +1517,32 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             weights[self._etwfe_cell_columns[(gi, ev_position)]] += counts[gi] / total
         return weights, total
 
-    def _compute_etwfe_effects_ols(self) -> None:
-        """Extract ATTs, their standard errors and the effect surface from OLS."""
+    def _compute_etwfe_effects_ols(
+        self, coefs: np.ndarray, fitted: np.ndarray
+    ) -> tuple[float, float, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        """Extract ATTs, their standard errors and the effect surface from OLS.
+
+        Parameters
+        ----------
+        coefs : np.ndarray
+            Fitted coefficients, aligned with :attr:`labels`.
+        fitted : np.ndarray
+            In-sample fitted values, one per observation.
+
+        Returns
+        -------
+        tuple
+            ``(att, att_se, att_event_time, att_group_time, tau_surface)``.
+        """
         index = self._etwfe_index
-        beta = self._etwfe_coefs
-        vcov = self._etwfe_ols_vcov()
+        vcov = self._etwfe_ols_vcov(fitted)
 
         # --- scalar ATT: a linear combination over the treated cells ----------
         att_weight_vector = np.zeros(self.X_full.shape[1], dtype=float)
         for (gi, ei), column in self._etwfe_cell_columns.items():
             att_weight_vector[column] += index.att_weights[gi, ei]
-        self.att_ = float(att_weight_vector @ beta)
-        self.att_se_ = float(
+        att = float(att_weight_vector @ coefs)
+        att_se = float(
             np.sqrt(max(float(att_weight_vector @ vcov @ att_weight_vector), 0.0))
         )
 
@@ -1359,15 +1555,17 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             rows.append(
                 {
                     "event_time": int(event_time),
-                    "att": float(weights @ beta),
+                    "att": float(weights @ coefs),
                     "att_std": float(
                         np.sqrt(max(float(weights @ vcov @ weights), 0.0))
                     ),
                     "n_obs": n_obs,
                 }
             )
-        self.att_event_time_ = self._mark_non_identified_att_rows(
-            self._apply_event_window(pd.DataFrame(rows))
+        att_event_time = self._mark_non_identified_att_rows(
+            self._apply_event_window(
+                pd.DataFrame(rows, columns=["event_time", "att", "att_std", "n_obs"])
+            )
         )
 
         # --- effect surface and group-time ATTs --------------------------------
@@ -1382,7 +1580,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                 {
                     "cohort": cohort,
                     "event_time": event_time,
-                    "att": float(beta[column]),
+                    "att": float(coefs[column]),
                     "att_std": std,
                     "n_obs": n_obs,
                 }
@@ -1392,42 +1590,38 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                     {
                         "cohort": cohort,
                         "time": _as_calendar_time(cohort, event_time),
-                        "att": float(beta[column]),
+                        "att": float(coefs[column]),
                         "att_std": std,
                         "n_obs": n_obs,
                     }
                 )
-        self.tau_surface_ = pd.DataFrame(surface)
-        self.att_group_time_ = self._mark_non_identified_att_rows(
-            pd.DataFrame(group_time)
-        )
+        att_group_time = self._mark_non_identified_att_rows(pd.DataFrame(group_time))
+        return att, att_se, att_event_time, att_group_time, pd.DataFrame(surface)
 
-    def _compute_etwfe_effects_bayesian(self, hdi_prob: float = HDI_PROB) -> None:
-        """Extract ATTs and the effect surface from the ETWFE posterior.
+    def _compute_etwfe_effects_bayesian(
+        self, tau_draws: np.ndarray, hdi_prob: float = HDI_PROB
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        """Extract ATTs and the effect surface from the group's ``tau`` draws.
 
         Parameters
         ----------
+        tau_draws : np.ndarray
+            Draws of ``tau`` with shape ``(chain, draw, cohorts, ev)``.
         hdi_prob : float, optional
             Probability mass for the interval bounds. Defaults to
-            :data:`causalpy.constants.HDI_PROB`.
+            :data:`~causalpy.constants.HDI_PROB` (currently 0.94).
+
+        Returns
+        -------
+        tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]
+            ``(att_event_time, att_group_time, tau_surface)``.
         """
-        self.hdi_prob_ = hdi_prob
         index = self._etwfe_index
-        posterior = self._etwfe_idata["posterior"]
-
-        # The in-model ATT deterministic: read its draws straight off the
-        # posterior rather than reconstructing it from differenced predictions.
-        self.att_ = posterior["att"]
-        self.att_se_ = None
-
-        tau_draws = posterior["tau"].values  # (chain, draw, cohorts, ev)
         lower_pct = (1 - hdi_prob) / 2 * 100
         upper_pct = (1 + hdi_prob) / 2 * 100
 
-        self.att_event_time_ = self._mark_non_identified_att_rows(
-            self._apply_event_window(
-                self._etwfe_att_event_time_bayesian(tau_draws, lower_pct, upper_pct)
-            )
+        att_event_time = self._etwfe_event_time_frame(
+            tau_draws, _percentile_bounds(lower_pct, upper_pct)
         )
 
         surface: list[dict] = []
@@ -1457,47 +1651,86 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                             "att_upper": record["att_upper"],
                         }
                     )
-        self.tau_surface_ = pd.DataFrame(surface)
-        self.att_group_time_ = self._mark_non_identified_att_rows(
-            pd.DataFrame(group_time)
-        )
+        att_group_time = self._mark_non_identified_att_rows(pd.DataFrame(group_time))
+        return att_event_time, att_group_time, pd.DataFrame(surface)
 
-    def _etwfe_att_event_time_bayesian(
-        self, tau_draws: np.ndarray, lower_pct: float, upper_pct: float
-    ) -> pd.DataFrame:
-        """Aggregate the posterior effect surface down to event-time ATTs.
+    def _etwfe_event_time_draws(
+        self, tau_draws: np.ndarray
+    ) -> list[tuple[int, np.ndarray, int]]:
+        """Aggregate the ``tau`` surface down to per-event-time ATT draws.
+
+        Each event-time column is the in-scope-count-weighted average of its
+        cohort cells, restricted to ``event_window``.
 
         Parameters
         ----------
         tau_draws : np.ndarray
-            Posterior draws of ``tau`` with shape ``(chain, draw, cohorts, ev)``.
-        lower_pct, upper_pct : float
-            Percentiles for the interval bounds.
+            Draws of ``tau`` with shape ``(chain, draw, cohorts, ev)``.
 
         Returns
         -------
-        pd.DataFrame
-            Columns ``event_time, att, att_lower, att_upper, n_obs``.
+        list of tuple
+            ``(event_time, draws, n_obs)`` with ``draws`` shaped
+            ``(chain, draw)``, in event-time order.
         """
         index = self._etwfe_index
-        rows: list[dict] = []
+        rows: list[tuple[int, np.ndarray, int]] = []
         for ei, event_time in enumerate(index.ev_grid):
+            if self.event_window is not None and not (
+                self.event_window[0] <= int(event_time) <= self.event_window[1]
+            ):
+                continue
             counts = index.cell_counts[:, ei].astype(float)
             total = counts.sum()
             if total == 0:
                 continue
-            weights = counts / total
-            draws = np.tensordot(tau_draws[:, :, :, ei], weights, axes=([2], [0]))
-            rows.append(
+            draws = np.tensordot(
+                tau_draws[:, :, :, ei], counts / total, axes=([2], [0])
+            )
+            rows.append((int(event_time), draws, int(total)))
+        return rows
+
+    def _etwfe_event_time_frame(
+        self,
+        tau_draws: np.ndarray,
+        bounds: "Callable[[np.ndarray], tuple[float, float]]",
+    ) -> pd.DataFrame:
+        """Event-time ATT table from the ``tau`` surface, identification-masked.
+
+        Stored aggregation, alternate plot probabilities and the effect summary
+        all go through this one function, so a display control can never change
+        which rows are identified.
+
+        Parameters
+        ----------
+        tau_draws : np.ndarray
+            Draws of ``tau`` with shape ``(chain, draw, cohorts, ev)``.
+        bounds : callable
+            Maps ``(chain, draw)`` draws to ``(lower, upper)`` interval bounds.
+
+        Returns
+        -------
+        pd.DataFrame
+            Columns ``event_time, att, att_lower, att_upper, n_obs, identified``.
+        """
+        records = []
+        for event_time, draws, n_obs in self._etwfe_event_time_draws(tau_draws):
+            lower, upper = bounds(draws)
+            records.append(
                 {
-                    "event_time": int(event_time),
+                    "event_time": event_time,
                     "att": float(draws.mean()),
-                    "att_lower": float(np.percentile(draws, lower_pct)),
-                    "att_upper": float(np.percentile(draws, upper_pct)),
-                    "n_obs": int(total),
+                    "att_lower": float(lower),
+                    "att_upper": float(upper),
+                    "n_obs": n_obs,
                 }
             )
-        return pd.DataFrame(rows)
+        return self._mark_non_identified_att_rows(
+            pd.DataFrame(
+                records,
+                columns=["event_time", "att", "att_lower", "att_upper", "n_obs"],
+            )
+        )
 
     def _apply_event_window(self, table: pd.DataFrame) -> pd.DataFrame:
         """Filter an event-time table to ``event_window``.
@@ -1512,10 +1745,18 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         )
         return table[keep].reset_index(drop=True)
 
-    def _fit_model(self) -> None:
-        """Fit the model on untreated observations only."""
+    def _fit_inputs(self) -> tuple[Any, Any, dict[str, Any]]:
+        """Return the design matrices and coordinates handed to the backend at build.
+
+        For the imputation estimator the model is built (and later sampled) on
+        untreated observations only: pre-treatment periods of eventually-treated
+        units plus all periods of never-treated units. ETWFE builds on the full
+        sample; see :meth:`_etwfe_fit_inputs`.
+        """
+        if self.estimator == "etwfe":
+            return self._etwfe_fit_inputs()
         n_train = self.X_train.shape[0]
-        X_train_xr = xr.DataArray(
+        X_train = xr.DataArray(
             self.X_train,
             dims=["obs_ind", "coeffs"],
             coords={
@@ -1523,19 +1764,29 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                 "coeffs": self.labels,
             },
         )
-        y_train_xr = xr.DataArray(
+        y_train = xr.DataArray(
             self.y_train,
             dims=["obs_ind", "treated_units"],
             coords={"obs_ind": np.arange(n_train), "treated_units": ["unit_0"]},
         )
-        self._model_backend.fit(
-            X=X_train_xr,
-            y=y_train_xr,
-            coords=build_coords(self.labels, n_train),
-        )
+        return X_train, y_train, build_coords(self.labels, n_train)
 
-    def _predict_counterfactuals(self) -> None:
-        """Predict counterfactual outcomes for all observations."""
+    def _finalize(self, group: Literal["prior", "posterior"]) -> None:
+        """Compute the group's result bundle from its draws and assign it.
+
+        The base class samples the requested draw group before calling
+        this, so no fitting happens here. The body is the historical
+        predict-and-aggregate pipeline: predict counterfactual outcomes
+        for every observation conditioned on ``group``, aggregate the
+        resulting treatment effects into group-time and event-time ATT
+        tables, and store everything in a result bundle. Prior draws are
+        aggregated identically so prior plausibility checks can reuse the
+        same readers. ETWFE assembles its bundle from the effect surface
+        instead; see :meth:`_finalize_etwfe`.
+        """
+        if self.estimator == "etwfe":
+            self._finalize_etwfe(group)
+            return
         n_full = self.X_full.shape[0]
         X_full_xr = xr.DataArray(
             self.X_full,
@@ -1545,65 +1796,51 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                 "coeffs": self.labels,
             },
         )
-        self.y_pred = self._model_backend.predict(X=X_full_xr)
-        self.data["y_hat0"] = (
-            self.y_pred.mean(dim=["chain", "draw"]).isel(treated_units=0).values
-        )
+        y_pred = self._model_backend.predict(X=X_full_xr, group=group)
 
-    def _compute_treatment_effects(self) -> None:
-        """Compute treatment effects tau_hat = y - y_hat0 for treated observations."""
-        self.data["tau_hat"] = np.nan  # Initialize with NaN
-        treated_mask = ~self.data["_is_untreated"]
-        self.data.loc[treated_mask, "tau_hat"] = (
-            self._observed_outcome.loc[treated_mask]
-            - self.data.loc[treated_mask, "y_hat0"]
-        )
-
-        # Store augmented data
-        self.data_ = self.data.copy()
-
-    def _aggregate_effects(self) -> None:
-        """Aggregate effects to group-time and event-time ATTs.
-
-        This method aggregates individual treatment effects into:
-        1. Group-time ATTs: ATT(g, t) for each cohort g and calendar time t
-        2. Event-time ATTs: ATT(e) for each event-time e = t - G
-
-        For event-time ATTs, this includes both:
-
-        - Post-treatment effects (event_time >= 0): actual treatment effects
-        - Pre-treatment effects (event_time < 0): placebo/residual checks
-
-        Pre-treatment effects are computed as residuals (y - y_hat0) for
-        eventually-treated units before they receive treatment. These serve
-        as a placebo check - if the parallel trends assumption holds, they
-        should be centered around zero.
-        """
         treated_data = self.data[~self.data["_is_untreated"]].copy()
 
-        # Also get pre-treatment data for eventually-treated units (placebo check)
-        # These are observations where: G != never_treated_value AND event_time < 0
-        is_eventually_treated = self.data["G"] != self.never_treated_value
-        is_pre_treatment = self.data["event_time"] < 0
-        pretreatment_data = self.data[is_eventually_treated & is_pre_treatment].copy()
+        # Also get pre-treatment data for eventually-treated units (placebo
+        # check): G != never_treated_value AND event_time < 0
+        pretreatment_data = self.data.iloc[self._get_pretreatment_positions()].copy()
 
         # The two helpers compute genuinely different statistics: HDI bounds
         # need posterior draws, sample dispersion needs only point residuals.
-        if has_posterior_draws(self.y_pred):
-            self._aggregate_effects_bayesian(treated_data, pretreatment_data)
+        if has_posterior_draws(y_pred):
+            att_group_time, att_event_time, hdi_prob = self._aggregate_effects_bayesian(
+                y_pred=y_pred,
+                treated_data=treated_data,
+                pretreatment_data=pretreatment_data,
+            )
         else:
-            self._aggregate_effects_ols(treated_data, pretreatment_data)
+            att_group_time, att_event_time = self._aggregate_effects_ols(
+                y_pred=y_pred,
+                treated_data=treated_data,
+                pretreatment_data=pretreatment_data,
+            )
+            hdi_prob = float(HDI_PROB)
+
+        bundle = StaggeredDifferenceInDifferencesResult(
+            att_group_time=att_group_time,
+            att_event_time=att_event_time,
+            y_pred=y_pred,
+            hdi_prob=hdi_prob,
+        )
+        self._assign_bundle(group, bundle)
 
     def _aggregate_effects_bayesian(
         self,
+        y_pred: xr.DataArray,
         treated_data: pd.DataFrame,
         pretreatment_data: pd.DataFrame,
         hdi_prob: float = HDI_PROB,
-    ) -> None:
-        """Aggregate effects for Bayesian model with posterior uncertainty.
+    ) -> tuple[pd.DataFrame, pd.DataFrame, float]:
+        """Aggregate effects for a draw-carrying prediction container.
 
         Parameters
         ----------
+        y_pred : xr.DataArray
+            Counterfactual draws for every observation.
         treated_data : pd.DataFrame
             DataFrame containing only treated observations (event_time >= 0)
         pretreatment_data : pd.DataFrame
@@ -1612,14 +1849,18 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         hdi_prob : float, optional
             Probability mass for the HDI interval bounds. Defaults to
             :data:`~causalpy.constants.HDI_PROB` (currently 0.94).
+
+        Returns
+        -------
+        tuple[pd.DataFrame, pd.DataFrame, float]
+            The group-time ATT table, the event-time ATT table, and the HDI
+            probability used for the interval bounds.
         """
-        # Store the HDI probability used for interval computation
-        self.hdi_prob_ = hdi_prob
         lower_pct = (1 - hdi_prob) / 2 * 100
         upper_pct = (1 + hdi_prob) / 2 * 100
 
         # Get posterior draws for mu
-        mu_draws = self.y_pred.isel(treated_units=0)
+        mu_draws = y_pred.isel(treated_units=0)
 
         # Get observed y for all observations
         y_observed = self._observed_outcome.to_numpy()
@@ -1636,13 +1877,13 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         event_time_treated = np.asarray(treated_data["event_time"].values)
 
         # --- Group-time ATTs (post-treatment only) ---
-        gt_groups = treated_data.groupby(["G", self.time_variable_name]).groups
+        gt_groups = treated_data.groupby(
+            ["G", self.time_variable_name], observed=True
+        ).indices
         att_gt_rows: list[dict] = []
-        for key, idx in gt_groups.items():
-            g_val = key[0]  # type: ignore[index]
-            t_val = key[1]  # type: ignore[index]
-            # Find positions in treated_indices
-            positions = [np.where(treated_indices == i)[0][0] for i in idx]
+        for key, positions in gt_groups.items():
+            g_val = key[0]
+            t_val = key[1]
             tau_gt = tau_draws_treated[:, :, positions].mean(axis=2)
             att_gt_rows.append(
                 {
@@ -1653,19 +1894,14 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                     "att_upper": float(np.percentile(tau_gt, upper_pct)),
                 }
             )
-        self.att_group_time_ = self._mark_non_identified_att_rows(
-            pd.DataFrame(att_gt_rows)
-        )
+        att_group_time = self._mark_non_identified_att_rows(pd.DataFrame(att_gt_rows))
 
         # --- Event-time ATTs (including pre-treatment placebo) ---
         att_et_rows: list[dict] = []
 
         # Pre-treatment placebo effects (event_time < 0)
         if len(pretreatment_data) > 0:
-            pretreat_indices = pretreatment_data.index.values
-            pretreat_idx_positions = np.array(
-                [np.where(self.data.index == idx)[0][0] for idx in pretreat_indices]
-            )
+            pretreat_idx_positions = self._get_pretreatment_positions()
             tau_draws_pretreat = tau_draws_all[:, :, pretreat_idx_positions]
             event_time_pretreat = np.asarray(pretreatment_data["event_time"].values)
 
@@ -1704,10 +1940,9 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             ]
 
         for e in sorted(event_times_post):
-            e_mask = event_time_treated == e
-            if e_mask.sum() == 0:
+            positions_arr = self._eligible_event_positions(treated_data, e)
+            if positions_arr.size == 0:
                 continue
-            positions_arr = np.where(e_mask)[0]
             tau_e = tau_draws_treated[:, :, positions_arr].mean(axis=2)
             att_et_rows.append(
                 {
@@ -1715,44 +1950,68 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                     "att": float(tau_e.mean()),
                     "att_lower": float(np.percentile(tau_e, lower_pct)),
                     "att_upper": float(np.percentile(tau_e, upper_pct)),
-                    "n_obs": int(e_mask.sum()),
+                    "n_obs": int(positions_arr.size),
                 }
             )
 
-        self.att_event_time_ = self._mark_non_identified_att_rows(
-            pd.DataFrame(att_et_rows)
+        # Name the columns. An empty event window has no rows, and
+        # ``DataFrame([])`` would otherwise drop the schema that
+        # ``summary()`` and ``effect_summary`` read.
+        att_event_time = self._mark_non_identified_att_rows(
+            pd.DataFrame(
+                att_et_rows,
+                columns=["event_time", "att", "att_lower", "att_upper", "n_obs"],
+            )
         )
 
+        return att_group_time, att_event_time, hdi_prob
+
     def _aggregate_effects_ols(
-        self, treated_data: pd.DataFrame, pretreatment_data: pd.DataFrame
-    ) -> None:
-        """Aggregate effects for OLS model (point estimates only).
+        self,
+        y_pred: xr.DataArray,
+        treated_data: pd.DataFrame,
+        pretreatment_data: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Aggregate effects for an OLS model (point estimates only).
 
         Parameters
         ----------
+        y_pred : xr.DataArray
+            Point counterfactual predictions for every observation (with
+            singleton ``chain``/``draw`` dimensions).
         treated_data : pd.DataFrame
             DataFrame containing only treated observations (event_time >= 0)
         pretreatment_data : pd.DataFrame
             DataFrame containing pre-treatment observations from eventually-treated
             units (event_time < 0) for placebo check
+
+        Returns
+        -------
+        tuple[pd.DataFrame, pd.DataFrame]
+            The group-time ATT table and the event-time ATT table.
         """
+        # Point counterfactual predictions per observation; treatment
+        # effects are observed outcome minus prediction.
+        y_hat0 = y_pred.mean(dim=["chain", "draw"]).isel(treated_units=0).values
+        treated_positions = np.flatnonzero(~self.data["_is_untreated"].to_numpy())
+        tau_hat = self._observed_outcome.to_numpy() - y_hat0
+        treated_data["tau_hat"] = tau_hat[treated_positions]
+
         # --- Group-time ATTs (post-treatment only) ---
         att_gt = (
-            treated_data.groupby(["G", self.time_variable_name])["tau_hat"]
+            treated_data.groupby(["G", self.time_variable_name], observed=True)[
+                "tau_hat"
+            ]
             .agg(["mean", "std", "count"])
             .reset_index()
         )
         att_gt.columns = ["cohort", "time", "att", "att_std", "n_obs"]
-        self.att_group_time_ = self._mark_non_identified_att_rows(att_gt)
+        att_group_time = self._mark_non_identified_att_rows(att_gt)
 
         # --- Event-time ATTs (including pre-treatment placebo) ---
         # Compute tau_hat for pre-treatment observations (residuals)
         if len(pretreatment_data) > 0:
-            pretreatment_data = pretreatment_data.copy()
-            pretreatment_data["tau_hat"] = (
-                self._observed_outcome.loc[pretreatment_data.index].to_numpy()
-                - pretreatment_data["y_hat0"].to_numpy()
-            )
+            pretreatment_data["tau_hat"] = tau_hat[self._get_pretreatment_positions()]
 
         # Combine pre-treatment and post-treatment for event-time aggregation
         event_data = pd.concat([pretreatment_data, treated_data], ignore_index=True)
@@ -1764,14 +2023,27 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                 & (event_data["event_time"] <= self.event_window[1])
             ]
 
-        att_et = (
-            event_data.groupby("event_time")["tau_hat"]
-            .agg(["mean", "std", "count"])
-            .reset_index()
-        )
-        att_et.columns = ["event_time", "att", "att_std", "n_obs"]
-        att_et["event_time"] = att_et["event_time"].astype(int)
-        self.att_event_time_ = self._mark_non_identified_att_rows(att_et)
+        eligible_event = event_data.loc[self._event_time_mean_mask(event_data)]
+        if len(eligible_event) == 0:
+            att_et = pd.DataFrame(
+                {
+                    "event_time": pd.Series(dtype="int64"),
+                    "att": pd.Series(dtype="float64"),
+                    "att_std": pd.Series(dtype="float64"),
+                    "n_obs": pd.Series(dtype="int64"),
+                }
+            )
+        else:
+            att_et = (
+                eligible_event.groupby("event_time", observed=True)["tau_hat"]
+                .agg(["mean", "std", "count"])
+                .reset_index()
+            )
+            att_et.columns = ["event_time", "att", "att_std", "n_obs"]
+            att_et["event_time"] = att_et["event_time"].astype(int)
+        att_event_time = self._mark_non_identified_att_rows(att_et)
+
+        return att_group_time, att_event_time
 
     def summary(
         self, round_to: int | None = 2, include_group_time: bool = False
@@ -1787,14 +2059,15 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             ``ATT(g, t)`` table after the event-time estimates. Defaults to
             ``False``.
         """
+        bundle = self.result
         print(f"{self.expt_type:=^80}")
         print(f"Formula: {self.formula}")
         if self.estimator == "etwfe":
             print(f"Estimator: ETWFE (conditioning={self.conditioning})")
-            if self.att_se_ is not None:
-                print(f"Overall ATT: {self.att_:.4g} (se {self.att_se_:.4g})")
-            elif self.att_ is not None:
-                print(f"Overall ATT: {float(np.asarray(self.att_).mean()):.4g}")
+            if bundle.att_se is not None and bundle.att is not None:
+                print(f"Overall ATT: {float(bundle.att):.4g} (se {bundle.att_se:.4g})")
+            elif bundle.att is not None:
+                print(f"Overall ATT: {float(np.asarray(bundle.att).mean()):.4g}")
         print(f"Number of units: {self.data[self.unit_variable_name].nunique()}")
         print(f"Number of time periods: {self.data[self.time_variable_name].nunique()}")
         print(f"Treatment cohorts: {self.cohorts}")
@@ -1803,7 +2076,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         ].nunique()
         print(f"Never-treated units: {n_never_treated}")
         print("\nEvent-time estimates:")
-        att_et = self.att_event_time_.copy()
+        att_et = bundle.att_event_time.copy()
         # Add indicator column for clarity
         att_et["type"] = att_et["event_time"].apply(
             lambda x: "placebo" if x < 0 else "ATT"
@@ -1815,7 +2088,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         print(att_et[cols].to_string(index=False))
         if include_group_time:
             print("\nGroup-time estimates:")
-            print(self.att_group_time_.to_string(index=False))
+            print(bundle.att_group_time.to_string(index=False))
         print("\nModel coefficients:")
         self.print_coefficients(round_to)
 
@@ -1856,23 +2129,24 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         return True
 
     def _ols_error_bar_se(self, table: pd.DataFrame) -> np.ndarray:
-        """Standard errors behind the OLS event-study error bars.
+        """Standard errors behind the OLS error bars.
 
-        The ``att_std`` column means different things on the two estimator paths,
-        and conflating them makes the ETWFE bars roughly ``sqrt(n_obs)`` times too
-        narrow:
+        The ``att_std`` column means different things depending on where a row
+        came from, and conflating them makes the ETWFE bars roughly
+        ``sqrt(n_obs)`` times too narrow:
 
-        - **imputation**: ``att_std`` is the *sample standard deviation* of the
-          imputed treatment effects within the event-time group, so the standard
-          error of their mean is ``att_std / sqrt(n_obs)``.
-        - **ETWFE**: ``att_std`` is *already a standard error* -- the
-          linear-combination SE ``sqrt(w'Vw)`` of the aggregated cell effects --
-          and must be used as it stands.
+        - **imputation rows and residual placebo rows**: ``att_std`` is the
+          *sample standard deviation* of observation-level effects, so the
+          standard error of their mean is ``att_std / sqrt(n_obs)``.
+        - **ETWFE effect rows**: ``att_std`` is *already a standard error* -- the
+          coefficient or linear-combination SE ``sqrt(w'Vw)`` -- and must be
+          used as it stands.
 
         Parameters
         ----------
         table : pd.DataFrame
-            A slice of ``att_event_time_`` carrying ``att_std`` and ``n_obs``.
+            Rows carrying ``att_std`` and ``n_obs``, plus an optional ``type``
+            column marking residual ``"placebo"`` rows.
 
         Returns
         -------
@@ -1880,12 +2154,22 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             One standard error per row.
         """
         att_std = np.asarray(table["att_std"], dtype=float)
-        if self.estimator == "etwfe":
-            return att_std
-        return att_std / np.sqrt(np.asarray(table["n_obs"], dtype=float))
+        dispersion_se = att_std / np.sqrt(np.asarray(table["n_obs"], dtype=float))
+        if self.estimator != "etwfe":
+            return dispersion_se
+        if "type" in table.columns:
+            is_placebo = np.asarray(table["type"] == "placebo", dtype=bool)
+            return np.where(is_placebo, dispersion_se, att_std)
+        return att_std
 
     def plot_tau_surface(
-        self, hdi_prob: float = HDI_PROB
+        self,
+        *,
+        group: Literal["prior", "posterior"] = "posterior",
+        hdi_prob: float | None = None,
+        figsize: tuple[float, float] | None = None,
+        show: bool = True,
+        legend_kwargs: dict[str, Any] | None = None,
     ) -> tuple[plt.Figure, list[plt.Axes]]:
         """Plot the ETWFE effect surface, one panel per adoption cohort.
 
@@ -1897,22 +2181,40 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
         Parameters
         ----------
+        group : {"prior", "posterior"}, default "posterior"
+            Which draw group to plot. ``"prior"`` renders the single-panel prior
+            predictive check shared with :meth:`plot` and requires
+            :meth:`sample_prior_predictive`; ``"posterior"`` (default) renders the
+            effect surface and requires :meth:`fit`.
         hdi_prob : float, optional
-            Probability mass for the credible band on the Bayesian path. Defaults
-            to :data:`causalpy.constants.HDI_PROB`. Ignored on the OLS path, which
-            draws a 95% normal-approximation interval from the coefficient
-            standard errors.
+            Probability mass for the credible band on the Bayesian path, computed
+            from the stored ``tau`` draws at plot time. Pass ``None`` (the
+            default) to use the result bundle's stored value. Ignored on the OLS
+            path, which draws a 95% normal-approximation interval from the
+            coefficient standard errors.
+        figsize : tuple of (float, float), optional
+            Width and height of the figure in inches. Defaults to a height scaled
+            by the number of cohorts.
+        show : bool
+            Whether to automatically display the plot. Defaults to ``True``.
+        legend_kwargs : dict, optional
+            Keyword arguments to adjust legend placement and styling. Supported
+            keys: ``loc``, ``bbox_to_anchor``, ``fontsize``, ``frameon``,
+            ``title`` (``bbox_transform`` is accepted alongside
+            ``bbox_to_anchor``).
 
         Returns
         -------
-        tuple[plt.Figure, list[plt.Axes]]
-            The figure and one axis per cohort, in cohort order.
+        fig : :class:`~matplotlib.figure.Figure`
+            The figure that was created.
+        ax : list of :class:`~matplotlib.axes.Axes`
+            One axes per cohort, in cohort order.
 
         Raises
         ------
         ValueError
             If the experiment was run with ``estimator="imputation"``, which
-            produces no ``tau_surface_``.
+            produces no effect surface.
         """
         if self.estimator != "etwfe":
             raise ValueError(
@@ -1922,26 +2224,45 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                 "-- so there is nothing to plot. Use plot() for the event study, "
                 "or re-run with estimator='etwfe'."
             )
+        return self._render_plot(
+            show=show,
+            legend_kwargs=legend_kwargs,
+            group=group,
+            hdi_prob=hdi_prob,
+            figsize=figsize,
+            view="tau_surface",
+        )
 
+    def _plot_tau_surface(
+        self,
+        *,
+        bundle: StaggeredDifferenceInDifferencesResult,
+        hdi_prob: float | None,
+        figsize: tuple[float, float] | None,
+    ) -> tuple[plt.Figure, list[plt.Axes]]:
+        """Draw the per-cohort ETWFE effect surface from a result bundle."""
         index = self._etwfe_index
-        surface = self.tau_surface_
+        surface = bundle.tau_surface
+        tau_draws = bundle.tau_draws
+        if surface is None or tau_draws is None:  # pragma: no cover - defensive
+            raise ValueError("The result bundle carries no ETWFE effect surface.")
         cohorts = [g for g in index.cohorts if (surface["cohort"] == g).any()]
 
         fig, axes_array = plt.subplots(
             len(cohorts),
             1,
-            figsize=(9, 3.0 * len(cohorts)),
+            figsize=figsize if figsize is not None else (9, 3.0 * len(cohorts)),
             sharex=True,
             squeeze=False,
         )
         axes: list[plt.Axes] = list(axes_array.ravel())
 
-        is_bayesian = self._model_backend.is_bayesian
-        if is_bayesian:
-            tau_draws = self._etwfe_idata["posterior"]["tau"].values
-            lower_pct = (1 - hdi_prob) / 2 * 100
-            upper_pct = (1 + hdi_prob) / 2 * 100
-            band_label = f"{int(hdi_prob * 100)}% HDI"
+        with_uncertainty = has_posterior_draws(bundle.y_pred)
+        prob = bundle.hdi_prob if hdi_prob is None else hdi_prob
+        if with_uncertainty:
+            lower_pct = (1 - prob) / 2 * 100
+            upper_pct = (1 + prob) / 2 * 100
+            band_label = f"{int(prob * 100)}% HDI"
             line_label = "posterior mean"
         else:
             band_label = "95% CI"
@@ -1953,12 +2274,12 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             event_times = rows["event_time"].to_numpy(dtype=float)
             mean = rows["att"].to_numpy(dtype=float)
 
-            if is_bayesian:
+            if with_uncertainty:
                 positions = [
                     int(np.flatnonzero(index.ev_grid == int(k))[0])
                     for k in rows["event_time"]
                 ]
-                draws = tau_draws[:, :, gi, positions]
+                draws = np.asarray(tau_draws.values)[:, :, gi, positions]
                 lower = np.percentile(draws, lower_pct, axis=(0, 1))
                 upper = np.percentile(draws, upper_pct, axis=(0, 1))
             else:
@@ -1985,6 +2306,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
     def plot(
         self,
         *,
+        group: Literal["prior", "posterior"] = "posterior",
         hdi_prob: float | None = None,
         figsize: tuple[float, float] = (10, 6),
         show: bool = True,
@@ -1994,15 +2316,21 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
         Parameters
         ----------
+        group : {"prior", "posterior"}, default "posterior"
+            Which draw group to plot. ``"prior"`` renders a single-panel
+            prior predictive check — the observed aggregate outcome against
+            the prior-implied counterfactual — and requires
+            :meth:`sample_prior_predictive`; ``"posterior"`` (default)
+            renders the event study and requires :meth:`fit`. The two
+            groups intentionally return different axes layouts.
         hdi_prob : float, optional
-            Probability mass of the highest density interval shown by the
-            error bars. Unlike most other CausalPy experiments, ``hdi_prob``
-            for staggered DiD is fixed at fit time during effect aggregation
-            and the resulting bounds are cached on the instance. If
-            supplied here, the value must match the cached
-            :attr:`hdi_prob_`; otherwise a :class:`ValueError` is raised.
-            Pass ``None`` (the default) to plot using the cached value.
-            Ignored for OLS models.
+            Probability mass of the highest density interval. Posterior
+            event-study bounds are fixed during effect aggregation, so an
+            explicit value must match ``result.hdi_prob`` or a
+            :class:`ValueError` is raised. For ``group="prior"``, this controls
+            the counterfactual band computed at plot time. Pass ``None`` (the
+            default) to use the selected bundle's stored value. Ignored for
+            OLS models.
         figsize : tuple of (float, float)
             Width and height of the figure in inches, passed to
             :func:`matplotlib.pyplot.subplots`. Defaults to ``(10, 6)``.
@@ -2017,14 +2345,15 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
         Returns
         -------
-        fig : matplotlib.figure.Figure
+        fig : :class:`~matplotlib.figure.Figure`
             The figure that was created.
-        ax : list[matplotlib.axes.Axes]
+        ax : list of :class:`~matplotlib.axes.Axes`
             A single-element list containing the event-study axes.
         """
         return self._render_plot(
             show=show,
             legend_kwargs=legend_kwargs,
+            group=group,
             hdi_prob=hdi_prob,
             figsize=figsize,
         )
@@ -2032,6 +2361,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
     def plot_group_time(
         self,
         *,
+        group: Literal["prior", "posterior"] = "posterior",
         hdi_prob: float | None = None,
         layout: Literal["facet", "overlay"] = "facet",
         x_axis: Literal["event_time", "calendar_time"] = "event_time",
@@ -2044,13 +2374,19 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
         Parameters
         ----------
+        group : {"prior", "posterior"}, default "posterior"
+            Which draw group to plot. ``"prior"`` renders a single-panel
+            prior predictive check and requires
+            :meth:`sample_prior_predictive`; ``"posterior"`` (default)
+            renders the cohort trajectories and requires :meth:`fit`.
         hdi_prob : float, optional
-            Probability mass of the highest density interval shown by the
-            uncertainty bands. As with :meth:`plot`, Bayesian ``ATT(g, t)``
-            bounds are cached during effect aggregation. If supplied here, the
-            value must match the cached :attr:`hdi_prob_`; otherwise a
-            :class:`ValueError` is raised. Pass ``None`` (the default) to plot
-            using the cached value. Ignored for OLS models.
+            Probability mass of the highest density interval. Posterior
+            ``ATT(g, t)`` bounds are fixed during effect aggregation, so an
+            explicit value must match ``result.hdi_prob`` or a
+            :class:`ValueError` is raised. For ``group="prior"``, this controls
+            the counterfactual band computed at plot time. Pass ``None`` (the
+            default) to use the selected bundle's stored value. Ignored for
+            OLS models.
         layout : {"facet", "overlay"}
             Plot layout. ``"facet"`` draws one row per cohort and
             ``"overlay"`` draws all cohorts on a single axes. Defaults to
@@ -2069,7 +2405,8 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             Width and height of the figure in inches, passed to
             :func:`matplotlib.pyplot.subplots`. Defaults to a height scaled by
             the number of cohorts when ``layout="facet"`` and ``(10, 6)``
-            when ``layout="overlay"``.
+            when ``layout="overlay"``. For ``group="prior"``, the default
+            single-panel figure size is ``(10, 4)``.
         show : bool
             Whether to automatically display the plot. Defaults to ``True``.
         legend_kwargs : dict, optional
@@ -2081,9 +2418,9 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
         Returns
         -------
-        fig : matplotlib.figure.Figure
+        fig : :class:`~matplotlib.figure.Figure`
             The figure that was created.
-        ax : list[matplotlib.axes.Axes]
+        ax : list of :class:`~matplotlib.axes.Axes`
             Axes containing the cohort trajectories. The list has one axes
             per cohort when ``layout="facet"`` and one axes when
             ``layout="overlay"``.
@@ -2091,6 +2428,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         return self._render_plot(
             show=show,
             legend_kwargs=legend_kwargs,
+            group=group,
             hdi_prob=hdi_prob,
             layout=layout,
             x_axis=x_axis,
@@ -2101,9 +2439,11 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
     def _plot(
         self,
+        *,
+        group: Literal["prior", "posterior"] = "posterior",
         hdi_prob: float | None = None,
         figsize: tuple[float, float] | None = (10, 6),
-        view: Literal["event_time", "group_time"] = "event_time",
+        view: Literal["event_time", "group_time", "tau_surface"] = "event_time",
         layout: Literal["facet", "overlay"] = "facet",
         x_axis: Literal["event_time", "calendar_time"] = "event_time",
         include_placebo: bool = True,
@@ -2111,25 +2451,29 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
     ) -> tuple[plt.Figure, list[plt.Axes]]:
         """Plot the event study or cohort trajectories.
 
+        Consumes the resolved group bundle injected by
+        :meth:`~causalpy.experiments.base.BaseExperiment._render_plot`.
+
         Parameters
         ----------
+        group : {"prior", "posterior"}
+            ``"prior"`` renders the reduced single-panel prior-check figure
+            via :meth:`_plot_prior_checks`; ``"posterior"`` renders the
+            event study or cohort trajectories.
         hdi_prob : float, optional
-            Probability mass of the highest density interval shown by the
-            error bars. Unlike most other CausalPy experiments, ``hdi_prob``
-            for ``StaggeredDiD`` is fixed at fit time during effect
-            aggregation (see ``_aggregate_effects_bayesian``) and the
-            resulting bounds are cached on the instance. If supplied here,
-            the value must match the cached
-            :attr:`~causalpy.experiments.staggered_did.StaggeredDiD.hdi_prob_`;
-            otherwise a :class:`ValueError` is raised. Pass ``None`` (the
-            default) to plot using the cached value. Ignored for
-            point-estimate models.
+            Probability mass of the highest density interval. Posterior
+            effect bounds are fixed during aggregation: an explicit value
+            must match ``bundle.hdi_prob`` or a :class:`ValueError` is raised.
+            Prior counterfactual bands are computed at plot time with the
+            requested probability. Pass ``None`` (the default) to use the
+            selected bundle's stored value. Ignored for point-estimate models.
         figsize : tuple of (float, float), optional
             Width and height of the figure in inches. Defaults to ``(10, 6)``.
         view : {"event_time", "group_time"}, optional
             Plot view to render. ``"event_time"`` draws the aggregated event
-            study and ``"group_time"`` draws cohort-specific ``ATT(g, t)``
-            trajectories. Defaults to ``"event_time"``.
+            study, ``"group_time"`` draws cohort-specific ``ATT(g, t)``
+            trajectories and ``"tau_surface"`` draws the ETWFE effect surface.
+            Defaults to ``"event_time"``.
         layout : {"facet", "overlay"}, optional
             Plot layout for the ``"group_time"`` view. Defaults to
             ``"facet"``.
@@ -2142,21 +2486,34 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
         Returns
         -------
-        tuple[plt.Figure, list[plt.Axes]]
+        tuple of :class:`~matplotlib.figure.Figure` and list of :class:`~matplotlib.axes.Axes`
             Figure and axes objects.
         """
-        with_uncertainty = has_posterior_draws(self.y_pred)
-        if with_uncertainty and hdi_prob is not None and hdi_prob != self.hdi_prob_:
+        bundle = self._require_bundle(group)
+        if group == "prior":
+            return self._plot_prior_checks(
+                bundle=bundle, hdi_prob=hdi_prob, figsize=figsize
+            )
+
+        if view == "tau_surface":
+            # The surface band is computed from the stored tau draws at plot
+            # time, so any hdi_prob is honoured rather than guarded.
+            return self._plot_tau_surface(
+                bundle=bundle, hdi_prob=hdi_prob, figsize=figsize
+            )
+        with_uncertainty = has_posterior_draws(bundle.y_pred)
+        if with_uncertainty and hdi_prob is not None and hdi_prob != bundle.hdi_prob:
             raise ValueError(
                 "StaggeredDiD HDI bounds are computed during effect "
-                "aggregation, not at plot time. The cached HDI probability "
-                f"is {self.hdi_prob_}, but plot() received hdi_prob="
+                "aggregation, not at plot time. The stored HDI probability "
+                f"is {bundle.hdi_prob}, but plot() received hdi_prob="
                 f"{hdi_prob}. To plot at a different HDI probability, "
                 "re-fit the experiment so that aggregation uses the desired "
-                "value, or omit hdi_prob to use the cached value."
+                "value, or omit hdi_prob to use the stored value."
             )
         if view == "group_time":
             return self._plot_group_time(
+                bundle=bundle,
                 figsize=figsize,
                 layout=layout,
                 x_axis=x_axis,
@@ -2167,7 +2524,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
         fig, ax = plt.subplots(1, 1, figsize=figsize)
 
-        att_et = self.att_event_time_.copy()
+        att_et = bundle.att_event_time.copy()
 
         # Separate pre-treatment (placebo) and post-treatment (ATT)
         pre_treatment = att_et[att_et["event_time"] < 0]
@@ -2189,7 +2546,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                     markersize=7,
                     color="gray",
                     alpha=0.7,
-                    label=f"Placebo estimate ({int(self.hdi_prob_ * 100)}% HDI)",
+                    label=f"Placebo estimate ({int(bundle.hdi_prob * 100)}% HDI)",
                 )
             else:
                 ax.scatter(
@@ -2231,7 +2588,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                     capthick=2,
                     markersize=8,
                     color="C0",
-                    label=f"ATT estimate ({int(self.hdi_prob_ * 100)}% HDI)",
+                    label=f"ATT estimate ({int(bundle.hdi_prob * 100)}% HDI)",
                 )
             else:
                 ax.scatter(
@@ -2291,8 +2648,70 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
         return fig, [ax]
 
+    def _plot_prior_checks(
+        self,
+        *,
+        bundle: StaggeredDifferenceInDifferencesResult,
+        hdi_prob: float | None,
+        figsize: tuple[float, float] | None,
+    ) -> tuple[plt.Figure, list[plt.Axes]]:
+        """Render the reduced prior-check panel set.
+
+        The observed aggregate outcome (mean across units per calendar
+        period) is drawn against the prior-implied counterfactual.
+        Prior-implied bands are typically far wider than the data, so
+        impact-style panels are dropped rather than autoscaled into
+        uselessness — the question a prior check answers is whether the
+        prior counterfactual is plausible against the observed series, and
+        one panel suffices.
+        """
+        pred = bundle.y_pred.isel(treated_units=0)
+        obs_df = pd.DataFrame(
+            {
+                self.time_variable_name: self.data[self.time_variable_name].to_numpy(),
+                "y": self._observed_outcome.to_numpy(),
+            }
+        )
+        period_means = obs_df.groupby(self.time_variable_name, sort=True)["y"].mean()
+        periods = period_means.index.to_numpy()
+        time_vals = obs_df[self.time_variable_name].to_numpy()
+        agg_pred = xr.concat(
+            [
+                pred.isel(obs_ind=np.where(time_vals == p)[0]).mean("obs_ind")
+                for p in periods
+            ],
+            dim="obs_ind",
+        )
+
+        fig, ax = plt.subplots(
+            1, 1, figsize=figsize if figsize is not None else (10, 4)
+        )
+        h_line, h_patch = plot_posterior_over_x(
+            periods,
+            agg_pred,
+            ax=ax,
+            ci_prob=bundle.hdi_prob if hdi_prob is None else hdi_prob,
+            kind="ribbon",
+            ci_kind="hdi",
+            plot_hdi_kwargs={"color": "C0"},
+        )
+        ax.plot(periods, period_means.to_numpy(), "k.", label="Observations")
+        ax.set(
+            title="Prior predictive check",
+            xlabel=str(self.time_variable_name),
+            ylabel=self.outcome_variable_name,
+        )
+        ax.legend(
+            handles=[(h_line, h_patch)],
+            labels=["Prior counterfactual"],
+            fontsize=LEGEND_FONT_SIZE,
+        )
+        return fig, [ax]
+
     def _plot_group_time(
         self,
+        *,
+        bundle: StaggeredDifferenceInDifferencesResult,
         figsize: tuple[float, float] | None = None,
         layout: Literal["facet", "overlay"] = "facet",
         x_axis: Literal["event_time", "calendar_time"] = "event_time",
@@ -2300,9 +2719,9 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
     ) -> tuple[plt.Figure, list[plt.Axes]]:
         """Plot cohort-time ``ATT(g, t)`` trajectories."""
         att_gt, x_col, x_label, y_label = self._get_group_time_plot_data(
-            x_axis=x_axis, include_placebo=include_placebo
+            bundle=bundle, x_axis=x_axis, include_placebo=include_placebo
         )
-        cohort_groups = list(att_gt.groupby("cohort", sort=True))
+        cohort_groups = list(att_gt.groupby("cohort", observed=True, sort=True))
         sharex = x_axis == "event_time"
         fig, axes = self._make_group_time_axes(
             att_gt=att_gt,
@@ -2357,6 +2776,8 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
 
     def _get_group_time_plot_data(
         self,
+        *,
+        bundle: StaggeredDifferenceInDifferencesResult,
         x_axis: Literal["event_time", "calendar_time"],
         include_placebo: bool,
     ) -> tuple[pd.DataFrame, str, str, str]:
@@ -2364,11 +2785,11 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         if x_axis not in {"event_time", "calendar_time"}:
             raise ValueError("x_axis must be 'event_time' or 'calendar_time'")
 
-        att_gt = self.att_group_time_.sort_values(["cohort", "time"]).copy()
+        att_gt = bundle.att_group_time.sort_values(["cohort", "time"]).copy()
         att_gt["type"] = "ATT"
         if include_placebo:
             att_gt = pd.concat(
-                [self._get_group_time_placebo_data(), att_gt],
+                [self._get_group_time_placebo_data(bundle=bundle), att_gt],
                 ignore_index=True,
                 sort=False,
             ).sort_values(["cohort", "time"])
@@ -2387,42 +2808,50 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             )
         return att_gt, "time", "Calendar Time", y_label
 
-    def _get_group_time_placebo_data(self) -> pd.DataFrame:
+    def _get_group_time_placebo_data(
+        self, *, bundle: StaggeredDifferenceInDifferencesResult
+    ) -> pd.DataFrame:
         """Return cohort-time placebo estimates for eventually-treated units.
 
         The two helpers compute genuinely different statistics: HDI bounds
         need posterior draws, sample dispersion needs only point residuals.
         """
-        if has_posterior_draws(self.y_pred):
-            return self._get_group_time_placebo_data_bayesian()
-        return self._get_group_time_placebo_data_ols()
+        if has_posterior_draws(bundle.y_pred):
+            return self._get_group_time_placebo_data_bayesian(bundle=bundle)
+        return self._get_group_time_placebo_data_ols(bundle=bundle)
 
-    def _get_group_time_placebo_observations(self) -> pd.DataFrame:
-        """Return pre-treatment observations for eventually-treated units."""
+    def _get_pretreatment_positions(self) -> np.ndarray:
+        """Return row positions of pre-treatment, eventually-treated observations."""
         is_eventually_treated = self.data["G"] != self.never_treated_value
         is_pre_treatment = self.data["event_time"] < 0
-        return self.data[is_eventually_treated & is_pre_treatment].copy()
+        return np.flatnonzero((is_eventually_treated & is_pre_treatment).to_numpy())
 
-    def _get_group_time_placebo_data_bayesian(self) -> pd.DataFrame:
+    def _get_group_time_placebo_data_bayesian(
+        self, *, bundle: StaggeredDifferenceInDifferencesResult
+    ) -> pd.DataFrame:
         """Return Bayesian cohort-time placebo estimates with HDI bounds."""
-        pretreatment_data = self._get_group_time_placebo_observations()
+        pretreatment_positions = self._get_pretreatment_positions()
+        pretreatment_data = self.data.iloc[pretreatment_positions]
         if len(pretreatment_data) == 0:
             return pd.DataFrame()
 
-        hdi_prob = getattr(self, "hdi_prob_", HDI_PROB)
+        hdi_prob = bundle.hdi_prob
         lower_pct = (1 - hdi_prob) / 2 * 100
         upper_pct = (1 + hdi_prob) / 2 * 100
-        mu_draws = self.y_pred.isel(treated_units=0)
+        mu_draws = bundle.y_pred.isel(treated_units=0)
         y_observed = self._observed_outcome.to_numpy()
-        tau_draws_all = y_observed - mu_draws.values
+        tau_draws_pretreat = (y_observed - mu_draws.values)[
+            :, :, pretreatment_positions
+        ]
 
         att_gt_rows: list[dict[str, Any]] = []
-        gt_groups = pretreatment_data.groupby(["G", self.time_variable_name]).groups
-        for key, idx in gt_groups.items():
-            g_val = key[0]  # type: ignore[index]
-            t_val = key[1]  # type: ignore[index]
-            positions = [np.where(self.data.index == i)[0][0] for i in idx]
-            tau_gt = tau_draws_all[:, :, positions].mean(axis=2)
+        gt_groups = pretreatment_data.groupby(
+            ["G", self.time_variable_name], observed=True
+        ).indices
+        for key, positions in gt_groups.items():
+            g_val = key[0]
+            t_val = key[1]
+            tau_gt = tau_draws_pretreat[:, :, positions].mean(axis=2)
             att_gt_rows.append(
                 {
                     "cohort": g_val,
@@ -2436,18 +2865,23 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             )
         return pd.DataFrame(att_gt_rows)
 
-    def _get_group_time_placebo_data_ols(self) -> pd.DataFrame:
+    def _get_group_time_placebo_data_ols(
+        self, *, bundle: StaggeredDifferenceInDifferencesResult
+    ) -> pd.DataFrame:
         """Return OLS cohort-time placebo residual estimates."""
-        pretreatment_data = self._get_group_time_placebo_observations()
+        positions = self._get_pretreatment_positions()
+        pretreatment_data = self.data.iloc[positions].copy()
         if len(pretreatment_data) == 0:
             return pd.DataFrame()
 
+        y_hat0 = bundle.y_pred.mean(dim=["chain", "draw"]).isel(treated_units=0).values
         pretreatment_data["tau_hat"] = (
-            self._observed_outcome.loc[pretreatment_data.index].to_numpy()
-            - pretreatment_data["y_hat0"].to_numpy()
+            self._observed_outcome.to_numpy()[positions] - y_hat0[positions]
         )
         att_gt = (
-            pretreatment_data.groupby(["G", self.time_variable_name])["tau_hat"]
+            pretreatment_data.groupby(["G", self.time_variable_name], observed=True)[
+                "tau_hat"
+            ]
             .agg(["mean", "std", "count"])
             .reset_index()
         )
@@ -2567,7 +3001,7 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                 alpha=alpha,
             )
         elif {"att_std", "n_obs"}.issubset(cohort_data.columns):
-            se = cohort_data["att_std"] / np.sqrt(cohort_data["n_obs"])
+            se = self._ols_error_bar_se(cohort_data)
             ax.errorbar(
                 cohort_data[x_col],
                 cohort_data["att"],
@@ -2588,51 +3022,59 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                 label=label,
             )
 
-    def get_plot_data(self, hdi_prob: float = HDI_PROB) -> pd.DataFrame:
+    def get_plot_data(
+        self,
+        *,
+        group: Literal["prior", "posterior"] = "posterior",
+        hdi_prob: float = HDI_PROB,
+    ) -> pd.DataFrame:
         """Get event-time plotting data.
 
         Parameters
         ----------
+        group : {"prior", "posterior"}, default "posterior"
+            Which draw group to summarize. ``"prior"`` requires
+            :meth:`sample_prior_predictive`; ``"posterior"`` requires
+            :meth:`fit`.
         hdi_prob : float, optional
             Probability for HDI interval. Only used by models carrying
-            posterior draws; when it differs from the value cached at fit
-            time, the intervals are recomputed. Defaults to
+            draws; when it differs from the value stored on the result
+            bundle, the intervals are recomputed. Defaults to
             :data:`~causalpy.constants.HDI_PROB` (currently 0.94).
 
         Returns
         -------
         pd.DataFrame
             DataFrame with ``event_time`` and ``att`` columns plus
-            ``att_lower`` / ``att_upper`` HDI bounds (posterior draws) or
-            ``att_std`` / ``n_obs`` dispersion columns (point estimates).
-            Includes both pre-treatment (placebo) and post-treatment effects.
+            ``att_lower`` / ``att_upper`` HDI bounds (draw-carrying models)
+            or ``att_std`` / ``n_obs`` dispersion columns (point estimates).
+            Includes both pre-treatment (placebo) and post-treatment
+            effects. Not cached on the experiment.
         """
-        # If there are no posterior draws, or the requested hdi_prob matches
-        # what was used during aggregation, return the pre-computed results
-        stored_hdi_prob = getattr(self, "hdi_prob_", HDI_PROB)
-        if not has_posterior_draws(self.y_pred) or np.isclose(
+        bundle = self._require_bundle(group)
+        # If there are no draws, or the requested hdi_prob matches what was
+        # used during aggregation, return the pre-computed results
+        stored_hdi_prob = bundle.hdi_prob
+        if not has_posterior_draws(bundle.y_pred) or np.isclose(
             hdi_prob, stored_hdi_prob
         ):
-            return self.att_event_time_.copy()
+            return bundle.att_event_time.copy()
 
         if self.estimator == "etwfe":
-            # ETWFE aggregates the posterior effect surface directly; there are no
-            # differenced posterior predictive draws to recompute from.
-            tau_draws = self._etwfe_idata["posterior"]["tau"].values
-            return self._apply_event_window(
-                self._etwfe_att_event_time_bayesian(
-                    tau_draws,
-                    (1 - hdi_prob) / 2 * 100,
-                    (1 + hdi_prob) / 2 * 100,
-                )
+            # ETWFE aggregates the stored effect-surface draws directly, through
+            # the same identification-masked builder as the cached table.
+            assert bundle.tau_draws is not None
+            return self._etwfe_event_time_frame(
+                np.asarray(bundle.tau_draws.values),
+                _percentile_bounds((1 - hdi_prob) / 2 * 100, (1 + hdi_prob) / 2 * 100),
             )
 
         # Recompute intervals with the requested hdi_prob
         lower_pct = (1 - hdi_prob) / 2 * 100
         upper_pct = (1 + hdi_prob) / 2 * 100
 
-        # Get posterior draws for mu
-        mu_draws = self.y_pred.isel(treated_units=0)
+        # Get draws for mu
+        mu_draws = bundle.y_pred.isel(treated_units=0)
 
         # Get observed y for all observations
         y_observed = self._observed_outcome.to_numpy()
@@ -2643,15 +3085,10 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
         att_et_rows: list[dict] = []
 
         # Pre-treatment placebo effects (eventually-treated units, event_time < 0)
-        is_eventually_treated = self.data["G"] != self.never_treated_value
-        is_pre_treatment = self.data["event_time"] < 0
-        pretreatment_data = self.data[is_eventually_treated & is_pre_treatment].copy()
+        pretreat_idx_positions = self._get_pretreatment_positions()
+        pretreatment_data = self.data.iloc[pretreat_idx_positions]
 
         if len(pretreatment_data) > 0:
-            pretreat_indices = pretreatment_data.index.values
-            pretreat_idx_positions = np.array(
-                [np.where(self.data.index == idx)[0][0] for idx in pretreat_indices]
-            )
             tau_draws_pretreat = tau_draws_all[:, :, pretreat_idx_positions]
             event_time_pretreat = np.asarray(pretreatment_data["event_time"].values)
 
@@ -2697,10 +3134,9 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
             ]
 
         for e in sorted(event_times_post):
-            e_mask = event_time_treated == e
-            if e_mask.sum() == 0:
+            positions_arr = self._eligible_event_positions(treated_data, e)
+            if positions_arr.size == 0:
                 continue
-            positions_arr = np.where(e_mask)[0]
             tau_e = tau_draws_treated[:, :, positions_arr].mean(axis=2)
             att_et_rows.append(
                 {
@@ -2708,44 +3144,207 @@ class StaggeredDifferenceInDifferences(BaseExperiment):
                     "att": float(tau_e.mean()),
                     "att_lower": float(np.percentile(tau_e, lower_pct)),
                     "att_upper": float(np.percentile(tau_e, upper_pct)),
-                    "n_obs": int(e_mask.sum()),
+                    "n_obs": int(positions_arr.size),
                 }
             )
 
-        return self._mark_non_identified_att_rows(pd.DataFrame(att_et_rows))
+        return self._mark_non_identified_att_rows(
+            pd.DataFrame(
+                att_et_rows,
+                columns=["event_time", "att", "att_lower", "att_upper", "n_obs"],
+            )
+        )
+
+    def _event_time_summary_frame(
+        self,
+        bundle: StaggeredDifferenceInDifferencesResult,
+        *,
+        hdi_prob: float,
+    ) -> pd.DataFrame:
+        """Recompute event-time ATT HDIs from the bundle's posterior draws.
+
+        Plot aggregation stores equal-tailed bounds at ``bundle.hdi_prob``.
+        ``effect_summary`` must not reprint those bounds: its interval is the
+        highest-density interval of each event-time ATT at ``hdi_prob``.
+        """
+        from causalpy._arviz_compat import hdi_bounds
+
+        if self.estimator == "etwfe":
+            assert bundle.tau_draws is not None
+            return self._etwfe_event_time_frame(
+                np.asarray(bundle.tau_draws.values),
+                lambda draws: hdi_bounds(
+                    draws, prob=hdi_prob, flatten_chains_draws=True
+                ),
+            )
+
+        mu_draws = bundle.y_pred.isel(treated_units=0)
+        y_observed = self._observed_outcome.to_numpy()
+        tau_draws_all = y_observed - mu_draws.values
+        att_et_rows: list[dict] = []
+
+        pretreat_idx_positions = self._get_pretreatment_positions()
+        pretreatment_data = self.data.iloc[pretreat_idx_positions]
+        if len(pretreatment_data) > 0:
+            tau_draws_pretreat = tau_draws_all[:, :, pretreat_idx_positions]
+            event_time_pretreat = np.asarray(pretreatment_data["event_time"].values)
+            event_times_pre = np.unique(
+                event_time_pretreat[~np.isnan(event_time_pretreat)]
+            )
+            if self.event_window is not None:
+                event_times_pre = event_times_pre[
+                    (event_times_pre >= self.event_window[0])
+                    & (event_times_pre <= self.event_window[1])
+                ]
+            for event_time in sorted(event_times_pre):
+                event_mask = event_time_pretreat == event_time
+                tau_e = tau_draws_pretreat[:, :, np.where(event_mask)[0]].mean(axis=2)
+                lower, upper = hdi_bounds(
+                    tau_e, prob=hdi_prob, flatten_chains_draws=True
+                )
+                att_et_rows.append(
+                    {
+                        "event_time": int(event_time),
+                        "att": float(tau_e.mean()),
+                        "att_lower": lower,
+                        "att_upper": upper,
+                        "n_obs": int(event_mask.sum()),
+                    }
+                )
+
+        treated_indices = np.where(
+            ~np.asarray(self.data["_is_untreated"].values, dtype=bool)
+        )[0]
+        tau_draws_treated = tau_draws_all[:, :, treated_indices]
+        treated_data = self.data[~self.data["_is_untreated"]]
+        event_time_treated = np.asarray(treated_data["event_time"].values)
+        event_times_post = np.unique(event_time_treated[~np.isnan(event_time_treated)])
+        if self.event_window is not None:
+            event_times_post = event_times_post[
+                (event_times_post >= self.event_window[0])
+                & (event_times_post <= self.event_window[1])
+            ]
+        for event_time in sorted(event_times_post):
+            positions = self._eligible_event_positions(treated_data, event_time)
+            if positions.size == 0:
+                continue
+            tau_e = tau_draws_treated[:, :, positions].mean(axis=2)
+            lower, upper = hdi_bounds(tau_e, prob=hdi_prob, flatten_chains_draws=True)
+            att_et_rows.append(
+                {
+                    "event_time": int(event_time),
+                    "att": float(tau_e.mean()),
+                    "att_lower": lower,
+                    "att_upper": upper,
+                    "n_obs": int(positions.size),
+                }
+            )
+
+        return self._mark_non_identified_att_rows(
+            pd.DataFrame(
+                att_et_rows,
+                columns=["event_time", "att", "att_lower", "att_upper", "n_obs"],
+            )
+        )
+
+    def _identified_post_treatment_att_draws(
+        self, bundle: StaggeredDifferenceInDifferencesResult
+    ) -> np.ndarray | None:
+        """Draw-wise treated-weighted mean of identified post-treatment ATTs.
+
+        The event window and identification mask match
+        :meth:`_event_time_summary_frame`. Each event-time ATT is weighted by
+        the number of treated observations behind it, so the average is the
+        "average over the treated" estimand rather than a row mean that
+        over-weights the thin late event times only early adopters reach. Each
+        returned value is one draw of the average the effect-summary sentence
+        reports, with shape ``(chain, draw)``. ``None`` when no identified
+        post-treatment event time remains.
+        """
+        att_draws: list[np.ndarray] = []
+        weights: list[int] = []
+        if self.estimator == "etwfe":
+            assert bundle.tau_draws is not None
+            for event_time, draws, n_obs in self._etwfe_event_time_draws(
+                np.asarray(bundle.tau_draws.values)
+            ):
+                if event_time >= 0 and self._is_event_time_att_identified(event_time):
+                    att_draws.append(draws)
+                    weights.append(n_obs)
+        else:
+            mu_draws = bundle.y_pred.isel(treated_units=0)
+            tau_draws_all = self._observed_outcome.to_numpy() - mu_draws.values
+            treated_indices = np.where(
+                ~np.asarray(self.data["_is_untreated"].values, dtype=bool)
+            )[0]
+            tau_draws_treated = tau_draws_all[:, :, treated_indices]
+            treated_data = self.data[~self.data["_is_untreated"]]
+            event_time_treated = np.asarray(treated_data["event_time"].values)
+            event_times_post = np.unique(
+                event_time_treated[~np.isnan(event_time_treated)]
+            )
+            if self.event_window is not None:
+                event_times_post = event_times_post[
+                    (event_times_post >= self.event_window[0])
+                    & (event_times_post <= self.event_window[1])
+                ]
+            for event_time in sorted(event_times_post):
+                if not self._is_event_time_att_identified(int(event_time)):
+                    continue
+                positions = self._eligible_event_positions(treated_data, event_time)
+                if positions.size == 0:
+                    continue
+                att_draws.append(tau_draws_treated[:, :, positions].mean(axis=2))
+                weights.append(int(positions.size))
+        if not att_draws:
+            return None
+        return np.average(
+            np.stack(att_draws, axis=0), axis=0, weights=np.asarray(weights, float)
+        )
 
     def effect_summary(
         self,
         *,
+        group: Literal["prior", "posterior"] = "posterior",
         direction: Literal["increase", "decrease", "two-sided"] = "increase",
         alpha: float = 0.05,
         min_effect: float | None = None,
-        **kwargs: Any,
     ) -> EffectSummary:
         """
         Generate a decision-ready summary of causal effects for Staggered Difference-in-Differences.
 
         Parameters
         ----------
+        group : {"prior", "posterior"}, default "posterior"
+            Which draw group to summarize. ``"prior"`` requires
+            :meth:`sample_prior_predictive` and produces prior-appropriate
+            prose — a prior plausibility statement, not a causal estimate;
+            ``"posterior"`` requires :meth:`fit`.
         direction : {"increase", "decrease", "two-sided"}, default="increase"
             Direction for tail probability calculation (PyMC only, ignored for OLS).
         alpha : float, default=0.05
             Significance level for HDI/CI intervals (1-alpha confidence level).
+            Bayesian table rows are HDIs of each event-time ATT. The prose
+            interval is the HDI of the treated-observation-weighted mean of
+            identified post-treatment event-time ATTs. Neither reuses
+            ``result.hdi_prob``.
         min_effect : float, optional
             Region of Practical Equivalence (ROPE) threshold (PyMC only, ignored for OLS).
-        **kwargs
-            Reserved for forward-compatibility; not consumed by this
-            implementation.
 
         Returns
         -------
         EffectSummary
             Object with .table (DataFrame) and .text (str) attributes
         """
+        # Resolve the requested group's bundle; the helper reads ATT tables
+        # from it and frames prior-group prose as a plausibility check.
+        bundle = self._require_bundle(group)
         from causalpy.reporting import _effect_summary_staggered_did
 
         return _effect_summary_staggered_did(
             self,
+            bundle,
+            group=group,
             direction=direction,
             alpha=alpha,
             min_effect=min_effect,
@@ -2789,6 +3388,20 @@ _ETWFE_EMPTY_CELL_SHARE: float = 0.5
 
 #: R-hat above which the in-model ATT is reported as possibly unconverged.
 _ETWFE_RHAT_THRESHOLD: float = 1.01
+
+
+def _percentile_bounds(
+    lower_pct: float, upper_pct: float
+) -> Callable[[np.ndarray], tuple[float, float]]:
+    """Return an equal-tailed interval function for ``(chain, draw)`` draws."""
+
+    def bounds(draws: np.ndarray) -> tuple[float, float]:
+        return (
+            float(np.percentile(draws, lower_pct)),
+            float(np.percentile(draws, upper_pct)),
+        )
+
+    return bounds
 
 
 def _format_cohort(cohort: Any) -> str:

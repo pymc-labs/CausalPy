@@ -41,6 +41,27 @@ import pandas as pd
 import patsy
 
 
+def _threshold_in_column_timezone(
+    threshold: int | float | str | pd.Timestamp, origin: pd.Timestamp
+) -> pd.Timestamp:
+    """Parse ``threshold`` so it is compared in the time column's timezone.
+
+    A string or timezone-naive timestamp is a wall time in ``origin``'s
+    timezone when that column is timezone-aware. An already timezone-aware
+    threshold is converted to the same timezone. Naive columns keep the
+    parsed timestamp unchanged.
+    """
+    parsed = (
+        threshold if isinstance(threshold, pd.Timestamp) else pd.Timestamp(threshold)
+    )
+    origin_tz = origin.tzinfo
+    if origin_tz is None:
+        return parsed
+    if parsed.tzinfo is None:
+        return parsed.tz_localize(origin_tz)
+    return parsed.tz_convert(origin_tz)
+
+
 class StepTransform:
     """
     Stateful transform for step function (level change) at threshold.
@@ -49,7 +70,8 @@ class StepTransform:
 
     Works with both numeric and datetime time columns. For datetime,
     the threshold can be specified as a string ('2020-01-01') or
-    pd.Timestamp.
+    pd.Timestamp. A string threshold is a wall time in the time column's
+    timezone.
 
     The transform is "stateful" because it remembers the datetime origin
     from the training data, ensuring consistent behavior when predicting
@@ -102,12 +124,12 @@ class StepTransform:
         if self._is_datetime_like(x):
             self._is_datetime = True
             x_dt = pd.to_datetime(x)
-            x_min: pd.Timestamp = pd.Timestamp(x_dt.min())  # type: ignore[assignment]
+            x_min: pd.Timestamp = pd.Timestamp(x_dt.min())
             if self._origin is None:
                 self._origin = x_min
             else:
                 # Handle chunked data - keep the overall minimum
-                self._origin = min(self._origin, x_min)  # type: ignore[assignment]
+                self._origin = min(self._origin, x_min)
 
     def memorize_finish(self) -> None:
         """Called after all chunks processed - finalize state."""
@@ -149,19 +171,15 @@ class StepTransform:
             t_numeric = (threshold_dt - self._origin).total_seconds() / (24 * 3600)
         else:
             x_numeric = np.asarray(x, dtype=float)
-            t_numeric = float(threshold)  # type: ignore[arg-type]
+            t_numeric = float(threshold)
 
         return (x_numeric >= t_numeric).astype(float)
 
     def _parse_threshold(
         self, threshold: int | float | str | pd.Timestamp
     ) -> pd.Timestamp:
-        """Parse threshold to pd.Timestamp, handling various input types."""
-        if isinstance(threshold, pd.Timestamp):
-            return threshold
-        else:
-            # Assume it's something pandas can convert (str or numeric)
-            return pd.Timestamp(threshold)  # type: ignore[arg-type, return-value]
+        assert self._origin is not None
+        return _threshold_in_column_timezone(threshold, self._origin)
 
 
 class RampTransform:
@@ -173,7 +191,8 @@ class RampTransform:
 
     Works with both numeric and datetime time columns. For datetime,
     the threshold can be specified as a string ('2020-01-01') or
-    pd.Timestamp.
+    pd.Timestamp. A string threshold is a wall time in the time column's
+    timezone.
 
     Notes
     -----
@@ -222,11 +241,11 @@ class RampTransform:
         if self._is_datetime_like(x):
             self._is_datetime = True
             x_dt = pd.to_datetime(x)
-            x_min: pd.Timestamp = pd.Timestamp(x_dt.min())  # type: ignore[assignment]
+            x_min: pd.Timestamp = pd.Timestamp(x_dt.min())
             if self._origin is None:
                 self._origin = x_min
             else:
-                self._origin = min(self._origin, x_min)  # type: ignore[assignment]
+                self._origin = min(self._origin, x_min)
 
     def memorize_finish(self) -> None:
         """Called after all chunks processed."""
@@ -269,19 +288,15 @@ class RampTransform:
             t_numeric = (threshold_dt - self._origin).total_seconds() / (24 * 3600)
         else:
             x_numeric = np.asarray(x, dtype=float)
-            t_numeric = float(threshold)  # type: ignore[arg-type]
+            t_numeric = float(threshold)
 
         return np.maximum(0.0, x_numeric - t_numeric)
 
     def _parse_threshold(
         self, threshold: int | float | str | pd.Timestamp
     ) -> pd.Timestamp:
-        """Parse threshold to pd.Timestamp."""
-        if isinstance(threshold, pd.Timestamp):
-            return threshold
-        else:
-            # Assume it's something pandas can convert (str or numeric)
-            return pd.Timestamp(threshold)  # type: ignore[arg-type, return-value]
+        assert self._origin is not None
+        return _threshold_in_column_timezone(threshold, self._origin)
 
 
 class ElapsedDaysTransform:
@@ -326,9 +341,9 @@ class ElapsedDaysTransform:
 
 
 # Create callable stateful transforms for use in formulas
-step = patsy.stateful_transform(StepTransform)  # type: ignore[attr-defined]
-ramp = patsy.stateful_transform(RampTransform)  # type: ignore[attr-defined]
-elapsed = patsy.stateful_transform(ElapsedDaysTransform)  # type: ignore[attr-defined]
+step = patsy.stateful_transform(StepTransform)
+ramp = patsy.stateful_transform(RampTransform)
+elapsed = patsy.stateful_transform(ElapsedDaysTransform)
 
 __all__ = [
     "step",

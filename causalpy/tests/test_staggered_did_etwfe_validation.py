@@ -61,6 +61,7 @@ from pymc_extras.prior import Prior
 from sklearn.linear_model import LinearRegression as SklearnLinearRegression
 
 import causalpy as cp
+from causalpy._arviz_compat import hdi_bounds
 from causalpy.data.simulate_data import generate_staggered_did_data
 from causalpy.pymc_models import ETWFERegression
 
@@ -242,7 +243,7 @@ def fit_etwfe_ols(df: pd.DataFrame, **kwargs):
         model=SklearnLinearRegression(),
         estimator="etwfe",
         **{**BASE_KWARGS, **kwargs},
-    )
+    ).fit()
 
 
 def naive_twfe_delta(df: pd.DataFrame) -> float:
@@ -321,7 +322,7 @@ def test_tier1_tau_surface_matches_generator_cell_by_cell(noise_free_df, ols_fit
     above 1e-8 is structural, not statistical.
     """
     truth = true_tau_surface(noise_free_df)
-    surface = ols_fit.tau_surface_
+    surface = ols_fit.result.tau_surface
 
     assert len(surface) == len(truth)
     for _, row in surface.iterrows():
@@ -337,8 +338,8 @@ def test_tier1_att_equals_treated_cell_mean_tau(noise_free_df, ols_fit):
     normalised over the wrong set of cells, or lead columns leaking non-zero
     weight -- even if every individual cell coefficient is correct.
     """
-    assert isinstance(ols_fit.att_, float)
-    assert ols_fit.att_ == pytest.approx(true_att(noise_free_df), abs=EXACT)
+    assert isinstance(ols_fit.result.att, float)
+    assert ols_fit.result.att == pytest.approx(true_att(noise_free_df), abs=EXACT)
 
 
 def test_tier1_lead_coefficients_are_exactly_zero(noise_free_df):
@@ -353,12 +354,12 @@ def test_tier1_lead_coefficients_are_exactly_zero(noise_free_df):
     """
     result = fit_etwfe_ols(noise_free_df, n_leads=3)
 
-    leads = result.tau_surface_[result.tau_surface_["event_time"] < 0]
+    leads = result.result.tau_surface[result.result.tau_surface["event_time"] < 0]
     assert len(leads) > 0
     assert set(leads["event_time"]) == {-2, -3}  # reference -1 is omitted
     np.testing.assert_allclose(leads["att"].to_numpy(), 0.0, atol=EXACT)
 
-    assert result.att_ == pytest.approx(true_att(noise_free_df), abs=EXACT)
+    assert result.result.att == pytest.approx(true_att(noise_free_df), abs=EXACT)
 
 
 def test_tier1_exact_with_additive_covariates():
@@ -372,14 +373,14 @@ def test_tier1_exact_with_additive_covariates():
     df = make_noise_free_panel(n_covariates=2, covariate_coefs=[1.5, -0.8])
     result = fit_etwfe_ols(df, covariates=["x1", "x2"])
 
-    assert result.att_ == pytest.approx(true_att(df), abs=EXACT)
+    assert result.result.att == pytest.approx(true_att(df), abs=EXACT)
 
     truth = true_tau_surface(df)
-    for _, row in result.tau_surface_.iterrows():
+    for _, row in result.result.tau_surface.iterrows():
         expected = truth.loc[(row["cohort"], row["event_time"])]
         assert row["att"] == pytest.approx(expected, abs=EXACT)
 
-    coefs = dict(zip(result.labels, result._etwfe_coefs, strict=True))
+    coefs = dict(zip(result.labels, np.ravel(result.model.coef_), strict=True))
     assert coefs["x1"] == pytest.approx(1.5, abs=EXACT)
     assert coefs["x2"] == pytest.approx(-0.8, abs=EXACT)
 
@@ -398,10 +399,10 @@ def test_tier1_exact_on_unbalanced_panel():
 
     for frame in (unbalanced.reset_index(drop=True), unbalanced):
         result = fit_etwfe_ols(frame)
-        assert result.att_ == pytest.approx(true_att(frame), abs=EXACT)
+        assert result.result.att == pytest.approx(true_att(frame), abs=EXACT)
 
         truth = true_tau_surface(frame)
-        for _, row in result.tau_surface_.iterrows():
+        for _, row in result.result.tau_surface.iterrows():
             expected = truth.loc[(row["cohort"], row["event_time"])]
             assert row["att"] == pytest.approx(expected, abs=EXACT)
 
@@ -415,12 +416,14 @@ def test_tier1_event_time_atts_reconcile_with_the_surface(noise_free_df, ols_fit
     ``_etwfe_column_weights`` is normalising over the wrong denominator, which
     would bias the event-study plot without touching the scalar ``att_``.
     """
-    surface = ols_fit.tau_surface_
+    surface = ols_fit.result.tau_surface
     df = noise_free_df
     treated = df.loc[df["treated"] == 1].copy()
     treated["k"] = (treated["time"] - treated["treatment_time"]).astype(int)
 
-    post = ols_fit.att_event_time_[ols_fit.att_event_time_["event_time"] >= 0]
+    post = ols_fit.result.att_event_time[
+        ols_fit.result.att_event_time["event_time"] >= 0
+    ]
     assert len(post) > 0
 
     for _, row in post.iterrows():
@@ -490,9 +493,13 @@ def test_tier2_recovers_att_under_noise():
     result = fit_etwfe_ols(df)
     truth = true_att(df)
 
-    assert abs(result.att_ - truth) < 0.15
-    assert result.att_se_ > 0.0
-    assert result.att_ - 2 * result.att_se_ <= truth <= result.att_ + 2 * result.att_se_
+    assert abs(result.result.att - truth) < 0.15
+    assert result.result.att_se > 0.0
+    assert (
+        result.result.att - 2 * result.result.att_se
+        <= truth
+        <= result.result.att + 2 * result.result.att_se
+    )
 
 
 @pytest.mark.integration
@@ -509,7 +516,7 @@ def test_tier2_etwfe_beats_naive_single_delta_twfe():
     df = make_noisy_panel()
     truth = true_att(df)
 
-    etwfe_error = abs(fit_etwfe_ols(df).att_ - truth)
+    etwfe_error = abs(fit_etwfe_ols(df).result.att - truth)
     twfe_error = abs(naive_twfe_delta(df) - truth)
 
     # A comfortable margin: the gap on this design is large, so a small change
@@ -563,19 +570,16 @@ def test_tier3_bayesian_posterior_covers_true_att(real_pymc_sample):
         estimator="etwfe",
         conditioning="mundlak",
         **BASE_KWARGS,
-    )
+    ).fit()
 
     # Guard against a mocked sampler having produced these draws.
     assert "sample_stats" in result.model.idata
 
     truth = true_att(df)
-    # Flattened deliberately: arviz reads a 2-D array as (draw, shape), not
-    # (chain, draw), so pooling the chains into one dimension is unambiguous.
-    draws = np.asarray(result.att_).ravel()
-    lower, upper = az.hdi(draws, hdi_prob=0.94)
+    lower, upper = hdi_bounds(result.result.att, prob=0.94)
     assert lower <= truth <= upper
 
-    rhat = float(az.rhat(result.model.idata, var_names=["att"])["att"])
+    rhat = float(az.rhat(result.idata["posterior"]["att"], method="rank"))
     assert rhat < 1.05
 
 
@@ -630,9 +634,9 @@ def test_tier4_bayesian_agrees_with_ols_on_the_same_panel(real_pymc_sample):
         estimator="etwfe",
         conditioning="dummy",
         **BASE_KWARGS,
-    )
+    ).fit()
 
     assert "sample_stats" in bayes.model.idata
 
-    gap = abs(float(np.asarray(bayes.att_).mean()) - ols.att_)
+    gap = abs(float(np.asarray(bayes.result.att).mean()) - ols.result.att)
     assert gap < 0.1 * sd_y

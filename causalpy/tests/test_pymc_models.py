@@ -22,6 +22,8 @@ import xarray as xr
 from pymc_extras.prior import Prior
 
 import causalpy as cp
+from causalpy.custom_exceptions import GroupNotSampledException
+from causalpy.experiments.model_adapter import PyMCModelAdapter
 from causalpy.pymc_models import (
     ETWFERegression,
     LinearRegression,
@@ -29,6 +31,7 @@ from causalpy.pymc_models import (
     SoftmaxWeightedSumFitter,
     SyntheticDifferenceInDifferencesWeightFitter,
     WeightedSumFitter,
+    _extend_datatree_left,
     _softmax_simplex_weights,
 )
 
@@ -112,7 +115,52 @@ class TestPyMCModel:
         with pytest.raises(
             NotImplementedError, match="This method must be implemented by a subclass"
         ):
-            PyMCModel().fit(X=np.ones(2), y=np.ones(3), coords={"a": 1})
+            X = xr.DataArray(
+                np.ones((2, 1)),
+                dims=["obs_ind", "coeffs"],
+                coords={"obs_ind": [0, 1], "coeffs": ["x"]},
+            )
+            y = xr.DataArray(
+                np.ones((2, 1)),
+                dims=["obs_ind", "treated_units"],
+                coords={"obs_ind": [0, 1], "treated_units": ["unit_0"]},
+            )
+            PyMCModel().fit(X=X, y=y, coords={"a": 1})
+
+    @pytest.mark.parametrize(
+        ("X", "y", "match"),
+        [
+            (
+                {"unit": xr.DataArray([1.0], dims=["obs_ind"])},
+                xr.DataArray([1.0], dims=["obs_ind"]),
+                "both be xarray.DataArray",
+            ),
+            (
+                {"unit": np.array([1.0])},
+                {"unit": xr.DataArray([1.0], dims=["obs_ind"])},
+                "mapping strings to xarray.DataArray",
+            ),
+        ],
+        ids=["mixed-direct-and-mapping", "mapping-with-non-dataarray-value"],
+    )
+    def test_fit_rejects_mixed_or_malformed_input_shapes(self, X, y, match) -> None:
+        """Fit rejects non-DataArray pairs before model construction."""
+        with pytest.raises(TypeError, match=match):
+            MyToyModel().fit(X=X, y=y)
+
+    def test_base_mapping_fit_rejects_unsupported_model(self) -> None:
+        """The mapping fit capability fails clearly on ordinary PyMC models."""
+        data = {"unit": xr.DataArray([1.0], dims=["obs_ind"])}
+        with pytest.raises(TypeError, match="does not support mapping-valued inputs"):
+            PyMCModelAdapter(MyToyModel()).fit(X=data, y=data)
+
+    def test_adapter_rejects_mixed_mapping_and_array_inputs(self) -> None:
+        """The adapter requires predictor and target containers to match."""
+        data = xr.DataArray([1.0], dims=["obs_ind"])
+        with pytest.raises(
+            TypeError, match="either both be mappings or both be arrays"
+        ):
+            PyMCModelAdapter(MyToyModel()).fit(X={"unit": data}, y=data)
 
     @pytest.mark.parametrize(
         argnames="coords",
@@ -125,10 +173,10 @@ class TestPyMCModel:
 
         Generates normal data, fits the model, makes predictions, scores the model
         then:
-        1. checks that model.idata is az.InferenceData type
+        1. checks that model.idata is an xr.DataTree
         2. checks that beta, sigma, mu, and y_hat can be extract from idata
         3. checks score is a pandas series of the correct shape
-        4. checks that predictions are az.InferenceData type
+        4. checks that predictions are xr.DataTree
         """
         X = rng.normal(loc=0, scale=1, size=(20, 2))
         y = rng.normal(loc=0, scale=1, size=(20, 1))  # Now 2D with single treated unit
@@ -164,7 +212,10 @@ class TestPyMCModel:
         model.fit(X, y, coords=base_coords)
         predictions = model.predict(X=X)
         score = model.score(X=X, y=y)
-        assert isinstance(model.idata, az.InferenceData)
+        assert isinstance(model.idata, xr.DataTree)
+        assert "posterior" in model.idata
+        assert "prior_predictive" in model.idata
+        assert "posterior_predictive" in model.idata
         assert az.extract(data=model.idata, var_names=["beta"]).shape == (
             1,
             2,
@@ -187,7 +238,38 @@ class TestPyMCModel:
         # Test that the score follows the new unified format
         assert "unit_0_r2" in score.index
         assert "unit_0_r2_std" in score.index
-        assert isinstance(predictions, az.InferenceData)
+        assert isinstance(predictions, xr.DataTree)
+
+    def test_predict_preserves_datetime_obs_ind(self, rng, mock_pymc_sample):
+        """Predict reattaches the caller's datetime coordinates to the DataTree."""
+        dates = pd.date_range("2024-01-01", periods=8, freq="D")
+        X = xr.DataArray(
+            rng.normal(size=(len(dates), 1)),
+            dims=["obs_ind", "coeffs"],
+            coords={"obs_ind": dates, "coeffs": ["x"]},
+        )
+        y = xr.DataArray(
+            rng.normal(size=(len(dates), 1)),
+            dims=["obs_ind", "treated_units"],
+            coords={"obs_ind": dates, "treated_units": ["unit_0"]},
+        )
+        model = MyToyModel(sample_kwargs={"chains": 1, "draws": 2})
+        model.fit(
+            X,
+            y,
+            coords={
+                "obs_ind": np.arange(len(dates)),
+                "coeffs": ["x"],
+                "treated_units": ["unit_0"],
+            },
+        )
+
+        prediction = model.predict(X)
+
+        np.testing.assert_array_equal(
+            prediction["posterior_predictive"].to_dataset().coords["obs_ind"].values,
+            X.coords["obs_ind"].values,
+        )
 
 
 class NonStandardDataModel(PyMCModel):
@@ -295,7 +377,34 @@ class TestDataSetterValidation:
         model = LinearRegression(sample_kwargs={"chains": 2, "draws": 2})
         model.fit(X, y, coords=coords)
         predictions = model.predict(X=X)
-        assert isinstance(predictions, az.InferenceData)
+        assert isinstance(predictions, xr.DataTree)
+
+    def test_standard_data_nodes_predict_without_coords(self, rng, mock_pymc_sample):
+        """Prediction retains fitted unit width when no coordinate mapping is supplied."""
+        X = xr.DataArray(
+            rng.normal(size=(10, 1)),
+            dims=["obs_ind", "coeffs"],
+            coords={"obs_ind": np.arange(10), "coeffs": ["x1"]},
+        )
+        y = xr.DataArray(
+            rng.normal(size=(10, 1)),
+            dims=["obs_ind", "treated_units"],
+            coords={"obs_ind": np.arange(10), "treated_units": ["unit_0"]},
+        )
+        model = LinearRegression(sample_kwargs={"chains": 2, "draws": 2})
+
+        model.fit(X, y)
+        np.testing.assert_array_equal(model.coords["obs_ind"], X.coords["obs_ind"])
+        np.testing.assert_array_equal(model.coords["coeffs"], X.coords["coeffs"])
+        np.testing.assert_array_equal(
+            model.coords["treated_units"], y.coords["treated_units"]
+        )
+        predictions = model.predict(X=X)
+        score = model.score(X=X, y=y)
+
+        assert isinstance(predictions, xr.DataTree)
+        assert predictions["posterior_predictive"]["mu"].sizes["treated_units"] == 1
+        assert "unit_0_r2" in score
 
 
 def test_idata_property(mock_pymc_sample, did_data):
@@ -306,9 +415,88 @@ def test_idata_property(mock_pymc_sample, did_data):
         time_variable_name="t",
         group_variable_name="group",
         model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-    )
+    ).fit(**sample_kwargs)
     assert hasattr(result, "idata")
-    assert isinstance(result.idata, az.InferenceData)
+    assert isinstance(result.idata, xr.DataTree)
+
+
+def test_prior_merge_adds_groups_without_overwriting_sample_groups():
+    """Post-sample prior merging preserves the sample tree's shared groups."""
+    sample_idata = xr.DataTree.from_dict(
+        {
+            "posterior": xr.Dataset({"beta": xr.DataArray([1.0], dims="draw")}),
+            "observed_data": xr.Dataset({"y_hat": xr.DataArray([2.0], dims="obs_ind")}),
+            "constant_data": xr.Dataset({"X": xr.DataArray([3.0], dims="obs_ind")}),
+        }
+    )
+    prior_idata = xr.DataTree.from_dict(
+        {
+            "prior": xr.Dataset({"beta": xr.DataArray([4.0], dims="draw")}),
+            "prior_predictive": xr.Dataset(
+                {"y_hat": xr.DataArray([5.0], dims="obs_ind")}
+            ),
+            "observed_data": xr.Dataset({"y_hat": xr.DataArray([6.0], dims="obs_ind")}),
+            "constant_data": xr.Dataset({"X": xr.DataArray([7.0], dims="obs_ind")}),
+        }
+    )
+    sample_observed = sample_idata["observed_data"].to_dataset().copy()
+    sample_constant = sample_idata["constant_data"].to_dataset().copy()
+    prior = prior_idata["prior"].to_dataset().copy()
+    prior_predictive = prior_idata["prior_predictive"].to_dataset().copy()
+
+    merged = _extend_datatree_left(sample_idata, prior_idata)
+
+    assert merged is sample_idata
+    assert {"posterior", "prior", "prior_predictive"} <= set(merged.children)
+    xr.testing.assert_identical(merged["observed_data"].to_dataset(), sample_observed)
+    xr.testing.assert_identical(merged["constant_data"].to_dataset(), sample_constant)
+    xr.testing.assert_identical(merged["prior"].to_dataset(), prior)
+    xr.testing.assert_identical(
+        merged["prior_predictive"].to_dataset(), prior_predictive
+    )
+
+
+def test_propensity_score_fit_returns_datatree_groups(mock_pymc_sample):
+    """Propensity fitting retains posterior, prior predictive, and PPC groups."""
+    X = np.ones((8, 1))
+    t = np.array([0, 1, 0, 1, 0, 1, 0, 1])
+    model = cp.pymc_models.PropensityScore(
+        sample_kwargs={"chains": 1, "draws": 2, "progressbar": False}
+    )
+
+    idata = model.fit(
+        X=X,
+        t=t,
+        coords={"obs_ind": np.arange(len(t)), "coeffs": ["intercept"]},
+    )
+
+    assert isinstance(idata, xr.DataTree)
+    assert {"posterior", "prior_predictive", "posterior_predictive"} <= set(
+        idata.children
+    )
+
+
+def test_propensity_fit_outcome_model_returns_datatree(mock_pymc_sample):
+    """The outcome-model posterior update retains prior predictive groups."""
+    X = np.ones((8, 1))
+    t = np.array([0, 1, 0, 1, 0, 1, 0, 1])
+    model = cp.pymc_models.PropensityScore(
+        sample_kwargs={"chains": 1, "draws": 2, "progressbar": False}
+    )
+    model.fit(
+        X=X,
+        t=t,
+        coords={"obs_ind": np.arange(len(t)), "coeffs": ["intercept"]},
+    )
+
+    idata, _ = model.fit_outcome_model(
+        X_outcome=pd.DataFrame({"intercept": np.ones(len(t))}),
+        y=pd.Series(np.linspace(0.0, 1.0, len(t))),
+        coords={"outcome_coeffs": ["intercept"]},
+    )
+
+    assert isinstance(idata, xr.DataTree)
+    assert {"prior_predictive", "posterior"} <= set(idata.children)
 
 
 seeds = [1234, 42, 123456789]
@@ -329,14 +517,14 @@ def test_result_reproducibility(seed, mock_pymc_sample, did_data):
         time_variable_name="t",
         group_variable_name="group",
         model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-    )
+    ).fit(**sample_kwargs)
     result2 = cp.DifferenceInDifferences(
         did_data,
         formula="y ~ 1 + group + t + group:post_treatment",
         time_variable_name="t",
         group_variable_name="group",
         model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-    )
+    ).fit(**sample_kwargs)
     assert np.all(result1.idata.posterior.mu == result2.idata.posterior.mu)
     assert np.all(result1.idata.prior.mu == result2.idata.prior.mu)
     assert np.all(
@@ -464,9 +652,9 @@ class TestWeightedSumFitterMultiUnit:
         result = wsf.fit(X, y, coords=coords)
 
         # Check that fitting was successful
-        assert isinstance(result, az.InferenceData)
-        assert "posterior" in result.groups()
-        assert "posterior_predictive" in result.groups()
+        assert isinstance(result, xr.DataTree)
+        assert "posterior" in result
+        assert "posterior_predictive" in result
 
     def test_multi_unit_predictions(self, synthetic_control_data):
         """Test that predictions work correctly with multiple treated units."""
@@ -479,8 +667,8 @@ class TestWeightedSumFitterMultiUnit:
         pred = wsf.predict(X)
 
         # Check prediction structure
-        assert isinstance(pred, az.InferenceData)
-        assert "posterior_predictive" in pred.groups()
+        assert isinstance(pred, xr.DataTree)
+        assert "posterior_predictive" in pred
 
         # Check shapes - should be (chains, draws, obs_ind, treated_units)
         mu_shape = pred["posterior_predictive"]["mu"].shape
@@ -545,7 +733,7 @@ class TestWeightedSumFitterMultiUnit:
         result = wsf.fit(X, y, coords=coords)
 
         # Check that fitting was successful
-        assert isinstance(result, az.InferenceData)
+        assert isinstance(result, xr.DataTree)
 
         # Test prediction
         pred = wsf.predict(X)
@@ -555,15 +743,17 @@ class TestWeightedSumFitterMultiUnit:
         expected_shape = (sample_kwargs["chains"], sample_kwargs["draws"], len(X), 1)
         assert mu_shape == expected_shape
 
-    def test_print_coefficients_multi_unit(self, synthetic_control_data, capsys):
-        """Test that print_coefficients works correctly with multiple treated units."""
+    def test_adapter_print_coefficients_multi_unit(
+        self, synthetic_control_data, capsys
+    ):
+        """The shared adapter formatter handles multiple treated units."""
         X, y, coords, control_units, treated_units = synthetic_control_data
 
         wsf = WeightedSumFitter(sample_kwargs=sample_kwargs)
         wsf.fit(X, y, coords=coords)
 
         # Test coefficient printing
-        wsf.print_coefficients(control_units, round_to=3)
+        PyMCModelAdapter(wsf).print_coefficients(control_units, round_to=3)
 
         captured = capsys.readouterr()
         output = captured.out
@@ -576,8 +766,7 @@ class TestWeightedSumFitterMultiUnit:
         for control in control_units:
             assert control in output
 
-        # Check that sigma is printed for each unit
-        assert output.count("y_hat_sigma") == len(treated_units)
+        assert "y_hat_sigma" not in output
 
     def test_scoring_multi_unit(self, synthetic_control_data):
         """Test that scoring works with multiple treated units."""
@@ -829,18 +1018,47 @@ class TestSyntheticDifferenceInDifferencesWeightFitter:
         }
         return X, y, coords
 
-    def test_fitting(self, sdid_data):
-        """Test that the model fits and produces omega and lam posteriors."""
+    def test_fitting_through_adapter_preserves_coordinate_labels(self, sdid_data):
+        """Fitting through the adapter preserves the specialized mapping labels."""
         X, y, coords = sdid_data
-        model = SyntheticDifferenceInDifferencesWeightFitter(
-            sample_kwargs=sample_kwargs
+        adapter = PyMCModelAdapter(
+            SyntheticDifferenceInDifferencesWeightFitter(sample_kwargs=sample_kwargs)
         )
-        result = model.fit(X, y, coords=coords)
+        result = adapter.fit(X, y, coords=coords)
 
-        assert isinstance(result, az.InferenceData)
-        assert "posterior" in result.groups()
+        assert isinstance(result, xr.DataTree)
+        assert "posterior" in result
         assert "omega" in result.posterior
         assert "lam" in result.posterior
+        np.testing.assert_array_equal(
+            result.posterior["omega"].coords["coeffs"].values,
+            coords["coeffs"],
+        )
+        np.testing.assert_array_equal(
+            result.posterior["lam"].coords["obs_ind"].values,
+            coords["obs_ind"],
+        )
+
+    def test_mapping_fit_rejects_malformed_values(self, sdid_data):
+        """The SDID mapping boundary rejects values without xarray labels."""
+        X, y, coords = sdid_data
+        X = {**X, "unit": np.asarray(X["unit"])}
+        adapter = PyMCModelAdapter(SyntheticDifferenceInDifferencesWeightFitter())
+
+        with pytest.raises(TypeError, match="mapping strings to xarray.DataArray"):
+            adapter.fit(X, y, coords=coords)
+
+    def test_direct_fit_rejects_mixed_mapping_and_array_inputs(self, sdid_data):
+        """The direct SDID fit boundary requires matching input containers."""
+        X, y, coords = sdid_data
+        with pytest.raises(
+            TypeError, match="either both be mappings or both be arrays"
+        ):
+            SyntheticDifferenceInDifferencesWeightFitter().fit(
+                X,
+                y["unit"],
+                coords=coords,
+            )
 
     def test_omega_is_simplex(self, sdid_data):
         """Test that omega weights sum to 1."""
@@ -877,9 +1095,9 @@ class TestSoftmaxWeightedSumFitterMultiUnit:
         wsf = SoftmaxWeightedSumFitter(sample_kwargs=sample_kwargs)
         result = wsf.fit(X, y, coords=coords)
 
-        assert isinstance(result, az.InferenceData)
-        assert "posterior" in result.groups()
-        assert "posterior_predictive" in result.groups()
+        assert isinstance(result, xr.DataTree)
+        assert "posterior" in result
+        assert "posterior_predictive" in result
 
     def test_multi_unit_predictions(self, synthetic_control_data):
         """Test that predictions work correctly with multiple treated units."""
@@ -889,8 +1107,8 @@ class TestSoftmaxWeightedSumFitterMultiUnit:
         wsf.fit(X, y, coords=coords)
 
         pred = wsf.predict(X)
-        assert isinstance(pred, az.InferenceData)
-        assert "posterior_predictive" in pred.groups()
+        assert isinstance(pred, xr.DataTree)
+        assert "posterior_predictive" in pred
 
     def test_coefficients_structure(self, synthetic_control_data):
         """Test that beta weights sum to 1 along coeffs dim (simplex constraint)."""
@@ -911,8 +1129,8 @@ class TestSoftmaxWeightedSumFitterMultiUnit:
         wsf = SoftmaxWeightedSumFitter(sample_kwargs=sample_kwargs)
         result = wsf.fit(X, y, coords=coords)
 
-        assert isinstance(result, az.InferenceData)
-        assert "posterior" in result.groups()
+        assert isinstance(result, xr.DataTree)
+        assert "posterior" in result
         assert "beta" in result.posterior
 
     def test_scoring(self, synthetic_control_data):
@@ -927,12 +1145,24 @@ class TestSoftmaxWeightedSumFitterMultiUnit:
         for i, _unit in enumerate(treated_units):
             assert f"unit_{i}_r2" in scores.index
 
-    def test_build_model_raises_without_coeffs_coord(self, synthetic_control_data):
-        """Test that build_model raises ValueError when coords lacks 'coeffs'."""
-        X, y, _coords, _control_units, _treated_units = synthetic_control_data
+    def test_fit_infers_coords_from_labeled_arrays(self, synthetic_control_data):
+        """Fit infers model coordinates from labeled DataArray inputs."""
+        X, y, _coords, control_units, treated_units = synthetic_control_data
         wsf = SoftmaxWeightedSumFitter(sample_kwargs=sample_kwargs)
-        with pytest.raises(ValueError, match="coords must include 'coeffs'"):
-            wsf.fit(X, y, coords={"treated_units": ["unit_0"], "obs_ind": [0]})
+        result = wsf.fit(X, y)
+
+        np.testing.assert_array_equal(
+            result.posterior.coords["coeffs"].values,
+            control_units,
+        )
+        np.testing.assert_array_equal(
+            result.posterior.coords["treated_units"].values,
+            treated_units,
+        )
+        np.testing.assert_array_equal(
+            result.posterior.coords["obs_ind"].values,
+            X.coords["obs_ind"].values,
+        )
 
 
 @pytest.fixture(scope="module")
@@ -1276,13 +1506,12 @@ def etwfe_panel(n_covariates: int = 0, seed: int = 0) -> dict:
     coords = {
         "obs_ind": np.arange(n_obs),
         "treated_units": ["unit_0"],
+        "coeffs": covariate_names,
         "units": np.arange(n_units),
         "periods": np.arange(n_periods),
         "cohorts": ETWFE_COHORTS,
         "ev": ETWFE_EV_GRID,
     }
-    if n_covariates:
-        coords["coeffs"] = covariate_names
 
     return {
         "X": X,
@@ -1300,21 +1529,34 @@ def etwfe_panel(n_covariates: int = 0, seed: int = 0) -> dict:
     }
 
 
-def etwfe_fit_kwargs(panel: dict) -> dict:
-    """Extract the keyword-only panel arguments accepted by ``fit``/``build_model``."""
-    return {
+def etwfe_inputs(
+    panel: dict, conditioning: Literal["dummy", "mundlak"], **overrides
+) -> tuple[dict, dict, dict]:
+    """Pack a panel into the ``(X, y, coords)`` mapping inputs ETWFE builds from.
+
+    ``overrides`` replace individual arrays; an override of ``None`` drops the key.
+    """
+    arrays = {
         key: panel[key]
-        for key in (
-            "unit_idx",
-            "time_idx",
-            "cohort_idx",
-            "ev_idx",
-            "effect_indicator",
-            "att_weights",
-            "dbar_unit",
-            "dbar_time",
-        )
+        for key in ("unit_idx", "time_idx", "cohort_idx", "ev_idx", "effect_indicator")
     }
+    if conditioning == "mundlak":
+        arrays["dbar_unit"] = panel["dbar_unit"]
+        arrays["dbar_time"] = panel["dbar_time"]
+    att_weights = overrides.pop("att_weights", panel["att_weights"])
+    arrays.update(overrides)
+    X = {
+        "X": panel["X"],
+        **{
+            name: xr.DataArray(np.asarray(values), dims="obs_ind")
+            for name, values in arrays.items()
+            if values is not None
+        },
+        "att_weights": xr.DataArray(
+            np.asarray(att_weights, dtype=float), dims=["cohorts", "ev"]
+        ),
+    }
+    return X, {"y": panel["y"]}, panel["coords"]
 
 
 def fit_etwfe(
@@ -1326,13 +1568,7 @@ def fit_etwfe(
     model = ETWFERegression(
         sample_kwargs={"chains": 2, "draws": 10, "progressbar": False}, **model_kwargs
     )
-    model.fit(
-        panel["X"],
-        panel["y"],
-        panel["coords"],
-        conditioning=conditioning,
-        **etwfe_fit_kwargs(panel),
-    )
+    model.fit(*etwfe_inputs(panel, conditioning))
     return model
 
 
@@ -1340,7 +1576,7 @@ def test_etwfe_regression_builds_dummy_variant(mock_pymc_sample):
     """The dummy variant creates free unit intercepts and no Mundlak terms."""
     panel = etwfe_panel()
     model = fit_etwfe(panel, "dummy")
-    posterior = model.idata.posterior
+    posterior = model.idata["posterior"].to_dataset()
 
     for name in ("alpha", "beta_t", "tau_bar", "sd_dev", "dev", "tau", "att"):
         assert name in posterior, f"{name} missing from posterior"
@@ -1372,7 +1608,7 @@ def test_etwfe_regression_builds_mundlak_variant(mock_pymc_sample):
     """The mundlak variant adds hierarchical intercepts and treatment means."""
     panel = etwfe_panel()
     model = fit_etwfe(panel, "mundlak")
-    posterior = model.idata.posterior
+    posterior = model.idata["posterior"].to_dataset()
 
     for name in (
         "alpha",
@@ -1406,12 +1642,14 @@ def test_etwfe_regression_builds_mundlak_variant(mock_pymc_sample):
     assert "dbar_time" in model.named_vars
 
 
-def test_etwfe_regression_posterior_predictive_contains_mu(mock_pymc_sample):
-    """fit() must populate both y_hat and mu in the posterior predictive group."""
+def test_etwfe_regression_fit_samples_both_phases(mock_pymc_sample):
+    """fit() fills the prior groups and puts mu next to y_hat in the predictive."""
     panel = etwfe_panel()
     model = fit_etwfe(panel, "mundlak")
 
-    posterior_predictive = model.idata.posterior_predictive
+    for group in ("prior", "prior_predictive", "posterior", "posterior_predictive"):
+        assert group in model.idata.children
+    posterior_predictive = model.idata["posterior_predictive"]
     assert "y_hat" in posterior_predictive
     assert "mu" in posterior_predictive
     assert posterior_predictive["mu"].dims == (
@@ -1420,13 +1658,15 @@ def test_etwfe_regression_posterior_predictive_contains_mu(mock_pymc_sample):
         "obs_ind",
         "treated_units",
     )
+    # The in-model estimand is a deterministic, so the prior phase carries it too
+    assert "att" in model.idata["prior"]
 
 
 def test_etwfe_regression_with_covariates(mock_pymc_sample):
     """Supplying covariates creates a beta with (treated_units, coeffs) dims."""
     panel = etwfe_panel(n_covariates=2)
     model = fit_etwfe(panel, "dummy")
-    posterior = model.idata.posterior
+    posterior = model.idata["posterior"]
 
     assert "beta" in posterior
     assert posterior["beta"].dims == ("chain", "draw", "treated_units", "coeffs")
@@ -1434,12 +1674,12 @@ def test_etwfe_regression_with_covariates(mock_pymc_sample):
     assert "X" in model.named_vars
 
 
-def test_etwfe_regression_without_covariates_has_no_beta(mock_pymc_sample):
+def test_etwfe_regression_without_covariates_has_no_beta():
     """A zero-column X must not create an X data node or a beta variable."""
     panel = etwfe_panel(n_covariates=0)
-    model = fit_etwfe(panel, "mundlak")
+    model = ETWFERegression()
+    model.build_mapping(*etwfe_inputs(panel, "mundlak"))
 
-    assert "beta" not in model.idata.posterior
     assert "beta" not in model.named_vars
     assert "X" not in model.named_vars
 
@@ -1453,6 +1693,7 @@ def test_etwfe_regression_clone_is_unfitted(mock_pymc_sample):
     clone = model._clone()
     assert type(clone) is ETWFERegression
     assert clone.idata is None
+    assert not clone._built
     assert clone.sample_kwargs == model.sample_kwargs
 
 
@@ -1471,78 +1712,49 @@ def test_etwfe_regression_data_setter_raises():
         model._data_setter(np.ones((3, 2)))
 
 
-def test_etwfe_regression_predict_raises_when_unfitted():
-    """predict() must raise a RuntimeError before fit()."""
+def test_etwfe_regression_predict_raises_when_unsampled():
+    """predict() names the missing lifecycle call before any draws exist."""
     model = ETWFERegression()
-    with pytest.raises(RuntimeError, match="has not been fit"):
+    with pytest.raises(GroupNotSampledException, match="Call fit"):
         model.predict()
 
 
-def test_etwfe_regression_predict_returns_in_sample(mock_pymc_sample):
-    """predict() returns the posterior predictive computed during fit()."""
+def test_etwfe_regression_predict_returns_in_sample_mu(mock_pymc_sample):
+    """predict() returns the group's in-sample mu draws in posterior_predictive."""
     panel = etwfe_panel()
     model = fit_etwfe(panel, "dummy")
 
     prediction = model.predict()
-    assert isinstance(prediction, az.InferenceData)
-    assert "posterior_predictive" in prediction
-    assert "mu" in prediction["posterior_predictive"]
-    xr.testing.assert_identical(
+    assert isinstance(prediction, xr.DataTree)
+    assert list(prediction.children) == ["posterior_predictive"]
+    xr.testing.assert_allclose(
         prediction["posterior_predictive"]["mu"],
-        model.idata.posterior_predictive["mu"],
+        model.idata["posterior"]["mu"],
+    )
+    prior_prediction = model.predict(group="prior")
+    xr.testing.assert_allclose(
+        prior_prediction["posterior_predictive"]["mu"],
+        model.idata["prior"]["mu"],
     )
 
     # mu carries dims (chain, draw, obs_ind, treated_units), so score() and the
     # downstream impact machinery keep working off this in-sample prediction.
     scores = model.score(panel["X"], panel["y"])
     assert isinstance(scores, pd.Series)
-    assert prediction["posterior_predictive"]["mu"].dims[-2] == "obs_ind"
-
-
-def test_etwfe_regression_print_coefficients_no_covariates(mock_pymc_sample, capsys):
-    """print_coefficients works without any covariates and reports att/tau_bar."""
-    panel = etwfe_panel()
-    model = fit_etwfe(panel, "mundlak")
-    model.print_coefficients([])
-
-    captured = capsys.readouterr().out
-    assert "Model coefficients:" in captured
-    assert "att" in captured
-    assert "tau_bar[0]" in captured
-    assert "sd_dev" in captured
-    assert "g_u" in captured
-    assert "g_t" in captured
-    assert "y_hat_sigma" in captured
-
-
-def test_etwfe_regression_print_coefficients_with_covariates(mock_pymc_sample, capsys):
-    """Covariate rows are printed when labels are supplied."""
-    panel = etwfe_panel(n_covariates=2)
-    model = fit_etwfe(panel, "dummy")
-    model.print_coefficients(panel["covariate_names"])
-
-    captured = capsys.readouterr().out
-    for name in panel["covariate_names"]:
-        assert name in captured
-    # dummy conditioning has no Mundlak coefficients to report
-    assert "g_u" not in captured
-
-
-def test_etwfe_regression_print_coefficients_raises_when_unfitted():
-    """print_coefficients raises before fit()."""
-    model = ETWFERegression()
-    with pytest.raises(RuntimeError, match="has not been fit"):
-        model.print_coefficients([])
+    assert prediction["posterior_predictive"]["mu"].dims[-2:] == (
+        "obs_ind",
+        "treated_units",
+    )
 
 
 def test_etwfe_regression_priors_from_data_scales_linearly():
     """Scaling y by 10 scales every scale-adaptive prior by 10. No sampling."""
     panel = etwfe_panel()
-    X, y = panel["X"], panel["y"]
+    X, y, _ = etwfe_inputs(panel, "dummy")
 
     model = ETWFERegression()
     base = model.priors_from_data(X, y)
-    scaled = model.priors_from_data(X, y * 10)
+    scaled = model.priors_from_data(X, {"y": y["y"] * 10})
 
     for name in ("sd_a", "sd_bt", "sd_dev"):
         assert scaled[name].parameters["sigma"] == pytest.approx(
@@ -1564,10 +1776,10 @@ def test_etwfe_regression_priors_from_data_scales_linearly():
 
 
 def test_etwfe_regression_scale_adaptive_priors_are_not_in_default_priors():
-    """default_priors beats priors_from_data, so scale-adaptive keys must not be there.
+    """Scale-adaptive priors live only in priors_from_data.
 
-    See the note on the ETWFERegression class body and the prior merge in
-    ``PyMCModel.fit``.
+    Keeping the two sets disjoint means the defaults -> data-derived -> user
+    merge in ``PyMCModel.build`` never has to arbitrate between them.
     """
     scale_adaptive = {
         "alpha_dummy",
@@ -1585,38 +1797,41 @@ def test_etwfe_regression_scale_adaptive_priors_are_not_in_default_priors():
     assert scale_adaptive.isdisjoint(ETWFERegression.default_priors)
 
 
-def test_etwfe_regression_user_priors_win_over_data_driven(mock_pymc_sample):
-    """A user-supplied prior survives the merge performed inside fit()."""
+def test_etwfe_regression_user_priors_win_over_data_driven():
+    """A user-supplied prior survives the merge performed inside build()."""
     panel = etwfe_panel()
     custom = Prior("Normal", mu=0, sigma=0.123, dims="ev")
-    model = fit_etwfe(panel, "dummy", priors={"tau_bar": custom})
+    model = ETWFERegression(priors={"tau_bar": custom})
+    model.build_mapping(*etwfe_inputs(panel, "dummy"))
     assert model.priors["tau_bar"] is custom
 
 
-def test_etwfe_regression_rejects_unknown_conditioning():
-    """An unrecognised conditioning value raises a ValueError."""
+def test_etwfe_regression_rejects_array_inputs():
+    """ETWFE needs the panel arrays, so plain-array fit and build are refused."""
     panel = etwfe_panel()
     model = ETWFERegression()
-    with pytest.raises(ValueError, match="conditioning must be"):
-        model.build_model(
-            panel["X"],
-            panel["y"],
-            panel["coords"],
-            conditioning="nonsense",
-            **etwfe_fit_kwargs(panel),
-        )
+    with pytest.raises(TypeError, match="only accepts mapping inputs"):
+        model.fit(panel["X"], panel["y"], panel["coords"])
+    with pytest.raises(TypeError, match="dictionaries mapping strings"):
+        model.build_mapping(panel["X"], panel["y"], panel["coords"])  # type: ignore[arg-type]
 
 
-def test_etwfe_regression_mundlak_requires_treatment_means():
-    """conditioning='mundlak' without dbar_unit/dbar_time raises."""
+def test_etwfe_regression_rejects_missing_index_array():
+    """A mapping without one of the required panel arrays names what is missing."""
     panel = etwfe_panel()
-    kwargs = etwfe_fit_kwargs(panel)
-    kwargs["dbar_unit"] = None
+    X, y, coords = etwfe_inputs(panel, "dummy", ev_idx=None)
+    with pytest.raises(ValueError, match="missing \\['ev_idx'\\]"):
+        ETWFERegression().build_mapping(X, y, coords)
+
+
+def test_etwfe_regression_mundlak_requires_both_treatment_means():
+    """Supplying only one Mundlak mean is rejected rather than read as dummy."""
+    panel = etwfe_panel()
+    X, y, coords = etwfe_inputs(panel, "mundlak", dbar_time=None)
     model = ETWFERegression()
     with pytest.raises(ValueError, match="requires both dbar_unit and dbar_time"):
-        model.build_model(
-            panel["X"], panel["y"], panel["coords"], conditioning="mundlak", **kwargs
-        )
+        model.build_mapping(X, y, coords)
+    assert not model._built
 
 
 @pytest.mark.parametrize(
@@ -1629,13 +1844,13 @@ def test_etwfe_regression_mundlak_requires_treatment_means():
 def test_etwfe_regression_rejects_malformed_att_weights(mutate, match):
     """Negative or non-normalised ATT weights are rejected before model build."""
     panel = etwfe_panel()
-    kwargs = etwfe_fit_kwargs(panel)
-    kwargs["att_weights"] = mutate(np.asarray(kwargs["att_weights"], dtype=float))
+    X, y, coords = etwfe_inputs(
+        panel, "dummy", att_weights=mutate(np.asarray(panel["att_weights"]))
+    )
     model = ETWFERegression()
     with pytest.raises(ValueError, match=match):
-        model.build_model(
-            panel["X"], panel["y"], panel["coords"], conditioning="dummy", **kwargs
-        )
+        model.build_mapping(X, y, coords)
+    assert not model._built
 
 
 def test_etwfe_regression_rejects_weight_on_unoccupied_cell():
@@ -1646,23 +1861,20 @@ def test_etwfe_regression_rejects_weight_on_unoccupied_cell():
     silently leak the prior into the headline estimand.
     """
     panel = etwfe_panel()
-    kwargs = etwfe_fit_kwargs(panel)
-    weights = np.zeros_like(np.asarray(kwargs["att_weights"], dtype=float))
+    weights = np.zeros_like(np.asarray(panel["att_weights"], dtype=float))
     # Move all the mass onto the last cell, then make sure nothing loads on it.
     weights[-1, -1] = 1.0
-    kwargs["att_weights"] = weights
-    effect = np.asarray(kwargs["effect_indicator"], dtype=float).copy()
-    last_cell = (np.asarray(kwargs["cohort_idx"]) == weights.shape[0] - 1) & (
-        np.asarray(kwargs["ev_idx"]) == weights.shape[1] - 1
+    effect = np.asarray(panel["effect_indicator"], dtype=float).copy()
+    last_cell = (np.asarray(panel["cohort_idx"]) == weights.shape[0] - 1) & (
+        np.asarray(panel["ev_idx"]) == weights.shape[1] - 1
     )
     effect[last_cell] = 0.0
-    kwargs["effect_indicator"] = effect
 
-    model = ETWFERegression()
+    X, y, coords = etwfe_inputs(
+        panel, "dummy", att_weights=weights, effect_indicator=effect
+    )
     with pytest.raises(ValueError, match="no in-scope observation"):
-        model.build_model(
-            panel["X"], panel["y"], panel["coords"], conditioning="dummy", **kwargs
-        )
+        ETWFERegression().build_mapping(X, y, coords)
 
 
 def test_etwfe_regression_mu_is_exact_given_known_parameters():
@@ -1670,19 +1882,12 @@ def test_etwfe_regression_mu_is_exact_given_known_parameters():
 
     This is the highest-value structural test: it substitutes known constants for
     the free random variables with ``pm.do`` and evaluates the resulting graph, so
-    every fancy-indexing bug shows up with no MCMC at all. ``build_model`` is
-    called directly (no ``fit``), which is safe because it merges the data-driven
-    priors itself.
+    every fancy-indexing bug shows up with no MCMC at all. ``build_mapping``
+    constructs the graph without sampling.
     """
     panel = etwfe_panel()
     model = ETWFERegression()
-    model.build_model(
-        panel["X"],
-        panel["y"],
-        panel["coords"],
-        conditioning="dummy",
-        **etwfe_fit_kwargs(panel),
-    )
+    model.build_mapping(*etwfe_inputs(panel, "dummy"))
 
     alpha = np.array([1.0, -2.0, 0.5, 3.0])
     beta_t = np.array([0.1, -0.4, 0.3, 0.0, -0.2])
@@ -1721,13 +1926,7 @@ def test_etwfe_regression_mu_includes_mundlak_and_covariate_terms():
     """Under mundlak with covariates, mu picks up g_u, g_t and X @ beta."""
     panel = etwfe_panel(n_covariates=2)
     model = ETWFERegression()
-    model.build_model(
-        panel["X"],
-        panel["y"],
-        panel["coords"],
-        conditioning="mundlak",
-        **etwfe_fit_kwargs(panel),
-    )
+    model.build_mapping(*etwfe_inputs(panel, "mundlak"))
 
     alpha = np.array([1.0, -2.0, 0.5, 3.0])
     beta_t = np.array([0.1, -0.4, 0.3, 0.0, -0.2])
@@ -1760,3 +1959,70 @@ def test_etwfe_regression_mu_includes_mundlak_and_covariate_terms():
         + panel["X"].values @ beta[0]
     )
     np.testing.assert_allclose(pinned["mu"].eval()[:, 0], expected, rtol=0, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Third-pass review: pinned prior-phase defaults, clone carriage, rebuild guard
+# ---------------------------------------------------------------------------
+
+
+def test_default_prior_sample_kwargs_are_pinned():
+    """The documented default (draws=500 + posterior seed) is load-bearing."""
+    model = cp.pymc_models.LinearRegression(sample_kwargs={"random_seed": 7})
+    assert model.prior_sample_kwargs == {"draws": 500, "random_seed": 7}
+    explicit = cp.pymc_models.LinearRegression(prior_sample_kwargs={"draws": 42})
+    assert explicit.prior_sample_kwargs == {"draws": 42}
+
+
+def test_clone_carries_prior_sample_kwargs():
+    """_clone() must forward prior_sample_kwargs, not silently re-default."""
+    model = cp.pymc_models.LinearRegression(
+        sample_kwargs={"draws": 9},
+        prior_sample_kwargs={"draws": 123, "random_seed": 5},
+    )
+    cloned = model._clone()
+    assert cloned.prior_sample_kwargs == {"draws": 123, "random_seed": 5}
+    assert cloned.sample_kwargs == {"draws": 9}
+
+
+def test_clone_carries_prior_sample_kwargs_on_overriding_backends():
+    """The BBETS/StateSpace _clone overrides forward the setting too."""
+    from causalpy.tests.test_timeseries_model_coverage import MockComponent
+
+    bbets = cp.pymc_models.BayesianBasisExpansionTimeSeries(
+        trend_component=MockComponent(),
+        seasonality_component=MockComponent(),
+        sample_kwargs={"draws": 9},
+        prior_sample_kwargs={"draws": 321, "random_seed": 6},
+    )
+    assert bbets._clone().prior_sample_kwargs == {"draws": 321, "random_seed": 6}
+
+    ss = cp.pymc_models.StateSpaceTimeSeries(
+        sample_kwargs={"draws": 9},
+        prior_sample_kwargs={"draws": 321, "random_seed": 6},
+    )
+    assert ss._clone().prior_sample_kwargs == {"draws": 321, "random_seed": 6}
+
+
+def test_rebuild_with_same_inputs_is_noop_and_changed_inputs_raise():
+    """build() is idempotent for identical inputs and loud about changes."""
+    rng = np.random.default_rng(0)
+    X = xr.DataArray(
+        rng.normal(size=(10, 2)),
+        dims=["obs_ind", "coeffs"],
+        coords={"obs_ind": np.arange(10), "coeffs": ["a", "b"]},
+    )
+    y = xr.DataArray(
+        rng.normal(size=(10, 1)),
+        dims=["obs_ind", "treated_units"],
+        coords={"obs_ind": np.arange(10), "treated_units": ["unit_0"]},
+    )
+    model = cp.pymc_models.LinearRegression()
+    model.build(X=X, y=y)
+    # Same inputs: idempotent no-op.
+    model.build(X=X, y=y)
+    assert model._built
+    # Same shape, different values: rejected instead of silently ignored.
+    changed = y * 1000.0
+    with pytest.raises(RuntimeError, match="already built with different inputs"):
+        model.build(X=X, y=changed)

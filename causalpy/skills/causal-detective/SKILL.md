@@ -27,7 +27,7 @@ Use this skill to stress-test a causal claim before trusting or communicating it
 ## CausalPy Checks
 
 | Alternative explanation | Useful check |
-|---|---|
+| --- | --- |
 | Effect existed before treatment | `cp.checks.PreTreatmentPlaceboCheck` |
 | Model detects fake effects in untreated periods | `cp.checks.PlaceboInTime` |
 | Result depends on one donor or observation | `cp.checks.LeaveOneOut` |
@@ -52,6 +52,6 @@ Return:
 
 ## References
 
-- [Counterfactual analysis](reference/counterfactual_analysis.md)
-- [Threat catalog](reference/threat_catalog.md)
-- [Falsification tests](reference/falsification_tests.md)
+- [Counterfactual analysis](references/counterfactual_analysis.md)
+- [Threat catalog](references/threat_catalog.md)
+- [Falsification tests](references/falsification_tests.md)
