@@ -28,7 +28,6 @@ from causalpy.pymc_forecast_models import (
     PyMCForecastModel,
     _import_pymc_forecast,
     _posterior_for_prediction,
-    _pymc_chain_count,
 )
 
 
@@ -119,15 +118,6 @@ def test_forecast_integration_version_skips(
     guard.assert_not_called()
 
 
-def test_chain_count_uses_one_cpu_when_the_count_is_unavailable(monkeypatch):
-    """An unavailable CPU count still resolves to PyMC's minimum of two chains."""
-    monkeypatch.setattr(
-        "causalpy.pymc_forecast_models.multiprocessing.cpu_count",
-        Mock(side_effect=NotImplementedError),
-    )
-    assert _pymc_chain_count() == 2
-
-
 def test_unset_num_samples_keeps_materialized_posterior():
     """None returns the stored posterior and does not thin it."""
     posterior = xr.Dataset(
@@ -145,19 +135,17 @@ def test_unset_num_samples_keeps_materialized_posterior():
 
 
 def test_non_dataset_posterior_group_is_converted():
-    """A posterior group that is not a Dataset is converted, not thinned."""
-    group = xr.DataArray(np.ones((2, 3)), dims=("chain", "draw"), name="beta")
+    """The PyMC DataTree posterior is converted without thinning."""
+    posterior = xr.Dataset({"beta": (("chain", "draw"), np.ones((2, 3)))})
 
     class _Forecaster:
-        idata = SimpleNamespace(posterior=group)
+        idata = xr.DataTree.from_dict({"posterior": posterior})
 
         def draw_posterior(self, num_samples, random_seed=None):
             raise AssertionError("materialized posterior must not be thinned")
 
     got = _posterior_for_prediction(_Forecaster(), None, None)
-    assert isinstance(got, xr.Dataset)
-    assert got.sizes["chain"] == 2
-    assert got.sizes["draw"] == 3
+    xr.testing.assert_identical(got, posterior)
 
 
 def test_unset_num_samples_draws_from_variational_approximation():

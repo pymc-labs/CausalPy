@@ -33,7 +33,7 @@ from causalpy.experiments.model_adapter import (
     PyMCForecastAdapter,
     make_model_adapter,
 )
-from causalpy.pymc_forecast_models import PyMCForecastModel, _pymc_chain_count
+from causalpy.pymc_forecast_models import PyMCForecastModel
 
 pymc_forecast = pytest.importorskip("pymc_forecast", minversion="0.4")
 if not SpecifierSet(">=0.4,<0.5").contains(
@@ -809,21 +809,40 @@ def test_default_forecaster_is_hmc(forecast_result):
     assert isinstance(forecast_result.model.forecaster, pymc_forecast.HMCForecaster)
 
 
-def test_default_hmc_matches_pymc_chain_count_and_does_not_thin():
-    """Omitted HMC configuration uses PyMC's chain count and stores no thin."""
-    from pymc.sampling.parallel import _cpu_count
+def test_default_hmc_resolves_chains_from_cores_and_predicts_with_every_draw(
+    its_data, monkeypatch
+):
+    """PyMC resolves chains at fit time and both predictions use the full posterior."""
+    sample = pm.sample
+    seen = {}
 
-    expected = max(2, min(4, _cpu_count()))
-    assert _pymc_chain_count() == expected
-    model = PyMCForecastModel(linear_model)
-    assert isinstance(model.forecaster, pymc_forecast.HMCForecaster)
-    assert model.num_samples is None
-    assert model.forecaster_kwargs == {"chains": expected}
-    assert model.forecaster._chains == expected
-    cloned = model._clone()
-    assert cloned.num_samples is None
-    assert cloned.forecaster_kwargs == {"chains": expected}
-    assert cloned.forecaster._chains == expected
+    def record_sample_arguments(**kwargs):
+        seen.update(kwargs)
+        return sample(**kwargs)
+
+    monkeypatch.setattr(pm, "sample", record_sample_arguments)
+    model = PyMCForecastModel(
+        linear_model,
+        forecaster_kwargs={"draws": 10, "tune": 10, "sample_kwargs": {"cores": 1}},
+        random_seed=42,
+    )._clone()
+    data, treatment_time = its_data
+    experiment = cp.InterruptedTimeSeries(
+        data, treatment_time, formula="y ~ 1 + t", model=model
+    ).fit()
+
+    assert seen["chains"] is None
+    assert seen["cores"] == 1
+    posterior = model.fit_idata.posterior.to_dataset()
+    assert posterior.sizes["chain"] == 2
+    assert posterior.sizes["draw"] == 10
+    xr.testing.assert_identical(model.idata.posterior.to_dataset(), posterior)
+    for predictions in (
+        experiment.result.predictions_pre,
+        experiment.result.predictions_post,
+    ):
+        xr.testing.assert_identical(predictions.chain, posterior.chain)
+        xr.testing.assert_identical(predictions.draw, posterior.draw)
 
 
 def test_caller_supplied_chains_are_kept():
@@ -833,6 +852,18 @@ def test_caller_supplied_chains_are_kept():
     )
     assert model.forecaster._chains == 1
     assert model.forecaster_kwargs["chains"] == 1
+
+
+def test_custom_hmc_forecaster_keeps_its_constructor_defaults():
+    """A custom class can configure HMC without exposing a chains argument."""
+
+    class CustomHMCForecaster(pymc_forecast.HMCForecaster):
+        def __init__(self, model_fn, *, random_seed=None):
+            super().__init__(model_fn, chains=1, random_seed=random_seed)
+
+    model = PyMCForecastModel(linear_model, forecaster=CustomHMCForecaster)
+    assert model.forecaster._chains == 1
+    assert model._clone().forecaster._chains == 1
 
 
 def test_non_hmc_forecaster_does_not_receive_chains():

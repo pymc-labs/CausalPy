@@ -58,7 +58,6 @@ sample stats) is exposed as :attr:`PyMCForecastModel.fit_idata`.
 
 from __future__ import annotations
 
-import multiprocessing
 from contextlib import nullcontext
 from importlib import metadata
 from typing import Any
@@ -113,20 +112,6 @@ def _import_pymc_forecast():
 _APPROXIMATION_DRAWS = 500
 
 
-def _pymc_chain_count() -> int:
-    """Chains ``pm.sample`` uses when ``chains`` and ``cores`` are omitted.
-
-    Mirrors ``pymc.sample``: ``cores = min(4, cpu_count // 2)`` and
-    ``chains = max(2, cores)``. ``cpu_count // 2`` is PyMC's own CPU guess,
-    not ``os.cpu_count()``.
-    """
-    try:
-        cpus = multiprocessing.cpu_count() // 2
-    except NotImplementedError:
-        cpus = 1
-    return max(2, min(4, cpus))
-
-
 def _posterior_for_prediction(
     forecaster: Any,
     num_samples: int | None,
@@ -136,8 +121,8 @@ def _posterior_for_prediction(
 
     An explicit ``num_samples`` thins a materialized posterior, or draws that
     many samples from a variational approximation. ``None`` keeps a
-    materialized posterior whole. A variational fit has no finite posterior,
-    so ``None`` draws ``_APPROXIMATION_DRAWS`` from the approximation.
+    materialized posterior whole. For an on-demand approximation (ADVI),
+    ``None`` draws ``_APPROXIMATION_DRAWS`` from the approximation.
     """
     if num_samples is not None:
         return forecaster.draw_posterior(num_samples, random_seed=random_seed)
@@ -169,21 +154,19 @@ class PyMCForecastModel:
         Extra keyword arguments for the forecaster constructor (e.g.
         ``{"draws": 500}`` for MCMC, ``{"num_steps": 20_000}`` for ADVI, or
         ``{"progressbar": True}`` — accepted uniformly by every forecaster).
-        Omitted ``chains`` on the default HMC forecaster is set to the chain
-        count :func:`pymc.sample` resolves when ``chains`` and ``cores`` are
-        omitted. A caller-supplied ``chains`` is kept. Other forecasters do
-        not receive ``chains``. The forecaster is constructed immediately
-        (unfitted), so invalid options fail at construction rather than at
-        experiment time.
+        With :class:`pymc_forecast.HMCForecaster`, :func:`pymc.sample`
+        resolves omitted ``chains``, including when ``sample_kwargs`` sets
+        ``cores``. Custom forecaster classes use their own defaults.
+        The forecaster is constructed immediately (unfitted), so invalid
+        options fail at construction rather than at experiment time.
     num_samples : int, optional
         Posterior draws stored for prediction. ``None`` (the default) keeps a
-        materialized posterior whole, so an HMC fit is not thinned. A
-        variational fit has no finite posterior, so ``None`` draws 500 samples
-        from the approximation. An integer thins a materialized posterior, or
-        draws that many approximation samples, and is shared by every
-        predictive call.
+        materialized HMC or Pathfinder posterior whole. For ADVI, ``None``
+        draws 500 samples from the approximation. An integer subsamples a
+        materialized posterior or draws that many ADVI samples. Every
+        predictive call uses the same posterior.
     random_seed : int, optional
-        Seed passed to fitting, an explicit posterior subsample, and every
+        Seed passed to fitting, posterior resampling when needed, and every
         predictive call.
 
     Examples
@@ -240,12 +223,8 @@ class PyMCForecastModel:
             )
         self.forecaster_cls = forecaster
         self.forecaster_kwargs = dict(forecaster_kwargs or {})
-        if (
-            isinstance(self.forecaster_cls, type)
-            and issubclass(self.forecaster_cls, self._pf.HMCForecaster)
-            and "chains" not in self.forecaster_kwargs
-        ):
-            self.forecaster_kwargs["chains"] = _pymc_chain_count()
+        if self.forecaster_cls is self._pf.HMCForecaster:
+            self.forecaster_kwargs.setdefault("chains", None)
         self.num_samples = num_samples
         self.random_seed = random_seed
         # deferred-fit construction (pymc-forecast >= 0.2): hold a real
