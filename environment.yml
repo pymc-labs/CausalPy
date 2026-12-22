@@ -46,6 +46,8 @@ dependencies:
   - seaborn>=0.11.2
   - statsmodels
   - twine
+  - ty==1.5.0
+  - vulture==2.16
   - xarray>=v2022.11.0
   - pip
   - pip:
