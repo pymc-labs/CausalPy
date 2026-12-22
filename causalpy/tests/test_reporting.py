@@ -2052,6 +2052,23 @@ def test_effect_summary_ols_one_point_window_reports_point_only():
     )
 
 
+def test_effect_summary_ols_unavailable_interval_for_two_time_points():
+    """A rounded t quantile does not make a two-point window a singleton."""
+    experiment = _ols_its(
+        np.concatenate([np.full(8, 20.0), [24.0, 26.0]]), treatment_time=8
+    )
+
+    summary = experiment.effect_summary(alpha=1e-20)
+    average = summary.table.loc["average"]
+
+    assert average["mean"] == pytest.approx(5.0)
+    assert np.isfinite(average["p_value"])
+    assert not np.isfinite(average[["ci_lower", "ci_upper"]]).any()
+    assert "The cross-time confidence interval could not be computed." in summary.text
+    assert "single time point" not in summary.text
+    assert "includes zero" not in summary.text
+
+
 def test_ols_prose_keeps_cumulative_interval_without_observed_totals():
     """Omitting observed totals still prints a defined cumulative interval."""
     from causalpy.reporting import (

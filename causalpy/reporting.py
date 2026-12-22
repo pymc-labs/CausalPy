@@ -1601,12 +1601,13 @@ def _generate_prose_detailed_ols(
 
     # Paragraph 3: Statistical summary
     significance_parts = []
-    if not avg_interval_defined:
-        # A one-point window has no cross-time dispersion, so the t-interval
-        # and its p-value are unavailable. Do not treat non-finite bounds as
-        # an interval that includes zero.
+    if len(window_coords) == 1:
         significance_parts.append(
             "The cross-time interval is undefined for a single time point."
+        )
+    elif not avg_interval_defined:
+        significance_parts.append(
+            "The cross-time confidence interval could not be computed."
         )
     elif (avg_lower > 0) or (avg_upper < 0):
         significance_parts.append(
