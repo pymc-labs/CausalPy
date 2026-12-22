@@ -699,8 +699,10 @@ def test_to_inference_data_renames_series_dimension():
 
 @pytest.mark.integration
 def test_fit_idata_exposes_full_fit_result(forecast_result):
-    """fit_idata is the full NUTS result; idata the thinned draw-coherent
-    posterior used for prediction."""
+    """fit_idata is the full NUTS result; idata is the prediction posterior.
+
+    This fixture sets num_samples, so idata is the thinned subset.
+    """
     model = forecast_result.model
     full = model.fit_idata
     assert isinstance(full, xr.DataTree)
@@ -807,11 +809,71 @@ def test_default_forecaster_is_hmc(forecast_result):
     assert isinstance(forecast_result.model.forecaster, pymc_forecast.HMCForecaster)
 
 
-def test_default_forecaster_configuration_is_empty():
-    """An omitted forecaster configuration constructs a usable HMC backend."""
-    model = PyMCForecastModel(linear_model)
-    assert isinstance(model.forecaster, pymc_forecast.HMCForecaster)
-    assert model.forecaster_kwargs == {}
+def test_default_hmc_resolves_chains_from_cores_and_predicts_with_every_draw(
+    its_data, monkeypatch
+):
+    """PyMC resolves chains at fit time and both predictions use the full posterior."""
+    sample = pm.sample
+    seen = {}
+
+    def record_sample_arguments(**kwargs):
+        seen.update(kwargs)
+        return sample(**kwargs)
+
+    monkeypatch.setattr(pm, "sample", record_sample_arguments)
+    model = PyMCForecastModel(
+        linear_model,
+        forecaster_kwargs={"draws": 10, "tune": 10, "sample_kwargs": {"cores": 1}},
+        random_seed=42,
+    )._clone()
+    data, treatment_time = its_data
+    experiment = cp.InterruptedTimeSeries(
+        data, treatment_time, formula="y ~ 1 + t", model=model
+    ).fit()
+
+    assert seen["chains"] is None
+    assert seen["cores"] == 1
+    posterior = model.fit_idata.posterior.to_dataset()
+    assert posterior.sizes["chain"] == 2
+    assert posterior.sizes["draw"] == 10
+    xr.testing.assert_identical(model.idata.posterior.to_dataset(), posterior)
+    for predictions in (
+        experiment.result.predictions_pre,
+        experiment.result.predictions_post,
+    ):
+        xr.testing.assert_identical(predictions.chain, posterior.chain)
+        xr.testing.assert_identical(predictions.draw, posterior.draw)
+
+
+def test_caller_supplied_chains_are_kept():
+    """An explicit chain count is not replaced by the resolved default."""
+    model = PyMCForecastModel(
+        linear_model, forecaster_kwargs={"chains": 1, "draws": 10}
+    )
+    assert model.forecaster._chains == 1
+    assert model.forecaster_kwargs["chains"] == 1
+
+
+def test_custom_hmc_forecaster_keeps_its_constructor_defaults():
+    """A custom class can configure HMC without exposing a chains argument."""
+
+    class CustomHMCForecaster(pymc_forecast.HMCForecaster):
+        def __init__(self, model_fn, *, random_seed=None):
+            super().__init__(model_fn, chains=1, random_seed=random_seed)
+
+    model = PyMCForecastModel(linear_model, forecaster=CustomHMCForecaster)
+    assert model.forecaster._chains == 1
+    assert model._clone().forecaster._chains == 1
+
+
+def test_non_hmc_forecaster_does_not_receive_chains():
+    """ADVI has no chain count; do not pass the HMC override to it."""
+    model = PyMCForecastModel(
+        linear_model,
+        forecaster=pymc_forecast.Forecaster,
+        forecaster_kwargs={"num_steps": 10},
+    )
+    assert "chains" not in model.forecaster_kwargs
 
 
 @pytest.mark.integration
