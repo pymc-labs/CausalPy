@@ -23,4 +23,4 @@ Executes placebo-in-time sensitivity analysis using the core `PlaceboInTime` che
 
 ## References
 
-*   [Placebo-in-time Implementation](reference/placebo_in_time.md): Core API reference, usage examples, and hierarchical status-quo modeling.
+*   [Placebo-in-time Implementation](references/placebo_in_time.md): Core API reference, usage examples, and hierarchical status-quo modeling.

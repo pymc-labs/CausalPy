@@ -687,19 +687,28 @@ class TestPlaceboInSpaceEdgeCases:
 
 
 def _run_placebo_in_space(
-    fit=True, treated=("actual",), config_treated=None, failing=(), check=None
+    fit=True,
+    treated=("actual",),
+    config_treated=None,
+    failing=(),
+    check=None,
+    controls=None,
+    config_controls=None,
 ):
     """Run the check on the bundled synthetic-control data.
 
-    The experiment fits ``treated`` against controls a, b and c.
-    ``config_treated`` is the treated list the config names, which can differ
-    from the units the experiment fitted; it defaults to ``treated``.  The
-    placebo fits for the units in ``failing`` raise.
+    The experiment fits ``treated`` against ``controls`` (default a, b and c).
+    ``config_treated`` and ``config_controls`` are the lists the config names,
+    which can differ from the units the experiment fitted. The placebo fits
+    for the units in ``failing`` raise.
     """
     if config_treated is None:
         config_treated = treated
+    if controls is None:
+        controls = ["a", "b", "c"]
+    if config_controls is None:
+        config_controls = controls
     df = cp.load_data("sc")
-    controls = ["a", "b", "c"]
     sc = SyntheticControl(
         df,
         treatment_time=70,
@@ -714,7 +723,7 @@ def _run_placebo_in_space(
     ctx.experiment_config = {
         "method": SyntheticControl,
         "treatment_time": 70,
-        "control_units": controls,
+        "control_units": config_controls,
         "treated_units": list(config_treated),
         "model": cp.create_causalpy_compatible_class(LinearRegression()),
     }
@@ -895,8 +904,17 @@ class TestPlaceboInSpaceMspeRatio:
         assert set(result.metadata["baseline_mspe"]) == {"actual"}
 
     def test_run_skips_a_treated_unit_listed_as_control(self):
-        """A unit listed as both control and treated is not its own placebo."""
-        result = _run_placebo_in_space(treated=("a",))
+        """A unit listed as both control and treated is not its own placebo.
+
+        The experiment itself cannot be constructed with that overlap. The
+        check still skips it when the config names a fitted treated unit as a
+        donor.
+        """
+        result = _run_placebo_in_space(
+            treated=("a",),
+            controls=["b", "c"],
+            config_controls=["a", "b", "c"],
+        )
 
         assert list(result.table["placebo_treated"]) == ["b", "c"]
         assert set(result.metadata["baseline_mspe"]) == {"a"}
@@ -921,7 +939,13 @@ class TestPlaceboInSpaceMspeRatio:
 
     def test_plot_accepts_a_treated_unit_listed_as_control(self):
         """The unit appears once, as treated, so the plot does not see it twice."""
-        fig = PlaceboInSpace.plot_mspe_ratio(_run_placebo_in_space(treated=("a",)))
+        fig = PlaceboInSpace.plot_mspe_ratio(
+            _run_placebo_in_space(
+                treated=("a",),
+                controls=["b", "c"],
+                config_controls=["a", "b", "c"],
+            )
+        )
 
         assert sorted(_tick_labels(fig)) == ["a", "b", "c"]
         plt.close(fig)
