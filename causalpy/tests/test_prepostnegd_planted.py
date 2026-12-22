@@ -193,8 +193,13 @@ def test_prepostnegd_plot_uses_named_columns(mock_pymc_sample):
     _plot_both_groups(experiment, frame, "baseline", "outcome", "arm")
 
 
-def test_prepostnegd_plot_default_column_names(mock_pymc_sample):
-    """The anova1 names pre/post/group still scatter on both plot panels."""
+@pytest.mark.parametrize(
+    ("outcome", "outcome_scale"), [("post", 1), ('Q("post")', 1), ("I(2 * post)", 2)]
+)
+def test_prepostnegd_plot_default_column_names(
+    mock_pymc_sample, outcome, outcome_scale
+):
+    """Both plots draw the observed outcomes on the formula's response scale."""
     del mock_pymc_sample
     frame = pd.DataFrame(
         {
@@ -205,9 +210,10 @@ def test_prepostnegd_plot_default_column_names(mock_pymc_sample):
     )
     experiment = cp.PrePostNEGD(
         frame,
-        formula="post ~ 1 + C(group) + pre",
+        formula=f"{outcome} ~ 1 + C(group) + pre",
         group_variable_name="group",
         pretreatment_variable_name="pre",
         model=_ClosedFormCoefficientModel(),
     ).fit()
-    _plot_both_groups(experiment, frame, "pre", "post", "group")
+    expected = frame.assign(post=frame["post"] * outcome_scale)
+    _plot_both_groups(experiment, expected, "pre", "post", "group")

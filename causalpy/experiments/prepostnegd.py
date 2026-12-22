@@ -482,10 +482,10 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
             2, 1, figsize=figsize, gridspec_kw={"height_ratios": [3, 1]}
         )
 
-        # Plot raw data
+        # Plot observations on the response scale of the prediction curves.
         sns.scatterplot(
             x=self.pretreatment_variable_name,
-            y=self.outcome_variable_name,
+            y=self.design["y"].isel(treated_units=0).to_numpy(),
             hue=self.group_variable_name,
             alpha=0.5,
             data=self.data,
@@ -552,10 +552,10 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
         """
         fig, ax = plt.subplots(figsize=figsize)
 
-        # Plot raw data
+        # Plot observations on the response scale of the prediction curves.
         sns.scatterplot(
             x=self.pretreatment_variable_name,
-            y=self.outcome_variable_name,
+            y=self.design["y"].isel(treated_units=0).to_numpy(),
             hue=self.group_variable_name,
             alpha=0.5,
             data=self.data,
