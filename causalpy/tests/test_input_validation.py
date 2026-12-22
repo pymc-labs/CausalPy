@@ -65,16 +65,6 @@ def test_did_validation_post_treatment_formula():
             model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
         )
 
-    # Test 2: Missing post_treatment variable in formula (duplicate test)
-    with pytest.raises(FormulaException):
-        _ = cp.DifferenceInDifferences(
-            df,
-            formula="y ~ 1 + group*post_SOMETHING",
-            time_variable_name="t",
-            group_variable_name="group",
-            model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
-        )
-
     # Test 3: Custom post_treatment_variable_name but formula uses different name
     with pytest.raises(FormulaException):
         _ = cp.DifferenceInDifferences(
@@ -422,6 +412,182 @@ def test_did_validation_group_dummy_coded():
         )
 
 
+def _planted_did_frame(post_by_period: dict[bool, object]) -> pd.DataFrame:
+    """Two groups, years 2018-2022, treatment from 2020, planted interaction 5."""
+    rows = []
+    for group in (0, 1):
+        for year in range(2018, 2023):
+            is_post = year >= 2020
+            rows.append(
+                {
+                    "unit": f"g{group}",
+                    "group": group,
+                    "year": year,
+                    "post_treatment": post_by_period[is_post],
+                    "y": 10
+                    + 0.5 * (year - 2018)
+                    + 2 * group
+                    + 5 * group * int(is_post),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _fit_planted_did(frame: pd.DataFrame, formula: str) -> cp.DifferenceInDifferences:
+    return cp.DifferenceInDifferences(
+        frame,
+        formula=formula,
+        time_variable_name="year",
+        group_variable_name="group",
+        model=LinearRegression(fit_intercept=False),
+    ).fit()
+
+
+def test_did_string_post_labels_raise_before_predict():
+    """``pre``/``post`` labels raise DataException naming the column and levels."""
+    frame = _planted_did_frame({False: "pre", True: "post"})
+    frame = frame.rename(columns={"post_treatment": "period"})
+    with pytest.raises(DataException, match="period") as exc_info:
+        cp.DifferenceInDifferences(
+            frame,
+            formula="y ~ 1 + group * C(period)",
+            time_variable_name="year",
+            group_variable_name="group",
+            post_treatment_variable_name="period",
+            model=LinearRegression(fit_intercept=False),
+        )
+    message = str(exc_info.value)
+    assert "'pre'" in message
+    assert "'post'" in message
+
+
+def test_did_nonboolean_post_codes_raise_before_predict():
+    """Numeric codes other than 0/1 are rejected before a counterfactual is stored."""
+    frame = _planted_did_frame({False: 1, True: 2})
+    with pytest.raises(DataException, match="post_treatment") as exc_info:
+        cp.DifferenceInDifferences(
+            frame,
+            formula="y ~ 1 + group * C(post_treatment)",
+            time_variable_name="year",
+            group_variable_name="group",
+            model=LinearRegression(fit_intercept=False),
+        )
+    message = str(exc_info.value)
+    assert "'1'" in message
+    assert "'2'" in message
+
+
+@pytest.mark.parametrize(
+    "post_by_period", [{False: 0, True: 1}, {False: False, True: True}]
+)
+def test_did_dummy_post_coding_keeps_interaction(post_by_period):
+    """Boolean and 0/1 post columns fit and report the planted interaction."""
+    result = _fit_planted_did(
+        _planted_did_frame(post_by_period),
+        "y ~ 1 + group * post_treatment",
+    )
+    impact = float(np.asarray(result.result.causal_impact).reshape(-1)[0])
+    np.testing.assert_allclose(impact, 5.0, atol=1e-8)
+    counterfactual_years = result.result.scenario_counterfactual.inputs["year"].tolist()
+    assert counterfactual_years == [2020, 2021, 2022]
+
+
+def test_did_multipost_plot_omits_arrow_and_keeps_interaction():
+    """A multi-period plot must not label a non-interaction gap as the causal impact."""
+    result = _fit_planted_did(
+        _planted_did_frame({False: 0, True: 1}),
+        "y ~ 1 + year + group * post_treatment",
+    )
+    impact = float(np.asarray(result.result.causal_impact).reshape(-1)[0])
+    np.testing.assert_allclose(impact, 5.0, atol=1e-2)
+    summary = result.effect_summary()
+    assert impact == pytest.approx(float(summary.table.loc["treatment_effect", "mean"]))
+    fig, ax = result.plot(show=False)
+    try:
+        assert not any("causal" in text.get_text() for text in ax.texts)
+    finally:
+        plt.close(fig)
+
+
+def _arrow_y_endpoints(ax: plt.Axes) -> tuple[float, float]:
+    arrows = [text for text in ax.texts if text.arrow_patch is not None]
+    assert len(arrows) == 1
+    start, end = arrows[0].xy[1], arrows[0].xyann[1]
+    return float(start), float(end)
+
+
+@pytest.mark.parametrize(
+    ("years", "post_year"),
+    [((2018, 2019, 2020), 2020), ((2019, 2020), 2019)],
+)
+def test_did_single_post_arrow_matches_interaction_at_that_time(years, post_year):
+    """One post period draws the arrow at that time, not at obs_ind=1."""
+    rows = []
+    for group in (0, 1):
+        for year in years:
+            is_post = year == post_year
+            rows.append(
+                {
+                    "unit": f"g{group}",
+                    "group": group,
+                    "year": year,
+                    "post_treatment": int(is_post),
+                    "y": 10
+                    + 0.5 * (year - 2018)
+                    + 2 * group
+                    + 5 * group * int(is_post),
+                }
+            )
+    result = _fit_planted_did(
+        pd.DataFrame(rows),
+        "y ~ 1 + year + group * post_treatment",
+    )
+    impact = float(np.asarray(result.result.causal_impact).reshape(-1)[0])
+    np.testing.assert_allclose(impact, 5.0, atol=1e-2)
+    treated = result.result.scenario_treated
+    times = treated.inputs["year"].to_numpy()
+    predictions = np.squeeze(np.asarray(treated.prediction))
+    post_prediction = float(predictions[int(np.flatnonzero(times == post_year)[0])])
+    second_time_prediction = float(predictions[1])
+    fig, ax = result.plot(show=False)
+    try:
+        assert any(text.get_text() == "causal\nimpact" for text in ax.texts)
+        start, end = _arrow_y_endpoints(ax)
+        assert abs(start - end) == pytest.approx(abs(impact))
+        assert post_prediction in (pytest.approx(start), pytest.approx(end))
+        assert second_time_prediction != pytest.approx(start)
+        assert second_time_prediction != pytest.approx(end)
+    finally:
+        plt.close(fig)
+
+
+def test_did_two_by_two_plot_keeps_causal_impact_arrow():
+    """The classic 2x2 plot still draws the labeled causal-impact arrow."""
+    frame = pd.DataFrame(
+        {
+            "unit": ["c", "c", "t", "t"],
+            "group": [0, 0, 1, 1],
+            "t": [0, 1, 0, 1],
+            "post_treatment": [0, 1, 0, 1],
+            "y": [1.0, 3.0, 2.0, 8.0],
+        }
+    )
+    result = cp.DifferenceInDifferences(
+        frame,
+        formula="y ~ 1 + group * post_treatment",
+        time_variable_name="t",
+        group_variable_name="group",
+        model=LinearRegression(fit_intercept=False),
+    ).fit()
+    impact = float(np.asarray(result.result.causal_impact).reshape(-1)[0])
+    np.testing.assert_allclose(impact, 4.0, atol=1e-8)
+    fig, ax = result.plot(show=False)
+    try:
+        assert any(text.get_text() == "causal\nimpact" for text in ax.texts)
+    finally:
+        plt.close(fig)
+
+
 # Synthetic Control
 
 
@@ -459,6 +625,112 @@ def test_sc_ols_multiple_treated_units_error(sc_data):
             treated_units=["actual", "f"],
             model=cp.skl_models.WeightedProportion(),
         )
+
+
+def _donor_panel() -> pd.DataFrame:
+    """Small sorted panel whose treated series jumps after time 10."""
+    rng = np.random.default_rng(0)
+    treated = rng.normal(size=20)
+    treated[10:] += 4
+    return pd.DataFrame(
+        {
+            "treated": treated,
+            "a": rng.normal(size=20),
+            "b": rng.normal(size=20),
+            "c": rng.normal(size=20),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "experiment",
+    [cp.SyntheticControl, cp.SyntheticDifferenceInDifferences],
+)
+def test_synthetic_experiments_reject_treated_unit_in_donor_list(experiment):
+    """A treated unit in the donor list is rejected before any weight is fit."""
+    with pytest.raises(
+        ValueError,
+        match=r"control_units and treated_units overlap: treated\.",
+    ):
+        experiment(
+            _donor_panel(),
+            10,
+            control_units=["treated", "a", "b"],
+            treated_units=["treated"],
+            model=LinearRegression(fit_intercept=False),
+        )
+
+
+@pytest.mark.parametrize(
+    "experiment",
+    [cp.SyntheticControl, cp.SyntheticDifferenceInDifferences],
+)
+def test_synthetic_experiments_reject_non_monotonic_index(experiment):
+    """A unique unsorted time index is a data error, not something to sort."""
+    frame = _donor_panel().loc[
+        list(range(10)) + [15, 10, 11, 12, 13, 14, 16, 17, 18, 19]
+    ]
+    assert frame.index.is_unique
+    assert not frame.index.is_monotonic_increasing
+    with pytest.raises(ValueError, match="unique and monotonically increasing"):
+        experiment(
+            frame,
+            10,
+            control_units=["a", "b", "c"],
+            treated_units=["treated"],
+            model=LinearRegression(fit_intercept=False),
+        )
+
+
+@pytest.mark.parametrize(
+    "experiment",
+    [cp.SyntheticControl, cp.SyntheticDifferenceInDifferences],
+)
+def test_synthetic_experiments_reject_duplicate_index(experiment):
+    """Duplicate times are not a sorted index even when values do not decrease."""
+    frame = _donor_panel()
+    frame.index = list(range(19)) + [18]
+    assert not frame.index.is_unique
+    with pytest.raises(ValueError, match="unique and monotonically increasing"):
+        experiment(
+            frame,
+            10,
+            control_units=["a", "b", "c"],
+            treated_units=["treated"],
+            model=LinearRegression(fit_intercept=False),
+        )
+
+
+def test_synthetic_control_fits_disjoint_sorted_donors():
+    """Disjoint donors on a sorted index still fit."""
+    result = cp.SyntheticControl(
+        _donor_panel(),
+        10,
+        control_units=["a", "b", "c"],
+        treated_units=["treated"],
+        model=LinearRegression(fit_intercept=False),
+    ).fit()
+    assert result.result.impact_post.sizes["obs_ind"] == 10
+
+
+def test_synthetic_did_fits_disjoint_sorted_donors():
+    """Disjoint donors on a sorted index still fit synthetic DiD."""
+    result = cp.SyntheticDifferenceInDifferences(
+        _donor_panel(),
+        10,
+        control_units=["a", "b", "c"],
+        treated_units=["treated"],
+        model=cp.pymc_models.SyntheticDifferenceInDifferencesWeightFitter(
+            sample_kwargs={
+                "tune": 10,
+                "draws": 10,
+                "chains": 1,
+                "cores": 1,
+                "progressbar": False,
+            }
+        ),
+    ).fit()
+    assert result.result.impact_post.sizes["obs_ind"] == 10
 
 
 def test_sc_brexit_input_error():
@@ -862,6 +1134,20 @@ def setup_regression_discontinuity_data(threshold=0.5):
     return pd.DataFrame({"x": x, "treated": treated, "y": y})
 
 
+def test_rd_negative_epsilon_raises():
+    """epsilon=-1 raises ValueError, the same failure RegressionKink already has."""
+    threshold = 0.5
+    df = setup_regression_discontinuity_data(threshold)
+    with pytest.raises(ValueError, match="Epsilon must be greater than zero"):
+        cp.RegressionDiscontinuity(
+            df,
+            formula="y ~ 1 + x + treated",
+            model=LinearRegression(),
+            treatment_threshold=threshold,
+            epsilon=-1,
+        )
+
+
 def test_regression_discontinuity_int_treatment():
     """Test that RegressionDiscontinuity works with integer treatment variables."""
     threshold = 0.5
@@ -897,6 +1183,55 @@ def test_regression_discontinuity_bool_treatment():
 
     # Check that the treatment variable is still bool
     assert pd.api.types.is_bool_dtype(result.data["treated"])
+
+
+@pytest.mark.parametrize("treated_dtype", ["float64", "float32", "Float64"])
+def test_regression_discontinuity_float_treatment(treated_dtype):
+    """A float 0/1 indicator is coerced to bool and fitted as that indicator."""
+    x = np.linspace(-1, 1, 40)
+    y = 1.0 + 2.0 * x + 5.0 * (x >= 0)
+    df = pd.DataFrame(
+        {
+            "x": x,
+            "y": y,
+            "treated": pd.Series((x >= 0).astype(float), dtype=treated_dtype),
+        }
+    )
+    original = df.copy(deep=True)
+
+    result = cp.RegressionDiscontinuity(
+        df,
+        formula="y ~ 1 + x + treated",
+        model=LinearRegression(),
+        treatment_threshold=0,
+    )
+
+    assert pd.api.types.is_bool_dtype(result.data["treated"])
+    pd.testing.assert_frame_equal(df, original)
+    fitted = result.fit()
+    # The epsilon window adds 2 * slope * epsilon to the planted jump of 5.
+    assert float(fitted.result.discontinuity_at_threshold.mean()) == pytest.approx(
+        5.004
+    )
+
+
+def test_regression_discontinuity_rejects_non_indicator_float():
+    """A float column that is not 0/1 is rejected, not coerced to bool."""
+    df = pd.DataFrame(
+        {
+            "x": [0.0, 1.0, 2.0, 3.0],
+            "treated": [0.0, 0.5, 1.0, 1.0],
+            "y": [1.0, 1.0, 2.0, 2.0],
+        }
+    )
+
+    with pytest.raises(DataException):
+        cp.RegressionDiscontinuity(
+            df,
+            formula="y ~ 1 + x + treated",
+            model=LinearRegression(),
+            treatment_threshold=0.5,
+        )
 
 
 def test_rd_donut_hole_zero_same_as_default():

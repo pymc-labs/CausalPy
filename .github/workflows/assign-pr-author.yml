@@ -1,0 +1,142 @@
+name: Assign maintainers to issues their pull requests close
+
+on:
+  # zizmor: ignore[dangerous-triggers]
+  # pull_request_target is required so this workflow can assign issues for
+  # pull requests from forks. Safe here: actions/checkout is not given a ref,
+  # so this event checks out the default branch. We never check out or execute
+  # pull request contents. Body and commit messages are written to files by
+  # actions/github-script and passed to the helpers as file paths.
+  pull_request_target:
+    types: [opened, edited, reopened]
+
+permissions: {}
+
+concurrency:
+  group: assign-pr-author-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  assign:
+    name: Assign a maintainer author to closing issues
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      !contains(github.actor, '[bot]') &&
+      !contains(github.actor, 'dependabot') &&
+      !contains(github.actor, 'renovate')
+    permissions:
+      # Read the default branch so the job can run the tested helpers.
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Assign the author to unassigned closing issues
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const {execFileSync} = require('child_process');
+
+            const scripts = path.join(process.env.GITHUB_WORKSPACE, 'scripts');
+            const pullRequest = context.payload.pull_request;
+
+            function statusOf(error) {
+              if (error && typeof error.status === 'number') return error.status;
+              if (error && error.response && typeof error.response.status === 'number') {
+                return error.response.status;
+              }
+              return undefined;
+            }
+
+            function writeTemp(name, contents) {
+              const file = path.join(process.env.RUNNER_TEMP, name);
+              fs.writeFileSync(file, contents);
+              return file;
+            }
+
+            function runHelper(script, args, extraEnv = {}) {
+              return execFileSync('python3', [path.join(scripts, script), ...args], {
+                encoding: 'utf8',
+                env: {PATH: process.env.PATH, ...extraEnv},
+              });
+            }
+
+            // Only maintainers are assigned. Read the role first so nothing
+            // else is fetched for anyone else.
+            const pull = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pullRequest.number,
+            });
+            const association = pull.data.author_association || '';
+            const author = pull.data.user && pull.data.user.login ? pull.data.user.login : '';
+            core.info(`Pull request API author_association: ${association}`);
+
+            const bodyFile = writeTemp('pr-body.txt', pullRequest.body || '');
+            const titleFile = writeTemp('pr-title.txt', pullRequest.title || '');
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pullRequest.number,
+              per_page: 100,
+            });
+            const commitsFile = writeTemp('pr-commits.json', JSON.stringify(commits));
+            const closing = JSON.parse(
+              runHelper('first_pr_assignment.py', [
+                'closing-issues',
+                '--body-file', bodyFile,
+                '--title-file', titleFile,
+                '--commits-file', commitsFile,
+                '--owner', context.repo.owner,
+                '--repo', context.repo.repo,
+              ]),
+            );
+            core.info(`Closing issue numbers: ${closing.length ? closing.join(', ') : '(none)'}`);
+
+            const loaded = [];
+            for (const number of closing) {
+              try {
+                const response = await github.rest.issues.get({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: number,
+                });
+                loaded.push(response.data);
+              } catch (error) {
+                const status = statusOf(error);
+                if (status === 404 || status === 410) {
+                  core.info(`Closing reference #${number} is missing or deleted (HTTP ${status})`);
+                  continue;
+                }
+                throw error;
+              }
+            }
+
+            const issuesFile = writeTemp('loaded-issues.json', JSON.stringify(loaded));
+            const toAssign = JSON.parse(
+              runHelper('issue_claims.py', ['issues-to-assign', '--issues-file', issuesFile], {
+                PR_AUTHOR: author,
+                PR_ACTOR: context.actor,
+                PR_ASSOCIATION: association,
+              }),
+            );
+            if (!toAssign.length) {
+              core.info('Nothing to assign: the author is not a maintainer, or every closing issue already has an assignee.');
+              return;
+            }
+            for (const number of toAssign) {
+              await github.rest.issues.addAssignees({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: number,
+                assignees: [author],
+              });
+              core.info(`Assigned ${author} to #${number}`);
+            }

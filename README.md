@@ -30,9 +30,14 @@ CausalPy helps you estimate causal effects with transparent assumptions, uncerta
 - **Bayesian-first estimation** via [PyMC](https://www.pymc.io/) with full uncertainty quantification, plus traditional OLS via [scikit-learn](https://scikit-learn.org)
 - **Decision-ready outputs:** Effect summaries with credible intervals (HDI), practical significance (ROPE), and publication-quality plots
 
+<!-- docs-cta-start -->
+<!-- Omitted from the docs homepage include so the project panel is not shown twice. -->
+
 ## 📞 [**Book a consulting call**](https://calendly.com/benjamin-vincent/causalpy)
 
 CausalPy is built and maintained by [PyMC Labs](https://www.pymc-labs.com). If your team is exploring a consulting engagement for lift testing, complex or high-stakes causal work, you can book an introductory call. _These calls are for consulting inquiries only. For technical usage questions and free community support, please use GitHub Discussions and the documentation below._
+
+<!-- docs-cta-end -->
 
 ## Help and documentation
 
@@ -60,19 +65,15 @@ Alternatively, if you want the very latest version of the package you can instal
 pip install git+https://github.com/pymc-labs/CausalPy.git
 ```
 
-## Runtime notes
-
-As of the PyMC 6 release, CausalPy runs on PyMC 6 / PyTensor 3 / ArviZ 1.x and requires Python 3.12+. A few runtime behaviours are worth knowing about:
-
-- **numba is now a (transitive) hard dependency and the default backend.** PyTensor 3 compiles models with numba by default, so the _first_ sample from a freshly defined model incurs a noticeable one-off compilation delay before sampling starts. Subsequent samples reuse the compiled function.
-- **Native crashes can replace Python tracebacks.** When a numba-compiled sampler worker dies, the failure may surface as a native crash or a stalled worker rather than a Python traceback — so a wedged worker can present as a silent hang rather than an exception.
-- **Installing `nutpie` changes sampling defaults.** If a recent enough `nutpie` is installed, PyMC uses it as the default NUTS sampler unless you pass an explicit `nuts_sampler=`, and nutpie applies its own number of tuning steps rather than PyMC's built-in default of 1000. Merely installing nutpie is therefore enough to change how `pm.sample()` behaves; pass `nuts_sampler="pymc"` if you need the built-in sampler.
-
-For the full list of breaking changes in this release, see the [GitHub release notes](https://github.com/pymc-labs/CausalPy/releases).
-
 ## AI Agent Skills
 
-CausalPy includes agent skills that teach AI coding assistants how to use the library for causal inference. Skills are available via [Decision AI Hub](https://hub.decision.ai) and live in `causalpy/skills/` in the source tree.
+CausalPy includes agent skills that teach AI coding assistants how to use the library for causal inference. They follow the [Agent Skills](https://agentskills.io) format and live in `causalpy/skills/`. Install them into Claude Code, Codex, Cursor or another agent with the [skills CLI](https://github.com/vercel-labs/skills), pinned to the CausalPy release you use (1.0.0rc1 or later; older tags hold different skills):
+
+```bash
+npx skills add pymc-labs/CausalPy@<version>
+```
+
+The skills also ship with the installed package under `causalpy/skills/`.
 
 ## Quickstart
 
@@ -186,4 +187,4 @@ Plans for the repository can be seen in the [Issues](https://github.com/pymc-lab
   <img src="https://raw.githubusercontent.com/pymc-labs/CausalPy/main/docs/source/_static/contributors.svg" alt="CausalPy contributors" />
 </a>
 
-The contributor image is regenerated weekly by a GitHub Actions workflow (`.github/workflows/contributors.yml`) that opens a PR when the contributor list changes.
+<p class="cp-contributor-note">The contributor image is regenerated weekly by a <a href="https://github.com/pymc-labs/CausalPy/blob/main/.github/workflows/contributors.yml">GitHub Actions workflow</a>.</p>
