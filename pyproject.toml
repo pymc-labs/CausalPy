@@ -1,7 +1,7 @@
 [build-system]
 # Minimum requirements for the build system to execute.
 build-backend = "setuptools.build_meta"
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=62.3"]
 
 # This is configuration specific to the `setuptools` build backend.
 # If you are using a different build backend, you will need to change this.
@@ -14,6 +14,7 @@ version = {attr = "causalpy.version.__version__"}
 [tool.setuptools.package-data]
 "causalpy.data" = ["*.csv"]
 "causalpy.templates" = ["*.html"]
+"causalpy.skills" = ["**/*.md"]
 
 [project]
 name = "CausalPy"
@@ -83,6 +84,8 @@ forecast = [
 ]
 dev = [
     "prek",
+    "ty==1.5.0",
+    "vulture==2.16",
     # Pinned: a type checker that floats turns an untouched branch red whenever upstream ships new checks. Bump deliberately, with the allowlist in [tool.mypy] re-measured (issue #1127). TOML cannot share the value, so the same pin appears in the ``lint`` extra below and the two must be bumped together.
     "mypy==2.4.1",
     "twine",
@@ -123,6 +126,7 @@ docs = [
 # The mypy pin here must match the one in the ``dev`` extra above; TOML cannot share the value, so bump both together.
 lint = ["prek", "ruff", "mypy==2.4.1"]
 test = [
+    "vulture==2.16",
     "pytest",
     "pytest-cov",
     "pytest-xdist",
