@@ -1260,6 +1260,30 @@ def test_demeaned_unbalanced_two_way_matches_dummy_within():
     )
 
 
+def test_demeaned_unbalanced_treatment_contrast_is_invariant_to_rescaling():
+    data = _one_cell_hole_panel()
+    data["y"] = (
+        data["unit"].map({"u0": 0.0, "u1": 3.0, "u2": 6.0})
+        + 2.0 * data["time"]
+        + 4.0 * data["treatment"]
+    )
+    scale = 1e-12
+    data["scaled_treatment"] = scale * data["treatment"]
+    result = _fit_panel(data, "y ~ 0 + scaled_treatment", "demeaned")
+    assert scale * _named_ols_coefs(result)["scaled_treatment"] == pytest.approx(4.0)
+
+
+def test_demeaned_unbalanced_projection_preserves_exactly_absorbed_covariate():
+    data = _one_cell_hole_panel()
+    data["unit_level"] = data["unit"].map({"u0": 0.5, "u1": 0.1, "u2": 0.25})
+    result = _fit_panel(data, "y ~ 1 + treatment + unit_level", "demeaned")
+
+    np.testing.assert_array_equal(
+        result.design["X"].sel(coeffs="unit_level").values, np.zeros(len(data))
+    )
+    assert _named_ols_coefs(result)["unit_level"] == 0.0
+
+
 def _short_spell_panel(n_units: int) -> pd.DataFrame:
     """Units observed for three staggered periods, even units treated late in the spell."""
     rng = np.random.default_rng(0)

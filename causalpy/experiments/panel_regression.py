@@ -72,9 +72,11 @@ def _group_means_vanished(
     data: pd.DataFrame,
     columns: list[int],
     group_vars: list[str],
-    tolerance: np.ndarray,
 ) -> bool:
     """Whether each transformed column's group means are within tolerance."""
+    # Judge each column against its swept variation so the decision is independent of predictor units.
+    scale = np.max(np.abs(frame[columns].to_numpy(dtype=float)), axis=0)
+    tolerance = 1e-12 * scale
     for group_var in group_vars:
         means = frame.groupby(data[group_var], observed=True)[columns].transform("mean")
         max_abs = np.max(np.abs(means.to_numpy(dtype=float)), axis=0)
@@ -577,21 +579,26 @@ class PanelRegression(BaseExperiment[ResultBundle]):
         columns = [
             column for column, use in zip(frame.columns, keep, strict=True) if use
         ]
-        if columns and group_vars:
-            origin = np.maximum(np.max(np.abs(values[:, keep]), axis=0), 1.0)
-            tolerance = np.maximum(1e-12, 32 * np.finfo(np.float64).eps * origin)
-            for group_var in group_vars:
-                means = frame.groupby(data[group_var], observed=True)[
-                    columns
-                ].transform("mean")
-                frame[columns] = frame[columns] - means
-            needs_residual = len(group_vars) > 1 and not _group_means_vanished(
-                frame, data, columns, group_vars, tolerance
-            )
-            if needs_residual:
-                residual = _within_residual(values, data, columns, group_vars)
-                frame = pd.DataFrame(residual, index=data.index)
+        if columns:
+            for index, group_var in enumerate(group_vars):
+                grouped = frame.groupby(data[group_var], observed=True)[columns]
+                demeaned = frame[columns] - grouped.transform("mean")
+                if index == 0 and len(group_vars) > 1:
+                    # Repeated values can round when averaged. Keep exactly absorbed unit-level columns at zero.
+                    original = frame[columns]
+                    absorbed = original.eq(grouped.transform("first")).all() & (
+                        np.isfinite(original).all()
+                    )
+                    demeaned.loc[:, absorbed] = 0.0
+                frame[columns] = demeaned
         transformed = frame.to_numpy(dtype=float)
+        if (
+            columns
+            and len(group_vars) > 1
+            and not _group_means_vanished(frame, data, columns, group_vars)
+        ):
+            # Each sweep already subtracts components in the indicator span.
+            transformed = _within_residual(transformed, data, columns, group_vars)
         if squeeze:
             return transformed.reshape(-1)
         return transformed
