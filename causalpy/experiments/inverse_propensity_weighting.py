@@ -43,7 +43,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         Any eager dataframe Narwhals supports, such as pandas, Polars, or
         PyArrow. Converted to pandas internally.
     formula : str
-        A statistical model formula for the propensity model. The left-hand side must be a single numeric 0/1 column or an unambiguous boolean column or expression such as ``I(trt == 1)``. Recode text and non-boolean categorical treatments as 0/1 or boolean.
+        A Patsy formula for the propensity model, such as ``"trt ~ 1 + age + race"``. The left-hand side must be a single numeric 0/1 column or an unambiguous boolean column or expression such as ``I(trt == 1)``. Recode text and non-boolean categorical treatments as 0/1 or boolean. The right-hand side specifies the covariates used to estimate propensity scores.
     outcome_variable : str
         A string denoting the outcome variable in data to be reweighted.
     weighting_scheme : str
@@ -52,7 +52,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         "Foundations of Agnostic Statistics" for discussion and computation
         of these weighting schemes.
     model : PropensityScore, optional
-        A PyMC model. Defaults to PropensityScore.
+        A PyMC model that samples the posterior propensity scores. Defaults to PropensityScore. Sampler options are set through its ``sample_kwargs``, as in the example below.
 
     Notes
     -----
@@ -583,7 +583,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         i : int
             Index of the posterior sample to process.
         idata : xr.DataTree
-            DataTree containing the posterior samples.
+            DataTree containing the posterior samples, including the propensity score variable ``p``.
         method : str, optional
             Weighting scheme to use. One of 'robust', 'raw', 'overlap',
             or 'doubly_robust'. Defaults to 'doubly_robust'. An unknown value raises ``ValueError``.
@@ -691,7 +691,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         method : str | None, optional
             Weighting scheme to apply.  One of ``'robust'``, ``'raw'``,
             ``'overlap'``, or ``'doubly_robust'``.  If ``None``, falls back
-            to ``self.weighting_scheme``.
+            to ``self.weighting_scheme``.  An unknown value raises ``ValueError`` from :meth:`get_ate`.
         prop_draws : int, optional
             Number of posterior draws used for the propensity score histogram.
             Defaults to 100.
@@ -910,8 +910,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
             uses the fitted model backend's DataTree.
         weighting_scheme : str | None, optional
             Weighting scheme to apply.  One of ``'raw'``, ``'robust'``, or
-            ``'overlap'``.  If ``None``, falls back to
-            ``self.weighting_scheme``.
+            ``'overlap'``.  Any other value, including ``'doubly_robust'``, uses the overlap weights.  If ``None``, falls back to ``self.weighting_scheme``.
 
         Returns
         -------
