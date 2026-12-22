@@ -758,7 +758,7 @@ def test_etwfe_ols_smoke(ols_result):
     assert list(ols_result.result.att_event_time.columns) == [
         "event_time",
         "att",
-        "att_std",
+        "att_se",
         "n_obs",
         "identified",
     ]
@@ -766,7 +766,7 @@ def test_etwfe_ols_smoke(ols_result):
         "cohort",
         "time",
         "att",
-        "att_std",
+        "att_se",
         "n_obs",
         "identified",
     ]
@@ -774,7 +774,7 @@ def test_etwfe_ols_smoke(ols_result):
         "cohort",
         "event_time",
         "att",
-        "att_std",
+        "att_se",
         "n_obs",
     }
     assert isinstance(ols_result.att_weights_, pd.DataFrame)
@@ -1466,7 +1466,7 @@ def test_convergence_check_is_a_no_op_for_ols(ols_result):
 
 
 def test_ols_error_bars_use_the_etwfe_standard_error_directly(ols_result):
-    """``att_std`` is already a linear-combination SE on the ETWFE path.
+    """ETWFE rows carry ``att_se``, a linear-combination SE used as it stands.
 
     Dividing it again by ``sqrt(n_obs)`` -- which is right for the imputation
     path, where ``att_std`` is a within-group sample standard deviation -- would
@@ -1474,7 +1474,7 @@ def test_ols_error_bars_use_the_etwfe_standard_error_directly(ols_result):
     """
     table = ols_result.result.att_event_time
     np.testing.assert_allclose(
-        ols_result._ols_error_bar_se(table), table["att_std"].to_numpy()
+        ols_result._ols_error_bar_se(table), table["att_se"].to_numpy()
     )
 
 
@@ -1617,7 +1617,7 @@ def test_etwfe_cohort_error_bars_use_coefficient_se():
     result = fit_ols(noisy_panel())
     att_rows = result.result.att_group_time.assign(type="ATT")
     np.testing.assert_allclose(
-        result._ols_error_bar_se(att_rows), att_rows["att_std"].to_numpy()
+        result._ols_error_bar_se(att_rows), att_rows["att_se"].to_numpy()
     )
     placebo = result._get_group_time_placebo_data(bundle=result.result)
     np.testing.assert_allclose(
@@ -1655,3 +1655,75 @@ def test_etwfe_interval_mass_does_not_change_identification(mock_pymc_sample):
     assert narrow.loc[masked, ["att", "att_lower", "att_upper"]].isna().all().all()
     summary = result.effect_summary(alpha=0.5).table
     pd.testing.assert_series_equal(stored["identified"], summary["identified"])
+
+
+# ===========================================================================
+# Uncertainty columns: ``att_se`` (a standard error) vs ``att_std`` (dispersion)
+# ===========================================================================
+
+
+def test_row_standard_errors_prefer_att_se_row_by_row():
+    """A finite ``att_se`` wins; otherwise ``att_std / sqrt(n_obs)`` is used."""
+    from causalpy.experiments.staggered_did import _row_standard_errors
+
+    table = pd.DataFrame(
+        {
+            "att_se": [0.1, np.nan, np.nan],
+            "att_std": [np.nan, 2.0, np.nan],
+            "n_obs": [4, 4, 4],
+        }
+    )
+    np.testing.assert_allclose(_row_standard_errors(table), [0.1, 1.0, np.nan])
+    only_se = pd.DataFrame({"att_se": [0.3]})
+    np.testing.assert_allclose(_row_standard_errors(only_se), [0.3])
+
+
+def test_placebo_row_judgment_does_not_rescale_att_se():
+    """``att_se`` is already a standard error and is not divided by ``sqrt(n)``.
+
+    Regression test: the placebo check used to read every row's spread as a
+    sample standard deviation, so an ETWFE lead of 0.13 with coefficient SE 0.1
+    (z = 1.3) was tested against SE ``0.1 / sqrt(24)`` and reported as a
+    pre-trend.
+    """
+    from causalpy.checks.pre_treatment_placebo import _row_judgment
+
+    lead = pd.Series({"att": 0.13, "att_se": 0.1, "n_obs": 24})
+    assert _row_judgment(lead, 0.05, None) == ("compatible", True)
+    shifted = pd.Series({"att": 0.3, "att_se": 0.1, "n_obs": 24})
+    assert _row_judgment(shifted, 0.05, None) == ("differs", True)
+    exact = pd.Series({"att": 0.0, "att_se": 0.0, "n_obs": 24})
+    assert _row_judgment(exact, 0.05, None) == ("compatible", True)
+
+    dispersion = pd.Series({"att": 0.13, "att_std": 0.1, "n_obs": 24})
+    assert _row_judgment(dispersion, 0.05, None) == ("differs", True)
+
+
+def test_etwfe_lead_placebo_check_uses_coefficient_se():
+    """The placebo check and the summary judge ETWFE leads on their own SE."""
+    from scipy.stats import norm
+
+    from causalpy.checks.pre_treatment_placebo import PreTreatmentPlaceboCheck
+    from causalpy.pipeline import PipelineContext
+
+    df = noisy_panel()
+    result = fit_ols(df, n_leads=3)
+    table = result.result.att_event_time
+    assert "att_std" not in table.columns
+    leads = table[(table["event_time"] < 0) & table["identified"]]
+    assert len(leads) == 2
+
+    # Discriminating: rescaling the SE by sqrt(n_obs) flags a spurious pre-trend.
+    rescaled = leads["att_se"] / np.sqrt(leads["n_obs"])
+    assert (2 * norm.sf(np.abs(leads["att"] / rescaled)) < 0.05).any()
+
+    p_values = 2 * norm.sf(np.abs(leads["att"] / leads["att_se"]))
+    expected = sorted(int(k) for k in leads.loc[p_values < 0.05, "event_time"])
+    check = PreTreatmentPlaceboCheck(threshold=0.05).run(
+        result, PipelineContext(data=df)
+    )
+    assert check.metadata["event_times_differing"] == expected
+    assert check.passed is (not expected)
+
+    text = result.effect_summary(alpha=0.05).text
+    assert ("placebo check passed" in text.lower()) is (not expected)

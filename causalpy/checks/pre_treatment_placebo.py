@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from scipy.stats import t
+from scipy.stats import norm, t
 
 from causalpy.checks.base import CheckResult
 from causalpy.experiments.base import BaseExperiment
@@ -42,7 +42,11 @@ class PreTreatmentPlaceboCheck:
     ----------
     threshold : float, default 0.05
         Two-sided significance level for each pre-treatment estimate.
-        Applied when a row has a usable ``att_std`` and ``n_obs`` > 1.
+        A row with a usable ``att_se`` (a standard error, as ETWFE reports)
+        is tested with a normal approximation. Otherwise the test applies
+        when a row has a usable ``att_std`` (a sample standard deviation of
+        observation-level effects) and ``n_obs`` > 1, using a t test on
+        ``att_std / sqrt(n_obs)``.
         Stored ``att_lower`` / ``att_upper`` bounds are compared at this
         level only when their coverage, read from ``result.hdi_prob``,
         determines the result. Otherwise that row is not reported as a
@@ -201,6 +205,14 @@ def _row_judgment(
     att = float(row["att"])
     if not np.isfinite(att):
         return "untested", False
+
+    se = _finite_or_none(row, "att_se")
+    if se is not None and se >= 0:
+        if se == 0.0:
+            differs = not np.isclose(att, 0.0)
+            return ("differs" if differs else "compatible"), True
+        p_value = float(2 * norm.sf(abs(att / se)))
+        return ("differs" if p_value < alpha else "compatible"), True
 
     std = _finite_or_none(row, "att_std")
     n_obs = _finite_or_none(row, "n_obs")

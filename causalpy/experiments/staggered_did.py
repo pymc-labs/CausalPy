@@ -48,6 +48,52 @@ from causalpy.reporting import EffectSummary
 from .base import BaseExperiment
 
 
+def _row_standard_errors(table: pd.DataFrame) -> np.ndarray:
+    """Standard error of each row's ATT in an OLS staggered DiD table.
+
+    A finite ``att_se`` (ETWFE coefficient or linear-combination standard
+    error) is used as it stands. Otherwise the row's ``att_std`` is a sample
+    standard deviation of observation-level effects (imputation and residual
+    placebo rows), and the standard error of their mean is
+    ``att_std / sqrt(n_obs)``. Rows with neither give ``nan``.
+
+    Parameters
+    ----------
+    table : pd.DataFrame
+        Rows carrying ``att_se`` and/or ``att_std`` with ``n_obs``.
+
+    Returns
+    -------
+    np.ndarray
+        One standard error per row.
+
+    Examples
+    --------
+    >>> import pandas as pd
+    >>> from causalpy.experiments.staggered_did import _row_standard_errors
+    >>> table = pd.DataFrame(
+    ...     {
+    ...         "att_se": [0.1, float("nan")],
+    ...         "att_std": [float("nan"), 2.0],
+    ...         "n_obs": [4, 4],
+    ...     }
+    ... )
+    >>> _row_standard_errors(table).tolist()
+    [0.1, 1.0]
+    """
+    n_rows = len(table)
+    se = np.full(n_rows, np.nan)
+    if "att_std" in table.columns and "n_obs" in table.columns:
+        att_std = np.asarray(table["att_std"], dtype=float)
+        n_obs = np.asarray(table["n_obs"], dtype=float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            se = att_std / np.sqrt(n_obs)
+    if "att_se" in table.columns:
+        att_se = np.asarray(table["att_se"], dtype=float)
+        se = np.where(np.isfinite(att_se), att_se, se)
+    return se
+
+
 class StaggeredDifferenceInDifferences(
     BaseExperiment[StaggeredDifferenceInDifferencesResult]
 ):
@@ -160,6 +206,12 @@ class StaggeredDifferenceInDifferences(
     ``result.att_se`` on the OLS path), and ``result.tau_surface`` is the
     long-form ``(cohort, event_time, att, ...)`` table covering every estimated
     cell, including lead cells.
+
+    The OLS tables state uncertainty in one of two columns. Imputation rows
+    carry ``att_std``, the sample standard deviation of observation-level
+    effects, so the standard error of their mean is ``att_std / sqrt(n_obs)``.
+    ETWFE rows carry ``att_se``, the coefficient or linear-combination standard
+    error ``sqrt(w'Vw)``, which is used as it stands.
 
     Notes
     -----
@@ -807,7 +859,7 @@ class StaggeredDifferenceInDifferences(
                 "event_time": event_time_int,
                 "n_obs": int(len(group)),
             }
-            for column in ("att", "att_lower", "att_upper", "att_std"):
+            for column in ("att", "att_lower", "att_upper", "att_std", "att_se"):
                 if column in att_df.columns:
                     row[column] = np.nan
             rows.append(row)
@@ -816,7 +868,7 @@ class StaggeredDifferenceInDifferences(
         extra = pd.DataFrame(rows)
         extra["event_time"] = extra["event_time"].astype(int)
         extra["n_obs"] = extra["n_obs"].astype(int)
-        for column in ("att", "att_lower", "att_upper", "att_std"):
+        for column in ("att", "att_lower", "att_upper", "att_std", "att_se"):
             if column in extra.columns:
                 extra[column] = extra[column].astype(float)
         if len(att_df) == 0:
@@ -860,7 +912,7 @@ class StaggeredDifferenceInDifferences(
 
         value_columns = [
             col
-            for col in ("att", "att_lower", "att_upper", "att_std")
+            for col in ("att", "att_lower", "att_upper", "att_std", "att_se")
             if col in att_df.columns
         ]
         for col in value_columns:
@@ -1556,15 +1608,13 @@ class StaggeredDifferenceInDifferences(
                 {
                     "event_time": int(event_time),
                     "att": float(weights @ coefs),
-                    "att_std": float(
-                        np.sqrt(max(float(weights @ vcov @ weights), 0.0))
-                    ),
+                    "att_se": float(np.sqrt(max(float(weights @ vcov @ weights), 0.0))),
                     "n_obs": n_obs,
                 }
             )
         att_event_time = self._mark_non_identified_att_rows(
             self._apply_event_window(
-                pd.DataFrame(rows, columns=["event_time", "att", "att_std", "n_obs"])
+                pd.DataFrame(rows, columns=["event_time", "att", "att_se", "n_obs"])
             )
         )
 
@@ -1574,14 +1624,14 @@ class StaggeredDifferenceInDifferences(
         for (gi, ei), column in sorted(self._etwfe_cell_columns.items()):
             cohort = index.cohorts[gi]
             event_time = int(index.ev_grid[ei])
-            std = float(np.sqrt(max(float(vcov[column, column]), 0.0)))
+            se = float(np.sqrt(max(float(vcov[column, column]), 0.0)))
             n_obs = int(index.cell_counts[gi, ei])
             surface.append(
                 {
                     "cohort": cohort,
                     "event_time": event_time,
                     "att": float(coefs[column]),
-                    "att_std": std,
+                    "att_se": se,
                     "n_obs": n_obs,
                 }
             )
@@ -1591,7 +1641,7 @@ class StaggeredDifferenceInDifferences(
                         "cohort": cohort,
                         "time": _as_calendar_time(cohort, event_time),
                         "att": float(coefs[column]),
-                        "att_std": std,
+                        "att_se": se,
                         "n_obs": n_obs,
                     }
                 )
@@ -2131,36 +2181,20 @@ class StaggeredDifferenceInDifferences(
     def _ols_error_bar_se(self, table: pd.DataFrame) -> np.ndarray:
         """Standard errors behind the OLS error bars.
 
-        The ``att_std`` column means different things depending on where a row
-        came from, and conflating them makes the ETWFE bars roughly
-        ``sqrt(n_obs)`` times too narrow:
-
-        - **imputation rows and residual placebo rows**: ``att_std`` is the
-          *sample standard deviation* of observation-level effects, so the
-          standard error of their mean is ``att_std / sqrt(n_obs)``.
-        - **ETWFE effect rows**: ``att_std`` is *already a standard error* -- the
-          coefficient or linear-combination SE ``sqrt(w'Vw)`` -- and must be
-          used as it stands.
+        Delegates to ``_row_standard_errors``: a row's ``att_se`` is used as
+        it stands, and otherwise ``att_std / sqrt(n_obs)``.
 
         Parameters
         ----------
         table : pd.DataFrame
-            Rows carrying ``att_std`` and ``n_obs``, plus an optional ``type``
-            column marking residual ``"placebo"`` rows.
+            Rows carrying ``att_se`` and/or ``att_std`` with ``n_obs``.
 
         Returns
         -------
         np.ndarray
             One standard error per row.
         """
-        att_std = np.asarray(table["att_std"], dtype=float)
-        dispersion_se = att_std / np.sqrt(np.asarray(table["n_obs"], dtype=float))
-        if self.estimator != "etwfe":
-            return dispersion_se
-        if "type" in table.columns:
-            is_placebo = np.asarray(table["type"] == "placebo", dtype=bool)
-            return np.where(is_placebo, dispersion_se, att_std)
-        return att_std
+        return _row_standard_errors(table)
 
     def plot_tau_surface(
         self,
@@ -2254,6 +2288,7 @@ class StaggeredDifferenceInDifferences(
             figsize=figsize if figsize is not None else (9, 3.0 * len(cohorts)),
             sharex=True,
             squeeze=False,
+            layout="constrained",
         )
         axes: list[plt.Axes] = list(axes_array.ravel())
 
@@ -2283,7 +2318,7 @@ class StaggeredDifferenceInDifferences(
                 lower = np.percentile(draws, lower_pct, axis=(0, 1))
                 upper = np.percentile(draws, upper_pct, axis=(0, 1))
             else:
-                se = rows["att_std"].to_numpy(dtype=float)
+                se = rows["att_se"].to_numpy(dtype=float)
                 lower = mean - 1.96 * se
                 upper = mean + 1.96 * se
 
@@ -2300,7 +2335,6 @@ class StaggeredDifferenceInDifferences(
 
         axes[-1].set_xlabel("Event Time (periods relative to treatment)", fontsize=12)
         fig.suptitle("ETWFE effect surface by cohort", fontsize=14)
-        fig.tight_layout()
         return fig, axes
 
     def plot(
@@ -2560,7 +2594,7 @@ class StaggeredDifferenceInDifferences(
                     label="Placebo estimate",
                 )
                 # Add error bars if std available
-                if "att_std" in pre_treatment.columns:
+                if {"att_std", "att_se"} & set(pre_treatment.columns):
                     se = self._ols_error_bar_se(pre_treatment)
                     ax.errorbar(
                         pre_treatment["event_time"],
@@ -2600,7 +2634,7 @@ class StaggeredDifferenceInDifferences(
                     label="ATT estimate",
                 )
                 # Add error bars if std available
-                if "att_std" in post_treatment.columns:
+                if {"att_std", "att_se"} & set(post_treatment.columns):
                     se = self._ols_error_bar_se(post_treatment)
                     ax.errorbar(
                         post_treatment["event_time"],
@@ -2974,9 +3008,10 @@ class StaggeredDifferenceInDifferences(
         """Plot one placebo or ATT segment for a cohort.
 
         Uncertainty rendering keys on which columns the aggregation produced:
-        HDI bounds (``att_lower`` / ``att_upper``) draw a shaded band, sample
-        dispersion (``att_std`` / ``n_obs``) draws 1.96-SE error bars, and
-        bare point estimates draw a plain line.
+        HDI bounds (``att_lower`` / ``att_upper``) draw a shaded band, a
+        standard error (``att_se``, or ``att_std / sqrt(n_obs)`` from sample
+        dispersion) draws 1.96-SE error bars, and bare point estimates draw a
+        plain line.
         """
         if len(cohort_data) == 0:
             return
@@ -3000,7 +3035,9 @@ class StaggeredDifferenceInDifferences(
                 color=color,
                 alpha=alpha,
             )
-        elif {"att_std", "n_obs"}.issubset(cohort_data.columns):
+        elif "att_se" in cohort_data.columns or {"att_std", "n_obs"}.issubset(
+            cohort_data.columns
+        ):
             se = self._ols_error_bar_se(cohort_data)
             ax.errorbar(
                 cohort_data[x_col],
@@ -3047,7 +3084,8 @@ class StaggeredDifferenceInDifferences(
         pd.DataFrame
             DataFrame with ``event_time`` and ``att`` columns plus
             ``att_lower`` / ``att_upper`` HDI bounds (draw-carrying models)
-            or ``att_std`` / ``n_obs`` dispersion columns (point estimates).
+            or ``att_std`` / ``n_obs`` dispersion columns (imputation point
+            estimates) or ``att_se`` / ``n_obs`` (ETWFE point estimates).
             Includes both pre-treatment (placebo) and post-treatment
             effects. Not cached on the experiment.
         """
