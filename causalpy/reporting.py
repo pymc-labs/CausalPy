@@ -40,6 +40,7 @@ from causalpy.experiments._results import (
     KinkResult,
     StaggeredDifferenceInDifferencesResult,
 )
+from causalpy.transforms import _threshold_in_column_timezone
 from causalpy.utils import _as_scalar, has_posterior_draws
 
 
@@ -789,6 +790,21 @@ def _select_treated_unit(data: xr.DataArray, treated_unit: str | None) -> xr.Dat
         return data.isel(treated_units=0)
 
 
+def _datetime_bound_in_index_timezone(
+    bound, post_index: pd.DatetimeIndex
+) -> pd.Timestamp:
+    """Align a datetime window bound with ``post_index`` before comparing.
+
+    Uses the same column-zone rule as ``step()``: a string or naive timestamp
+    is a wall time in the index timezone, and an aware bound is converted into
+    that zone. A naive index keeps the parsed bound unchanged.
+    """
+    origin = pd.Timestamp(0)
+    if post_index.tz is not None:
+        origin = origin.tz_localize(post_index.tz)
+    return _threshold_in_column_timezone(bound, origin)
+
+
 def _extract_window(
     post_impact: xr.DataArray,
     post_index: pd.Index,
@@ -809,7 +825,10 @@ def _extract_window(
         slice. Numeric bounds are compared directly and are not truncated
         to integers; a bound need not be an index label. Datetime slices
         with integer bounds are positional (exclusive stop); datetime label
-        slices include both bounds. Slice steps are applied after selection.
+        slices include both bounds. A date string or naive timestamp is a
+        wall time in the index timezone when that index is timezone-aware;
+        an aware bound is converted into that zone. Naive indexes keep the
+        parsed bound unchanged. Slice steps are applied after selection.
         Numeric-index slices use an exclusive stop.
     treated_unit : str, optional
         For multi-unit experiments, specify which treated unit to analyze
@@ -833,11 +852,8 @@ def _extract_window(
         # Handle (start, end) tuple
         start, end = window
         if isinstance(post_index, pd.DatetimeIndex):
-            # Datetime index - convert to timestamps if needed
-            if not isinstance(start, pd.Timestamp):
-                start = pd.Timestamp(start)
-            if not isinstance(end, pd.Timestamp):
-                end = pd.Timestamp(end)
+            start = _datetime_bound_in_index_timezone(start, post_index)
+            end = _datetime_bound_in_index_timezone(end, post_index)
             window_coords = post_index[(post_index >= start) & (post_index <= end)]
         else:
             # Numeric index: inclusive bounds, compared directly and not truncated
@@ -859,12 +875,12 @@ def _extract_window(
                         "with datetime labels"
                     )
                 start = (
-                    pd.Timestamp(window.start)
+                    _datetime_bound_in_index_timezone(window.start, post_index)
                     if window.start is not None
                     else post_index.min()
                 )
                 stop = (
-                    pd.Timestamp(window.stop)
+                    _datetime_bound_in_index_timezone(window.stop, post_index)
                     if window.stop is not None
                     else post_index.max()
                 )

@@ -787,17 +787,13 @@ def _inject_and_finalize(
     exp._finalize("posterior")
 
 
-@pytest.mark.parametrize(
-    "times",
-    [
-        [5, 4, 3, 2, 1, 0],
-        [0, 5, 1, 4, 2, 3],
-        [2, 0, 5, 1, 4, 3],
-        [0, 1, 2, 3, 4, 5],
-    ],
-)
-def test_period_split_follows_time_index_not_row_position(times: list[int]) -> None:
-    """Pre-period weights follow ``index < treatment_time``, in ``datapre`` order."""
+def test_period_split_follows_time_index_not_row_position() -> None:
+    """Pre-period weights follow ``index < treatment_time`` on a sorted index.
+
+    An unsorted index is rejected at construction, so this no longer covers
+    storage order.
+    """
+    times = [0, 1, 2, 3, 4, 5]
     treatment_time = 3
     omega = np.array([0.25, 0.75])
     lam = np.array([0.2, 0.3, 0.5])
@@ -831,8 +827,8 @@ def test_period_split_follows_time_index_not_row_position(times: list[int]) -> N
     )
 
 
-def test_cited_descending_index_tau_is_five() -> None:
-    """The reported descending index returns the hand value 5, not -5."""
+def test_descending_index_is_rejected() -> None:
+    """A unique descending index is a data error, not a tau of 5 or -5."""
     times = [5, 4, 3, 2, 1, 0]
     a = np.array([6.0, 5.0, 4.0, 3.0, 2.0, 1.0])
     b = np.array([10.0, 9.0, 8.0, 5.0, 4.0, 3.0])
@@ -840,15 +836,8 @@ def test_cited_descending_index_tau_is_five() -> None:
     base = omega[0] * a + omega[1] * b
     effect = np.array([5.0 if t >= 3 else 0.0 for t in times])
     frame = pd.DataFrame({"a": a, "b": b, "treated": base + effect}, index=times)
-    exp = SyntheticDifferenceInDifferences(frame, 3, ["a", "b"], ["treated"])
-    _inject_and_finalize(exp, np.array([1 / 3, 1 / 3, 1 / 3]))
-    np.testing.assert_allclose(exp.result.tau_posterior.values.reshape(-1), 5.0)
-    np.testing.assert_allclose(
-        exp.result.impact_post.sel(treated_units="treated").values.reshape(-1),
-        [5.0, 5.0, 5.0],
-    )
-    assert list(exp.result.impact_post.obs_ind.values) == [5, 4, 3]
-    assert list(exp.datapre.index) == [2, 1, 0]
+    with pytest.raises(ValueError, match="unique and monotonically increasing"):
+        SyntheticDifferenceInDifferences(frame, 3, ["a", "b"], ["treated"])
 
 
 def test_sorted_index_keeps_current_tau() -> None:
