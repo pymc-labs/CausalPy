@@ -1,0 +1,125 @@
+name: Remind PRs to name an issue relation
+
+on:
+  # zizmor: ignore[dangerous-triggers]
+  # pull_request_target is required so this workflow can comment on
+  # pull requests from forks. The read-only pull_request token cannot write.
+  # Safe here: actions/checkout is not given a ref, so this event checks out
+  # the default branch. We never check out or execute pull request contents.
+  # The pull request body is written to a file by actions/github-script and
+  # passed to the helper as a file path. It is never interpolated into a shell.
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: pr-issue-mention-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  remind:
+    name: Remind if the body has no issue relation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      !contains(github.actor, '[bot]') &&
+      !contains(github.actor, 'dependabot') &&
+      !contains(github.actor, 'renovate')
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Remind or clear the issue-relation comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const {execFileSync} = require('child_process');
+
+            const helper = path.join(
+              process.env.GITHUB_WORKSPACE,
+              'scripts',
+              'pr_issue_mention.py',
+            );
+            const pullRequest = context.payload.pull_request;
+            const marker = '<!-- causalpy-pr-issue-mention -->';
+
+            function writeTemp(name, contents) {
+              const file = path.join(process.env.RUNNER_TEMP, name);
+              fs.writeFileSync(file, contents);
+              return file;
+            }
+
+            const bodyFile = writeTemp('pr-body.txt', pullRequest.body || '');
+            const related = JSON.parse(
+              execFileSync(
+                'python3',
+                [
+                  helper,
+                  'related-issues',
+                  '--body-file',
+                  bodyFile,
+                  '--owner',
+                  context.repo.owner,
+                  '--repo',
+                  context.repo.repo,
+                ],
+                {encoding: 'utf8', env: {PATH: process.env.PATH}},
+              ),
+            );
+
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pullRequest.number,
+                per_page: 100,
+              },
+            );
+            const ours = comments.filter(
+              (entry) =>
+                (entry.body || '').includes(marker) &&
+                entry.user &&
+                entry.user.login === 'github-actions[bot]',
+            );
+
+            if (related.length) {
+              for (const entry of ours) {
+                await github.rest.issues.deleteComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: entry.id,
+                });
+              }
+              return;
+            }
+
+            if (ours.length) {
+              core.info('Reminder comment already exists; not posting another.');
+              return;
+            }
+
+            const comment = execFileSync('python3', [helper, 'policy-comment'], {
+              encoding: 'utf8',
+              env: {PATH: process.env.PATH},
+            });
+            if (!comment.includes(marker)) {
+              core.setFailed('Policy comment is missing its idempotency marker');
+              return;
+            }
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pullRequest.number,
+              body: comment,
+            });
