@@ -671,6 +671,32 @@ def test_effect_summary_windows_formula_time_column_not_range_index():
     ]
 
 
+@pytest.mark.parametrize(
+    ("window", "selected_times"),
+    [("post", [3, 4, 5, 6, 7]), (slice(3, 7, 2), [3, 5])],
+)
+def test_effect_summary_windows_unsorted_formula_times_in_time_order(
+    window, selected_times
+):
+    """Order the window by time and keep each impact with its counterfactual."""
+    time = np.array([1, 2, 6, 5, 4, 3, 7])
+    response = 10 + time + 2 * (time >= 3) + 2 * np.maximum(time - 3, 0)
+    result = cp.PiecewiseITS(
+        pd.DataFrame({"t": time, "y": response}),
+        formula="y ~ 1 + t + step(t, 3) + ramp(t, 3)",
+        model=LinearRegression(fit_intercept=False),
+    ).fit()
+
+    summary = result.effect_summary(window=window)
+    selected = np.asarray(selected_times)
+    impact = 2 + 2 * (selected - 3)
+    assert f"Post-period ({selected[0]} to {selected[-1]})" in summary.text
+    assert summary.table.loc["cumulative", "mean"] == pytest.approx(impact.sum())
+    assert summary.table.loc["average", "relative_mean"] == pytest.approx(
+        np.mean(impact / (10 + selected)) * 100
+    )
+
+
 def test_effect_summary_date_window_uses_date_column():
     """A date window on a date column selects those dates and the prose names them."""
     dates = pd.date_range("2020-01-01", periods=100, freq="D")

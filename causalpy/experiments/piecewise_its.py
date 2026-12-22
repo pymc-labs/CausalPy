@@ -912,7 +912,8 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
             prior-specification problem rather than a causal finding.
             ``"posterior"`` requires :meth:`fit`.
         window : str, tuple, or slice, default "post"
-            Time window for analysis (see :meth:`BaseExperiment.effect_summary`).
+            Time window on the formula time column in chronological order
+            (see :meth:`BaseExperiment.effect_summary`).
         direction : {"increase", "decrease", "two-sided"}, default "increase"
             Direction for tail probability calculation (PyMC only).
         alpha : float, default 0.05
@@ -945,9 +946,17 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         # Resolve the group's bundle once; helpers consume containers.
         bundle = self._require_bundle(group)
 
+        # Window on chronological labels and keep the impacts paired with them.
+        # The counterfactual is selected by the same labels below.
+        post_index = self.datapost.index
+        post_impact = bundle.impact_post
+        if not post_index.is_monotonic_increasing:
+            post_index = post_index.sort_values()
+            post_impact = post_impact.sel(obs_ind=post_index)
+
         windowed_impact, window_coords = _extract_window(
-            bundle.impact_post,
-            self.datapost.index,
+            post_impact,
+            post_index,
             window,
             treated_unit=treated_unit,
         )
