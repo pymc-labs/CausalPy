@@ -1,11 +1,7 @@
 name: PyPI release
 
-# Pull requests and pushes to main only build. A version tag push
-# (1.2.3, not v1.2.3) creates the GitHub Release and publishes.
-# Publish listens for that tag push itself: a release created with
-# GITHUB_TOKEN cannot trigger another workflow, and workflow_dispatch
-# is not a publish path. The real upload still waits on the release
-# environment. Tag protection is unchanged.
+# Pull requests and pushes to main only build. Pushing a bare version tag such as 1.2.3 or 1.2.3rc1 creates the corresponding GitHub Release and publishes to PyPI.
+# The tag push triggers publication because releases created with GITHUB_TOKEN cannot trigger another workflow. PyPI still requires approval in the release environment.
 on:
   workflow_dispatch:
   pull_request:
@@ -14,6 +10,7 @@ on:
     branches: [main]
     tags:
       - "[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+rc[0-9]+"
 
 permissions: {}
 
@@ -37,6 +34,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: 3.12
+      - name: Validate release tag
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: python scripts/release.py validate-tag "$GITHUB_REF_NAME"
       - name: Build the sdist and the wheel
         run: |
           pip install build
@@ -49,7 +49,7 @@ jobs:
           python -m venv venv-sdist
           venv-sdist/bin/python -m pip install ../dist/causalpy*.tar.gz
           echo "Checking import and version number (on release)"
-          venv-sdist/bin/python -c "import causalpy; assert causalpy.__version__ == '${REF_NAME}' if '${REF_TYPE}' == 'tag' else causalpy.__version__; print(causalpy.__version__)"
+          venv-sdist/bin/python -c 'import os, causalpy; assert causalpy.__version__ == os.environ["REF_NAME"] if os.environ["REF_TYPE"] == "tag" else causalpy.__version__; print(causalpy.__version__)'
           cd ..
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -61,7 +61,7 @@ jobs:
           python -m venv venv-bdist
           venv-bdist/bin/python -m pip install ../dist/causalpy*.whl
           echo "Checking import and version number (on release)"
-          venv-bdist/bin/python -c "import causalpy; assert causalpy.__version__ == '${REF_NAME}' if '${REF_TYPE}' == 'tag' else causalpy.__version__; print(causalpy.__version__)"
+          venv-bdist/bin/python -c 'import os, causalpy; assert causalpy.__version__ == os.environ["REF_NAME"] if os.environ["REF_TYPE"] == "tag" else causalpy.__version__; print(causalpy.__version__)'
           cd ..
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -98,7 +98,7 @@ jobs:
           python -m venv venv-test-pypi
           venv-test-pypi/bin/python -m pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple "causalpy==${REF_NAME}"
           echo "Checking import and version number"
-          venv-test-pypi/bin/python -c "import causalpy; assert causalpy.__version__ == '${REF_NAME}'"
+          venv-test-pypi/bin/python -c 'import os, causalpy; assert causalpy.__version__ == os.environ["REF_NAME"]'
         env:
           REF_NAME: ${{ github.ref_name }}
 
@@ -132,4 +132,9 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
+        run: |
+          args=(--verify-tag --generate-notes --title "$GITHUB_REF_NAME")
+          if [[ "$GITHUB_REF_NAME" == *rc* ]]; then
+            args+=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}"
