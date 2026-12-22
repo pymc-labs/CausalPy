@@ -90,7 +90,10 @@ class StaggeredDifferenceInDifferences(
     unit_variable_name : str
         Name of the column identifying units.
     time_variable_name : str
-        Name of the column identifying time periods.
+        Name of the column identifying time periods. Numeric lags keep their
+        original units. Datetime and timedelta lags count positions in the
+        sorted observation times. Treatment between two observations uses the
+        next observation time as its event-time origin.
     treated_variable_name : str, optional
         Name of the column indicating treatment status (0/1). Defaults to "treated".
     treatment_time_variable_name : str, optional
@@ -414,10 +417,10 @@ class StaggeredDifferenceInDifferences(
             return pd.NaT
         ordered = self._calendar_period_index
         assert ordered is not None
-        at_or_after = ordered[ordered >= cohort]
-        if len(at_or_after) == 0:
+        position = ordered.searchsorted(cohort)
+        if position == len(ordered):
             return pd.NaT
-        return at_or_after[0]
+        return ordered[position]
 
     def _period_codes(self, values: pd.Series) -> np.ndarray:
         """Period index of observation times. Unknown values, including a sentinel, are NaN."""
@@ -426,29 +429,16 @@ class StaggeredDifferenceInDifferences(
         codes = pd.Series(np.arange(len(ordered), dtype=float), index=ordered)
         return values.map(codes).to_numpy(dtype=float)
 
-    def _calendar_period(self, cohort: Any, event_time: float) -> Any:
-        """Calendar time at the snapped origin plus ``event_time`` periods."""
-        if self._calendar_period_index is None:
-            return cohort + event_time
-        origin_time = self._cohort_origin_time(cohort)
-        if pd.isna(origin_time):
-            return None
-        origin = self._period_codes(pd.Series([origin_time]))[0]
-        if not np.isfinite(origin):
-            return None
-        target = float(origin) + float(event_time)
-        if not target.is_integer():
-            return None
-        position = int(target)
-        if position < 0 or position >= len(self._calendar_period_index):
-            return None
-        return self._calendar_period_index[position]
-
     def _identify_untreated_observations(self) -> None:
         """Identify untreated observations for the training set."""
         # Untreated if: (t < G) OR (never-treated)
         is_never_treated = self.data["G"] == self.never_treated_value
-        is_pre_treatment = self.data[self.time_variable_name] < self.data["G"]
+        if self._calendar_period_index is None:
+            is_pre_treatment = self.data[self.time_variable_name] < self.data["G"]
+        else:
+            # The stored temporal lag excludes never-treated rows, whose
+            # sentinel may be incomparable with the observation times.
+            is_pre_treatment = self.data["event_time"] < 0
         self.data["_is_untreated"] = is_never_treated | is_pre_treatment
 
         # Verify we have some training data
@@ -549,27 +539,13 @@ class StaggeredDifferenceInDifferences(
         event time with no contributing cohort stays identified, matching the
         previous empty-cell result.
         """
-        has_any = False
-        has_eligible = False
-        calendar_ok = True
-        for cohort in self.cohorts:
-            period = self._calendar_period(cohort, event_time)
-            has_contributing_obs = (
-                (self.data["G"] == cohort)
-                & (self.data[self.time_variable_name] == period)
-                & (self.data["event_time"] == event_time)
-            ).any()
-            if not has_contributing_obs:
-                continue
-            has_any = True
-            if not self._cohort_has_own_untreated_support(cohort):
-                continue
-            has_eligible = True
-            if not self._is_calendar_period_identified(period):
-                calendar_ok = False
-        if not has_any:
+        rows = self.data.loc[self.data["event_time"] == event_time]
+        if rows.empty:
             return True
-        return has_eligible and calendar_ok
+        periods = rows.loc[self._event_time_mean_mask(rows), self.time_variable_name]
+        return (
+            not periods.empty and not periods.isin(self.non_identified_periods_).any()
+        )
 
     def _event_time_mean_mask(self, frame: pd.DataFrame) -> pd.Series:
         """Rows that enter an event-time mean.
@@ -1338,15 +1314,15 @@ class StaggeredDifferenceInDifferences(
         # Add horizontal line at zero
         ax.axhline(y=0, color="black", linestyle="--", linewidth=1, alpha=0.7)
 
-        # Add vertical line at event_time = 0 (treatment onset)
-        ax.axvline(x=-0.5, color="red", linestyle="-", linewidth=2, alpha=0.7)
+        onset = self._event_time_plot_boundary()
+        ax.axvline(x=onset, color="red", linestyle="-", linewidth=2, alpha=0.7)
 
         # Shade pre-treatment region
         event_min = att_et["event_time"].min()
         if event_min < 0:
             ax.axvspan(
-                event_min - 0.5,
-                -0.5,
+                event_min + onset,
+                onset,
                 alpha=0.1,
                 color="gray",
             )
@@ -1357,7 +1333,7 @@ class StaggeredDifferenceInDifferences(
         ax.set_title("Staggered DiD Event Study", fontsize=14)
         ax.legend(fontsize=LEGEND_FONT_SIZE)
 
-        # Set integer ticks for event time
+        # Show the stored lags as ticks.
         ax.set_xticks(att_et["event_time"].values)
 
         return fig, [ax]
@@ -1520,6 +1496,9 @@ class StaggeredDifferenceInDifferences(
                 "Event Time (periods relative to treatment)",
                 y_label,
             )
+        if pd.api.types.is_timedelta64_dtype(self.data[self.time_variable_name]):
+            att_gt["time"] = pd.to_timedelta(att_gt["time"]) / pd.Timedelta(days=1)
+            return att_gt, "time", "Calendar Time (days)", y_label
         return att_gt, "time", "Calendar Time", y_label
 
     def _get_group_time_placebo_data(
@@ -1635,6 +1614,12 @@ class StaggeredDifferenceInDifferences(
             cohort: axes_arr[row_idx, 0] for row_idx, cohort in enumerate(cohorts)
         }
 
+    def _event_time_plot_boundary(self) -> float:
+        """Mark onset between periods on integer grids and at zero for fractional lags."""
+        if self.data["event_time"].dropna().mod(1).ne(0).any():
+            return 0.0
+        return -0.5
+
     def _format_group_time_axis(
         self,
         ax: plt.Axes,
@@ -1646,24 +1631,20 @@ class StaggeredDifferenceInDifferences(
     ) -> None:
         """Apply shared formatting for cohort trajectory axes."""
         ax.axhline(y=0, color="black", linestyle="--", linewidth=1, alpha=0.7)
+        boundary = None
         if x_axis == "event_time":
-            ax.axvline(x=-0.5, color="red", linestyle="-", linewidth=1, alpha=0.5)
-        elif cohort is not None and pd.api.types.is_number(treatment_time):
-            ax.axvline(
-                x=treatment_time - 0.5,
-                color="red",
-                linestyle="-",
-                linewidth=1,
-                alpha=0.5,
-            )
+            boundary = self._event_time_plot_boundary()
         elif cohort is not None:
-            ax.axvline(
-                x=treatment_time,
-                color="red",
-                linestyle="-",
-                linewidth=1,
-                alpha=0.5,
-            )
+            boundary = treatment_time
+            if pd.api.types.is_timedelta64_dtype(self.data[self.time_variable_name]):
+                boundary = pd.Timedelta(treatment_time) / pd.Timedelta(days=1)
+            elif (
+                pd.api.types.is_number(treatment_time)
+                and float(treatment_time).is_integer()
+            ):
+                boundary = treatment_time + self._event_time_plot_boundary()
+        if boundary is not None:
+            ax.axvline(x=boundary, color="red", linestyle="-", linewidth=1, alpha=0.5)
         ax.set_xlabel(x_label, fontsize=12)
         ax.set_ylabel(y_label, fontsize=12)
         if cohort is None:
@@ -1686,8 +1667,9 @@ class StaggeredDifferenceInDifferences(
 
     def _attach_stored_event_time(self, att_gt: pd.DataFrame) -> pd.DataFrame:
         """Use the period lag already stored on each cohort-time cell."""
+        observed_lags = self.data.loc[self.data["event_time"].notna()]
         lags = (
-            self.data.groupby(["G", self.time_variable_name], observed=True)[
+            observed_lags.groupby(["G", self.time_variable_name], observed=True)[
                 "event_time"
             ]
             .first()

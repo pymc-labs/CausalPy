@@ -2748,8 +2748,14 @@ def test_fractional_pre_period_lag_is_not_event_time_zero():
     assert "was 6" in result.effect_summary().text
     assert "was 3.75" not in result.effect_summary().text
 
+    for fig, axes in (result.plot(show=False), result.plot_group_time(show=False)):
+        boundary = [line for line in axes[0].get_lines() if line.get_color() == "red"]
+        np.testing.assert_array_equal(boundary[0].get_xdata(), [0.0, 0.0])
+        plt.close(fig)
 
-def test_datetime_time_column_uses_period_index():
+
+@pytest.mark.parametrize("infer_treatment_time", [False, True])
+def test_datetime_time_column_uses_period_index(infer_treatment_time):
     """Month-start timestamps become period lags, not a timedelta cast."""
     months = pd.date_range("2020-01-01", periods=6, freq="MS")
     sentinel = pd.Timestamp("2099-01-01")
@@ -2773,8 +2779,14 @@ def test_datetime_time_column_uses_period_index():
         unit_variable_name="unit",
         time_variable_name="time",
         treated_variable_name="treated",
-        treatment_time_variable_name="treatment_time",
-        never_treated_value=sentinel,
+        **(
+            {}
+            if infer_treatment_time
+            else {
+                "treatment_time_variable_name": "treatment_time",
+                "never_treated_value": sentinel,
+            }
+        ),
         model=LinearRegression(),
     ).fit()
     treated = result.data[result.data["unit"] == 0]
@@ -2850,8 +2862,9 @@ def test_off_grid_treatment_time_does_not_change_headline():
     assert pd.Timestamp("2020-04-15") not in set(off_grid.data["time"])
 
 
-def test_timedelta_time_column_uses_period_index():
-    """A timedelta time column is a period index, not a float cast of the delta."""
+@pytest.mark.parametrize("infer_treatment_time", [False, True])
+def test_timedelta_time_column_uses_period_index(infer_treatment_time):
+    """A timedelta time column supports estimation and both plot scales."""
     days = pd.to_timedelta([0, 1, 2], unit="D")
     sentinel = pd.Timedelta(days=99)
     adoption = pd.Timedelta(days=1)
@@ -2874,16 +2887,31 @@ def test_timedelta_time_column_uses_period_index():
         unit_variable_name="unit",
         time_variable_name="time",
         treated_variable_name="treated",
-        treatment_time_variable_name="treatment_time",
-        never_treated_value=sentinel,
+        **(
+            {}
+            if infer_treatment_time
+            else {
+                "treatment_time_variable_name": "treatment_time",
+                "never_treated_value": sentinel,
+            }
+        ),
         model=LinearRegression(),
-    )
+    ).fit()
     assert result.data.loc[result.data["unit"] == 0, "event_time"].tolist() == [
         -1.0,
         0.0,
         1.0,
     ]
     assert result.data.loc[result.data["unit"] == 1, "event_time"].isna().all()
+    for x_axis in ("event_time", "calendar_time"):
+        fig, axes = result.plot_group_time(x_axis=x_axis, show=False)
+        fig.canvas.draw()
+        if x_axis == "calendar_time":
+            boundary = [
+                line for line in axes[0].get_lines() if line.get_color() == "red"
+            ]
+            np.testing.assert_array_equal(boundary[0].get_xdata(), [1.0, 1.0])
+        plt.close(fig)
 
 
 def test_placebo_sentence_names_fractional_lag():
@@ -2981,15 +3009,33 @@ def test_numeric_calendar_facet_marks_half_period_before_treatment():
     plt.close(fig)
 
 
-def test_calendar_period_returns_none_when_the_lag_is_not_a_period():
-    """Datetime period lookup refuses a missing, off-index, or fractional lag."""
-    result = _fit_month_panel(_month_start_effect_panel(pd.Timestamp("2020-05-01")))
-    cohort = result.cohorts[0]
-    assert result._calendar_period(cohort, 0.0) == cohort
-    assert result._calendar_period(pd.Timestamp("2099-01-01"), 0.0) is None
-    assert result._calendar_period(cohort, 0.5) is None
-    result._cohort_origin_time = lambda _cohort: pd.Timestamp("1990-01-01")
-    assert result._calendar_period(cohort, 0.0) is None
+def test_fractional_lag_uses_observed_calendar_time_for_identification():
+    """The last period has no controls even when reversing the lag rounds."""
+    rows = [
+        {
+            "unit": unit,
+            "time": time,
+            "cohort": cohort,
+            "y": 6.0 if time >= cohort else 0.0,
+        }
+        for unit, cohort in ((0, -0.6), (1, 0.1))
+        for time in (-0.7, -0.6, 0.1)
+    ]
+    with pytest.warns(UserWarning, match="No untreated observations"):
+        experiment = cp.StaggeredDifferenceInDifferences(
+            pd.DataFrame(rows),
+            formula="y ~ 1 + C(unit) + C(time)",
+            unit_variable_name="unit",
+            time_variable_name="time",
+            treatment_time_variable_name="cohort",
+            model=LinearRegression(fit_intercept=False),
+        ).fit()
+
+    event_time = experiment.result.att_event_time
+    row = event_time.loc[event_time["event_time"] > 0].iloc[0]
+    assert row["event_time"] == pytest.approx(0.7)
+    assert not row["identified"]
+    assert pd.isna(row["att"])
 
 
 def test_named_event_time_unwraps_numpy_scalar():
