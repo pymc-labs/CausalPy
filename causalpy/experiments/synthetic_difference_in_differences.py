@@ -154,6 +154,11 @@ class SyntheticDifferenceInDifferences(
         pandas_data.index.name = "obs_ind"
         self.data = pandas_data
         self.input_validation(pandas_data, treatment_time)
+        overlap = sorted(set(control_units) & set(treated_units))
+        if overlap:
+            raise ValueError(
+                f"control_units and treated_units overlap: {', '.join(overlap)}."
+            )
         self.treatment_time = treatment_time
         self.control_units = control_units
         self.labels = control_units
@@ -190,6 +195,8 @@ class SyntheticDifferenceInDifferences(
             The time when treatment occurred, should be in reference to the
             data index.
         """
+        if not data.index.is_unique or not data.index.is_monotonic_increasing:
+            raise ValueError("data.index must be unique and monotonically increasing.")
         validate_treatment_time_against_index(data.index, treatment_time)
 
     def _prepare_data(self) -> None:
