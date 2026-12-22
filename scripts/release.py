@@ -24,7 +24,10 @@ from pathlib import Path
 
 VERSION_PATH = Path("causalpy/version.py")
 VERSION_LINE = re.compile(r'^__version__ = "([^"]+)"\s*$', re.M)
-RELEASE_VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+RELEASE_VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", re.ASCII)
+PUBLISH_VERSION = re.compile(
+    rf"{RELEASE_VERSION.pattern}(?:rc(?:0|[1-9]\d*))?", re.ASCII
+)
 PARTS = ("patch", "minor", "major")
 TOKEN_ENV = ("GITHUB_TOKEN", "GH_TOKEN")
 
@@ -142,26 +145,24 @@ def read_version_at(root: Path, spec: str) -> str:
     return read_version(text)
 
 
-def require_release_version(version: str, *, action: str) -> tuple[int, int, int]:
-    match = RELEASE_VERSION.fullmatch(version)
-    if match is None:
-        if action == "bump":
-            raise ReleaseError(
-                f"Refusing to bump {version}: version is not MAJOR.MINOR.PATCH.\n"
-                "Fix: set a release version in causalpy/version.py first. "
-                "Do not guess a bump off a pre-release."
-            )
+def require_publish_version(version: str) -> None:
+    if PUBLISH_VERSION.fullmatch(version) is None:
         raise ReleaseError(
-            f"Refusing to publish: tag {version} would not equal a "
-            "MAJOR.MINOR.PATCH package version.\n"
-            "Fix: set a release version in causalpy/version.py first. "
-            "Do not guess a bump off a pre-release."
+            f"Refusing to publish: {version!r} is not a canonical "
+            "MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCHrcN version.\n"
+            "Fix: set a supported version in causalpy/version.py through a pull request."
         )
-    return tuple(int(part) for part in match.groups())
 
 
 def next_version(version: str, part: str) -> str:
-    major, minor, patch = require_release_version(version, action="bump")
+    match = RELEASE_VERSION.fullmatch(version)
+    if match is None:
+        raise ReleaseError(
+            f"Refusing to bump {version}: version is not MAJOR.MINOR.PATCH.\n"
+            "Fix: set a release version in causalpy/version.py first. "
+            "Do not guess a bump off a pre-release."
+        )
+    major, minor, patch = (int(number) for number in match.groups())
     if part == "patch":
         return f"{major}.{minor}.{patch + 1}"
     if part == "minor":
@@ -561,7 +562,7 @@ def cmd_publish(root: Path) -> None:
     version = refuse_tag_mismatch(root)
     require_clean(root, action="publish")
     fetch_main(root, action="publish")
-    require_release_version(version, action="publish")
+    require_publish_version(version)
     if not is_merged_bump(root, version):
         raise ReleaseError(
             f"Refusing to publish: main is not the merged bump for {version}.\n"
@@ -605,6 +606,9 @@ def cmd_publish(root: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
+        if len(args) == 2 and args[0] == "validate-tag":
+            require_publish_version(args[1])
+            return 0
         root = repo_root()
         if len(args) == 2 and args[0] == "bump":
             cmd_bump(root, args[1])
@@ -613,7 +617,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             raise ReleaseError(
                 "Usage: python scripts/release.py bump {patch|minor|major}\n"
-                "       python scripts/release.py publish"
+                "       python scripts/release.py publish\n"
+                "       python scripts/release.py validate-tag <tag>"
             )
     except ReleaseError as exc:
         print(exc, file=sys.stderr)

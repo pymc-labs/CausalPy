@@ -26,9 +26,11 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "release.py"
+WORKFLOW = REPO / ".github" / "workflows" / "release.yml"
 REAL_GIT = shutil.which("git")
 assert REAL_GIT is not None
 
@@ -330,9 +332,12 @@ def test_bump_refuses_when_gh_is_missing(tmp_path: Path) -> None:
     assert _git(repo, "branch", "--list").stdout.strip() == "* main"
 
 
-def test_publish_pushes_bare_tag_without_github_token(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", ["1.2.4", "1.2.4rc2", "1.2.4rc10"])
+def test_publish_pushes_bare_tag_without_github_token(
+    tmp_path: Path, version: str
+) -> None:
     repo = _init_repo(tmp_path, "1.2.3")
-    _set_version_and_commit(repo, "1.2.4")
+    _set_version_and_commit(repo, version)
     env, push_log, gh_log = _fake_env(tmp_path)
     start = _sha(repo)
     subject = _git(repo, "log", "-1", "--format=%s").stdout.strip()
@@ -340,18 +345,20 @@ def test_publish_pushes_bare_tag_without_github_token(tmp_path: Path) -> None:
     result = _release(repo, env, "publish")
 
     assert result.returncode == 0, result.stderr
-    assert "Pushed tag 1.2.4" in result.stdout
+    assert f"Pushed tag {version}" in result.stdout
     assert _sha(repo) == start
     assert _sha(repo, "origin/main") == start
     assert _git(repo, "status", "--porcelain").stdout == ""
     assert _git(repo, "log", "-1", "--format=%s").stdout.strip() == subject
     remote = _git(repo, "ls-remote", "--tags", "origin").stdout
-    assert "refs/tags/1.2.4" in remote
-    assert "refs/tags/v1.2.4" not in remote
+    assert f"refs/tags/{version}" in remote
+    assert f"refs/tags/v{version}" not in remote
+    assert _sha(repo, f"refs/tags/{version}^{{commit}}") == start
+    assert _git(repo, "cat-file", "-t", f"refs/tags/{version}").stdout.strip() == "tag"
     pushes = push_log.read_text(encoding="utf-8")
     assert "GITHUB_TOKEN=<unset>" in pushes
     assert "GH_TOKEN=<unset>" in pushes
-    assert "refs/tags/1.2.4" in pushes
+    assert f"refs/tags/{version}" in pushes
     assert "origin main" not in pushes
     assert not gh_log.exists()
 
@@ -373,9 +380,12 @@ def test_publish_accepts_merge_commit(tmp_path: Path) -> None:
     assert not gh_log.exists()
 
 
-def test_publish_refuses_when_main_is_not_the_merged_bump(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", ["1.2.4", "1.2.4rc2"])
+def test_publish_refuses_when_main_is_not_the_merged_bump(
+    tmp_path: Path, version: str
+) -> None:
     repo = _init_repo(tmp_path, "1.2.3")
-    _set_version_and_commit(repo, "1.2.4")
+    _set_version_and_commit(repo, version)
     (repo / "README").write_text("later\n", encoding="utf-8")
     _git(repo, "add", "README")
     _git(repo, "commit", "-m", "later")
@@ -434,21 +444,105 @@ def test_publish_refuses_when_tag_would_not_equal_package_version(
     assert _git(repo, "tag", "--list").stdout == ""
 
 
-def test_publish_refuses_prerelease_and_unpushed_main(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "version",
+    [
+        "1.2.4a1",
+        "1.2.4b1",
+        "1.2.4rc",
+        "1.2.4rc02",
+        "1.2.4RC2",
+        "1.2.4-rc2",
+        "1.2.4rc2.post1",
+        "v1.2.4rc2",
+        "01.2.4rc2",
+        "1.2.04",
+        "1.2.4rc1٢",
+    ],
+)
+def test_publish_and_validate_tag_refuse_unsupported_versions(
+    tmp_path: Path, version: str
+) -> None:
     repo = _init_repo(tmp_path, "1.2.3")
-    _set_version_and_commit(repo, "1.0.0rc1")
+    _set_version_and_commit(repo, version)
     env, push_log, _gh_log = _fake_env(tmp_path)
 
-    prerelease = _release(repo, env, "publish")
+    result = _release(repo, env, "publish")
+    validation = _release(repo, env, "validate-tag", version)
 
-    assert prerelease.returncode == 2
-    assert "set a release version in causalpy/version.py first" in prerelease.stderr
+    assert result.returncode == 2
+    assert validation.returncode == 2
+    assert "MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCHrcN" in result.stderr
+    assert validation.stderr == result.stderr
     assert not push_log.exists()
     assert _git(repo, "tag", "--list").stdout == ""
 
-    _git(repo, "checkout", "HEAD~1", "--", "causalpy/version.py")
-    _git(repo, "commit", "-m", "restore")
-    _set_version_and_commit(repo, "1.2.4", push=False)
+
+@pytest.mark.parametrize("version", ["0.0.0", "1.2.4", "1.2.4rc0", "10.20.30rc12"])
+def test_validate_tag_accepts_canonical_versions_without_checkout(
+    tmp_path: Path, version: str
+) -> None:
+    env, _push_log, _gh_log = _fake_env(tmp_path)
+
+    result = _release(tmp_path, env, "validate-tag", version)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_workflow_publishes_only_stable_and_candidate_tag_pushes() -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    triggers = workflow[True]  # PyYAML reads the bare key `on` as True.
+    assert triggers == {
+        "workflow_dispatch": None,
+        "pull_request": {"branches": ["main"]},
+        "push": {
+            "branches": ["main"],
+            "tags": ["[0-9]+.[0-9]+.[0-9]+", "[0-9]+.[0-9]+.[0-9]+rc[0-9]+"],
+        },
+    }
+    tag_push = "github.event_name == 'push' && github.ref_type == 'tag'"
+    jobs = workflow["jobs"]
+    (validation,) = [
+        step
+        for step in jobs["build"]["steps"]
+        if step.get("name") == "Validate release tag"
+    ]
+    assert validation["if"] == tag_push
+    assert (
+        validation["run"] == 'python scripts/release.py validate-tag "$GITHUB_REF_NAME"'
+    )
+    for name in ("test", "publish", "create-release"):
+        assert jobs[name]["if"] == tag_push
+        assert "build" in jobs[name]["needs"]
+    assert "test" in jobs["publish"]["needs"]
+    assert jobs["publish"]["environment"] == "release"
+
+
+@pytest.mark.parametrize(
+    ("version", "flags"),
+    [("1.2.4", ""), ("1.2.4rc2", " --prerelease --latest=false")],
+)
+def test_github_release_uses_prerelease_flags_only_for_candidates(
+    tmp_path: Path, version: str, flags: str
+) -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    (step,) = [
+        step for step in workflow["jobs"]["create-release"]["steps"] if "run" in step
+    ]
+    env, _push_log, gh_log = _fake_env(tmp_path)
+    env["GITHUB_REF_NAME"] = version
+
+    _run(["/bin/bash", "-e", "-c", step["run"]], cwd=tmp_path, env=env)
+
+    assert gh_log.read_text(encoding="utf-8").strip() == (
+        f"release create {version} --verify-tag --generate-notes --title {version}{flags}"
+    )
+
+
+def test_publish_refuses_unpushed_main(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "1.2.3")
+    env, push_log, _gh_log = _fake_env(tmp_path)
+    _set_version_and_commit(repo, "1.2.4rc2", push=False)
     ahead = _sha(repo)
 
     unpushed = _release(repo, env, "publish")
@@ -457,6 +551,7 @@ def test_publish_refuses_prerelease_and_unpushed_main(tmp_path: Path) -> None:
     assert "does not match" in unpushed.stderr
     assert "does not commit" in unpushed.stderr
     assert _sha(repo) == ahead
+    assert not push_log.exists()
     assert _git(repo, "tag", "--list").stdout == ""
 
 
