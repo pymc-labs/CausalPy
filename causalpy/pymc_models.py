@@ -3788,3 +3788,594 @@ class StateSpaceTimeSeries(PyMCModel):
         """
         # Use base class implementation - X is accepted but not used by predict()
         return super().score(X, y, coords)
+
+
+#: Observation-aligned integer position arrays every ETWFE mapping must carry.
+_ETWFE_INDEX_KEYS: tuple[str, ...] = ("unit_idx", "time_idx", "cohort_idx", "ev_idx")
+
+#: Keys of the ETWFE ``X`` mapping that are always required.
+_ETWFE_REQUIRED_KEYS: tuple[str, ...] = (
+    "X",
+    *_ETWFE_INDEX_KEYS,
+    "effect_indicator",
+    "att_weights",
+)
+
+#: Mundlak treatment means. Present in the ``X`` mapping exactly when the fit
+#: uses ``conditioning="mundlak"``.
+_ETWFE_MUNDLAK_KEYS: tuple[str, ...] = ("dbar_unit", "dbar_time")
+
+
+def _etwfe_conditioning(X: dict[str, xr.DataArray]) -> Literal["dummy", "mundlak"]:
+    """Read the conditioning variant off an ETWFE ``X`` mapping.
+
+    The Mundlak means are the only inputs that differ between the two variants,
+    so their presence *is* the choice: both present means ``"mundlak"``, neither
+    means ``"dummy"``.
+
+    Raises
+    ------
+    ValueError
+        If only one of ``dbar_unit`` and ``dbar_time`` is supplied.
+    """
+    present = [key for key in _ETWFE_MUNDLAK_KEYS if key in X]
+    if len(present) == len(_ETWFE_MUNDLAK_KEYS):
+        return "mundlak"
+    if not present:
+        return "dummy"
+    raise ValueError(
+        "conditioning='mundlak' requires both dbar_unit and dbar_time; "
+        f"got only {present[0]}."
+    )
+
+
+def _validate_att_weights(
+    att_weights: np.ndarray,
+    effect_indicator: np.ndarray,
+    cohort_idx: np.ndarray,
+    ev_idx: np.ndarray,
+) -> None:
+    """Check the ATT weight matrix before it is baked into the model graph.
+
+    The in-model ``att`` deterministic sums ``tau * att_weights`` over the
+    *entire* ``(cohorts, ev)`` surface, including cells that carry no treated
+    observations. Those cells still have a ``tau`` value -- drawn from the
+    shared event-time profile rather than informed by data -- so the headline
+    ATT is only meaningful because the weights are exactly zero there.
+
+    That invariant holds by construction today (the weights are treated-cell
+    counts), but it is the single assumption the headline estimand rests on,
+    and nothing else in the model would notice if a future change broke it.
+    These checks are cheap and run once per build.
+
+    Parameters
+    ----------
+    att_weights : numpy.ndarray
+        ``(n_cohorts, n_ev)`` weight matrix.
+    effect_indicator : numpy.ndarray
+        0/1 array marking cells that carry an effect parameter.
+    cohort_idx, ev_idx : numpy.ndarray
+        Observation-aligned position arrays into ``att_weights``.
+
+    Raises
+    ------
+    ValueError
+        If the weights are negative, do not sum to one, or place mass on a
+        cell with no in-scope observation behind it.
+    """
+    weights = np.asarray(att_weights, dtype=float)
+    if np.any(weights < 0) or not np.all(np.isfinite(weights)):
+        raise ValueError(
+            "att_weights must be finite and non-negative; got "
+            f"min={np.nanmin(weights)}."
+        )
+    total = weights.sum()
+    if not np.isclose(total, 1.0):
+        raise ValueError(f"att_weights must sum to 1.0, got {total!r}.")
+
+    # Every cell carrying weight must have at least one in-scope observation,
+    # otherwise the ATT would be reading a prior-only tau.
+    occupied = np.zeros_like(weights, dtype=bool)
+    in_scope = np.asarray(effect_indicator) == 1
+    occupied[np.asarray(cohort_idx)[in_scope], np.asarray(ev_idx)[in_scope]] = True
+    leaking = np.argwhere((weights > 0) & ~occupied)
+    if leaking.size:
+        cells = ", ".join(f"(cohort={g}, ev={k})" for g, k in leaking[:5])
+        raise ValueError(
+            f"att_weights place mass on {len(leaking)} (cohort, event time) "
+            f"cell(s) with no in-scope observation: {cells}. The in-model ATT "
+            "would read a prior-only tau there."
+        )
+
+
+class ETWFERegression(PyMCModel):
+    r"""Extended two-way fixed effects (ETWFE) regression for staggered adoption.
+
+    This is the Wooldridge (2021) / Mundlak (1978) *structural* phrasing of the
+    staggered difference-in-differences estimand: a saturated regression with one
+    treatment effect per (adoption cohort, event time) cell.
+
+    .. math::
+
+        \mu_{it} &= \alpha_i + \beta_t
+            + E_{it}\,\tau_{g(i),\,k(i,t)}
+            \;(+\; \gamma_u \bar{D}_i + \gamma_t \bar{D}_t)
+            \;(+\; X_{it}\beta) \\
+        \bar{\tau}_k &\sim \mathrm{Normal}(0, \cdot) \\
+        \sigma_{dev} &\sim \mathrm{HalfNormal}(\cdot) \\
+        d_{gk} &\sim \mathrm{Normal}(0, 1) \\
+        \tau_{gk} &= \bar{\tau}_k + \sigma_{dev}\, d_{gk} \\
+        \mathrm{ATT} &= \sum_{g,k} w_{gk}\, \tau_{gk} \\
+        y_{it} &\sim \mathrm{Normal}(\mu_{it}, \sigma)
+
+    The aggregated ATT is a :func:`pymc.Deterministic` **inside** the model, so it
+    arrives with its own posterior rather than being reconstructed from differenced
+    posterior predictive draws after the fact. That is the point of this estimator.
+
+    The cohort effects :math:`\tau_{gk}` are partially pooled towards a common
+    event-time profile :math:`\bar{\tau}_k` via a non-centred parameterisation.
+
+    Notes
+    -----
+    The constructor is inherited unchanged from :class:`PyMCModel`, taking
+    ``sample_kwargs`` (forwarded to :func:`pymc.sample`), ``priors``, a
+    dictionary of :class:`pymc_extras.prior.Prior` objects, and
+    ``prior_sample_kwargs``. Recognised prior keys are ``alpha_dummy``,
+    ``beta_t_dummy``, ``mu_a``, ``sd_a``, ``a_z``, ``sd_bt``, ``beta_t_mundlak``,
+    ``g_u``, ``g_t``, ``tau_bar``, ``sd_dev``, ``dev``, ``beta`` and ``y_hat``.
+
+    **All panel structure arrives as mapping inputs**, not through ``__init__``.
+    :meth:`build_mapping` (and the eager :meth:`fit_mapping`) take ``X`` as a
+    dictionary of :class:`xarray.DataArray` carrying the covariate matrix
+    ``"X"`` (dims ``["obs_ind", "coeffs"]``, possibly zero columns), the
+    integer position arrays ``"unit_idx"``, ``"time_idx"``, ``"cohort_idx"`` and
+    ``"ev_idx"``, the 0/1 ``"effect_indicator"`` (all on ``obs_ind``) and the
+    ``"att_weights"`` matrix (dims ``["cohorts", "ev"]``); ``y`` is
+    ``{"y": outcome}`` with dims ``["obs_ind", "treated_units"]``. This keeps the
+    constructor identical to :class:`PyMCModel`, so :meth:`PyMCModel._clone`
+    (and hence :class:`causalpy.checks.prior_sensitivity.PriorSensitivity`)
+    works unchanged.
+
+    **Conditioning variants.** Supplying the centred Mundlak treatment means
+    ``"dbar_unit"`` and ``"dbar_time"`` in ``X`` selects
+    ``conditioning="mundlak"``; omitting both selects ``conditioning="dummy"``.
+    The dummy variant gives every unit a free intercept and gives ``beta_t`` a
+    fixed-scale ``ZeroSumNormal``. The Mundlak variant replaces the free
+    intercepts with a non-centred hierarchical intercept (``mu_a``, ``sd_a``,
+    ``a_z``), learns the scale of ``beta_t`` (``sd_bt``), and adds the Mundlak
+    means with coefficients ``g_u`` and ``g_t``.
+
+    **``g_t`` must not be interpreted.** ``dbar_time`` is a deterministic function
+    of :math:`t` alone, so it lies exactly in the span of the time effects
+    ``beta_t``. ``g_t`` is therefore identified only by its prior; its posterior
+    carries no information about the data. This is a property of the Mundlak
+    device, not a bug. **The ATT is unaffected**: ``tau`` is identified off
+    within-cell variation, which is orthogonal to any function of :math:`t` alone.
+    ``g_u`` is better behaved (the unit intercepts are only partially pooled, so
+    shrinkage identifies it), but it is a nuisance parameter and shares a funnel
+    with ``mu_a``/``sd_a``.
+
+    **Pass centred** ``dbar_unit`` **and** ``dbar_time``. Subtracting their means
+    orthogonalises ``g_u`` against ``mu_a`` and improves geometry. It does not
+    change the estimand.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import xarray as xr
+    >>> from causalpy.pymc_models import ETWFERegression
+    >>> n_units, n_periods = 6, 4
+    >>> n = n_units * n_periods
+    >>> obs = {"obs_ind": np.arange(n)}
+    >>> unit_idx = np.repeat(np.arange(n_units), n_periods)
+    >>> time_idx = np.tile(np.arange(n_periods), n_units)
+    >>> # units 0-2 adopt at t=2, units 3-5 never adopt: a single cohort, so
+    >>> # every row maps to cohort column 0
+    >>> effect_indicator = ((unit_idx < 3) & (time_idx >= 2)).astype(float)
+    >>> X = {
+    ...     "X": xr.DataArray(
+    ...         np.empty((n, 0)),
+    ...         dims=["obs_ind", "coeffs"],
+    ...         coords={**obs, "coeffs": []},
+    ...     ),
+    ...     "unit_idx": xr.DataArray(unit_idx, dims="obs_ind", coords=obs),
+    ...     "time_idx": xr.DataArray(time_idx, dims="obs_ind", coords=obs),
+    ...     "cohort_idx": xr.DataArray(np.zeros(n, dtype=int), dims="obs_ind"),
+    ...     "ev_idx": xr.DataArray(
+    ...         np.where(effect_indicator > 0, time_idx - 2, 0), dims="obs_ind"
+    ...     ),
+    ...     "effect_indicator": xr.DataArray(effect_indicator, dims="obs_ind"),
+    ...     "att_weights": xr.DataArray(
+    ...         np.array([[0.5, 0.5]]), dims=["cohorts", "ev"]
+    ...     ),
+    ... }
+    >>> rng = np.random.default_rng(42)
+    >>> y = {
+    ...     "y": xr.DataArray(
+    ...         rng.normal(size=(n, 1)),
+    ...         dims=["obs_ind", "treated_units"],
+    ...         coords={**obs, "treated_units": ["unit_0"]},
+    ...     )
+    ... }
+    >>> coords = {
+    ...     "obs_ind": np.arange(n),
+    ...     "treated_units": ["unit_0"],
+    ...     "coeffs": [],
+    ...     "units": np.arange(n_units),
+    ...     "periods": np.arange(n_periods),
+    ...     "cohorts": [2],
+    ...     "ev": [0, 1],
+    ... }
+    >>> model = ETWFERegression(sample_kwargs={"progressbar": False})
+    >>> model.build_mapping(X, y, coords)
+    >>> "att" in model.named_vars
+    True
+    """
+
+    # NOTE ON PRIORS. ``PyMCModel.build`` merges defaults -> data-derived ->
+    # user, so a key present in both ``default_priors`` and ``priors_from_data``
+    # takes the data-driven value. Every scale-adaptive prior lives in
+    # ``priors_from_data`` only; ``default_priors`` holds just the genuinely
+    # scale-free ones, so the two never overlap and the precedence never has to
+    # be reasoned about. User-supplied ``priors=`` win in all cases.
+    default_priors: dict[str, Prior] = {
+        # Non-centred standard normals: unit scale by construction.
+        "a_z": Prior("Normal", mu=0, sigma=1, dims="units"),
+        "dev": Prior("Normal", mu=0, sigma=1, dims=("cohorts", "ev")),
+        # Scale comes from ``sd_bt``, injected in ``build_model``.
+        "beta_t_mundlak": Prior("ZeroSumNormal", dims="periods"),
+    }
+
+    def priors_from_data(self, X, y) -> dict[str, Any]:
+        """Build scale-adaptive priors from the outcome's location and spread.
+
+        .. note::
+           Priors adapt to the scale of ``y`` only -- the covariate matrix is not
+           inspected. The ``beta`` prior is therefore ``Normal(0, 2 * sd_y)``,
+           which is weakly informative when covariates are roughly unit-scale and
+           becomes tight (relative to the plausible coefficient magnitude) when
+           they are not. Standardise covariates before passing them, or override
+           the ``beta`` prior explicitly, if they span very different scales.
+
+        Parameters
+        ----------
+        X : dict of str to xarray.DataArray
+            The ETWFE input mapping. Not inspected.
+        y : dict of str to xarray.DataArray
+            ``{"y": outcome}`` with dims ``["obs_ind", "treated_units"]``.
+
+        Returns
+        -------
+        dict
+            Mapping of prior name to :class:`pymc_extras.prior.Prior`.
+        """
+        y_values = np.asarray(y["y"] if isinstance(y, dict) else y, dtype=float)
+        sd_y = float(np.std(y_values))
+        mean_y = float(np.mean(y_values))
+        if not np.isfinite(sd_y) or sd_y <= 0.0:
+            # Degenerate outcome (constant, or a single observation). Fall back to a
+            # unit scale so the model still builds.
+            sd_y = 1.0
+        if not np.isfinite(mean_y):  # pragma: no cover - defensive
+            mean_y = 0.0
+
+        return {
+            # --- conditioning="dummy" -------------------------------------------
+            "alpha_dummy": Prior("Normal", mu=mean_y, sigma=2 * sd_y, dims="units"),
+            "beta_t_dummy": Prior("ZeroSumNormal", sigma=sd_y, dims="periods"),
+            # --- conditioning="mundlak" -----------------------------------------
+            "mu_a": Prior("Normal", mu=mean_y, sigma=2 * sd_y),
+            "sd_a": Prior("HalfNormal", sigma=sd_y),
+            "sd_bt": Prior("HalfNormal", sigma=sd_y),
+            "g_u": Prior("Normal", mu=0, sigma=sd_y),
+            "g_t": Prior("Normal", mu=0, sigma=sd_y),
+            # --- treatment effect surface ---------------------------------------
+            "tau_bar": Prior("Normal", mu=0, sigma=sd_y, dims="ev"),
+            "sd_dev": Prior("HalfNormal", sigma=0.5 * sd_y),
+            # --- covariates and likelihood ---------------------------------------
+            "beta": Prior(
+                "Normal", mu=0, sigma=2 * sd_y, dims=("treated_units", "coeffs")
+            ),
+            "y_hat": Prior(
+                "Normal",
+                sigma=Prior("HalfNormal", sigma=sd_y, dims="treated_units"),
+                dims=("obs_ind", "treated_units"),
+            ),
+        }
+
+    def build_mapping(
+        self,
+        X: dict[str, xr.DataArray],
+        y: dict[str, xr.DataArray],
+        coords: dict[str, Any] | None = None,
+    ) -> None:
+        """Validate the ETWFE inputs and construct the graph without sampling.
+
+        Parameters
+        ----------
+        X : dict of str to xarray.DataArray
+            The covariate matrix and panel index arrays; see the class Notes.
+        y : dict of str to xarray.DataArray
+            ``{"y": outcome}`` with dims ``["obs_ind", "treated_units"]``.
+        coords : dict, optional
+            Must supply ``obs_ind``, ``treated_units``, ``units``, ``periods``,
+            ``cohorts`` and ``ev``; plus ``coeffs`` when ``X["X"]`` has columns.
+
+        Raises
+        ------
+        TypeError
+            If ``X`` or ``y`` is not a mapping of :class:`xarray.DataArray`.
+        ValueError
+            If a required key is missing, only one Mundlak mean is supplied, or
+            the ATT weights are malformed.
+        """
+        if not all(
+            isinstance(data, dict)
+            and all(
+                isinstance(key, str) and isinstance(value, xr.DataArray)
+                for key, value in data.items()
+            )
+            for data in (X, y)
+        ):
+            raise TypeError(
+                "ETWFERegression takes X and y as dictionaries mapping strings to "
+                "xarray.DataArray objects; see the class docstring."
+            )
+        missing = [key for key in _ETWFE_REQUIRED_KEYS if key not in X]
+        if "y" not in y:
+            missing.append("y (in the y mapping)")
+        if missing:
+            raise ValueError(f"ETWFERegression inputs are missing {missing}.")
+        _etwfe_conditioning(X)
+        _validate_att_weights(
+            X["att_weights"].values,
+            X["effect_indicator"].values,
+            X["cohort_idx"].values,
+            X["ev_idx"].values,
+        )
+        self._n_treated_units = y["y"].sizes.get("treated_units", 1)
+        self.build(X=X, y=y, coords=coords)
+
+    def fit_mapping(
+        self,
+        X: dict[str, xr.DataArray],
+        y: dict[str, xr.DataArray],
+        coords: dict[str, Any] | None = None,
+    ) -> xr.DataTree:
+        """Build the graph, then sample the prior and posterior phases.
+
+        The eager convenience entry point for direct model users; experiments
+        drive the phases separately through their own lazy lifecycle.
+
+        Parameters
+        ----------
+        X : dict of str to xarray.DataArray
+            The covariate matrix and panel index arrays; see the class Notes.
+        y : dict of str to xarray.DataArray
+            ``{"y": outcome}`` with dims ``["obs_ind", "treated_units"]``.
+        coords : dict, optional
+            Coordinate metadata; see :meth:`build_mapping`.
+
+        Returns
+        -------
+        xr.DataTree
+            DataTree with ``prior``, ``prior_predictive``, ``posterior`` and
+            ``posterior_predictive`` groups. The posterior predictive group
+            contains both ``y_hat`` and ``mu``.
+        """
+        self.build_mapping(X=X, y=y, coords=coords)
+        self.sample_prior_predictive()
+        return self.sample_posterior()
+
+    def fit(
+        self,
+        X: xr.DataArray | dict[str, xr.DataArray],
+        y: xr.DataArray | dict[str, xr.DataArray],
+        coords: dict[str, Any] | None = None,
+    ) -> xr.DataTree:
+        """Fit from mapping inputs; ETWFE has no plain-array form.
+
+        Parameters
+        ----------
+        X : dict of str to xarray.DataArray
+            The covariate matrix and panel index arrays; see the class Notes.
+        y : dict of str to xarray.DataArray
+            ``{"y": outcome}`` with dims ``["obs_ind", "treated_units"]``.
+        coords : dict, optional
+            Coordinate metadata; see :meth:`build_mapping`.
+
+        Raises
+        ------
+        TypeError
+            If ``X`` or ``y`` is a plain array rather than a mapping.
+        """
+        if isinstance(X, dict) and isinstance(y, dict):
+            return self.fit_mapping(X, y, coords)
+        raise TypeError(
+            "ETWFERegression needs the panel index arrays alongside X and y, so it "
+            "only accepts mapping inputs; see the class docstring."
+        )
+
+    def build_model(self, X, y, coords: dict[str, Any] | None) -> None:
+        """Define the ETWFE PyMC model from already-validated mapping inputs.
+
+        Called by :meth:`PyMCModel.build` after the prior merge; use
+        :meth:`build_mapping`, which validates the inputs first.
+
+        Parameters
+        ----------
+        X : dict of str to xarray.DataArray
+            The covariate matrix and panel index arrays; see the class Notes.
+            A zero-column ``X["X"]`` creates no ``X`` data node and no ``beta``.
+        y : dict of str to xarray.DataArray
+            ``{"y": outcome}`` with dims ``["obs_ind", "treated_units"]``.
+        coords : dict or None
+            Coordinate names for the model's named dimensions.
+        """
+        conditioning = _etwfe_conditioning(X)
+        priors = self.priors
+        covariates = X["X"]
+        n_covariates = int(covariates.shape[1]) if covariates.ndim > 1 else 0
+
+        with self:
+            self.add_coords(coords)
+
+            y_ = pm.Data("y", y["y"], dims=["obs_ind", "treated_units"])
+            unit_idx_, time_idx_, cohort_idx_, ev_idx_ = (
+                pm.Data(name, np.asarray(X[name]).astype("int32"), dims="obs_ind")
+                for name in _ETWFE_INDEX_KEYS
+            )
+            effect_indicator_ = pm.Data(
+                "effect_indicator",
+                np.asarray(X["effect_indicator"], dtype=float),
+                dims="obs_ind",
+            )
+            att_weights_ = pm.Data(
+                "att_weights",
+                np.asarray(X["att_weights"], dtype=float),
+                dims=("cohorts", "ev"),
+            )
+
+            # --- two-way effects ------------------------------------------------
+            if conditioning == "dummy":
+                alpha = priors["alpha_dummy"].create_variable("alpha")
+                beta_t = priors["beta_t_dummy"].create_variable("beta_t")
+            else:
+                mu_a = priors["mu_a"].create_variable("mu_a")
+                sd_a = priors["sd_a"].create_variable("sd_a")
+                a_z = priors["a_z"].create_variable("a_z")
+                alpha = pm.Deterministic("alpha", mu_a + sd_a * a_z, dims="units")
+                beta_t = self._create_beta_t_mundlak(priors)
+
+            mu_lin = alpha[unit_idx_] + beta_t[time_idx_]
+
+            # --- Mundlak treatment means -----------------------------------------
+            if conditioning == "mundlak":
+                dbar_unit_ = pm.Data(
+                    "dbar_unit", np.asarray(X["dbar_unit"], dtype=float), dims="obs_ind"
+                )
+                dbar_time_ = pm.Data(
+                    "dbar_time", np.asarray(X["dbar_time"], dtype=float), dims="obs_ind"
+                )
+                g_u = priors["g_u"].create_variable("g_u")
+                g_t = priors["g_t"].create_variable("g_t")
+                mu_lin = mu_lin + g_u * dbar_unit_ + g_t * dbar_time_
+
+            # --- treatment effect surface -----------------------------------------
+            tau_bar = priors["tau_bar"].create_variable("tau_bar")
+            sd_dev = priors["sd_dev"].create_variable("sd_dev")
+            dev = priors["dev"].create_variable("dev")
+            tau = pm.Deterministic(
+                "tau", tau_bar + sd_dev * dev, dims=("cohorts", "ev")
+            )
+            # The in-model ATT: a parameter with its own posterior, not a post-hoc
+            # residual assembled by differencing posterior predictive draws.
+            pm.Deterministic("att", (tau * att_weights_).sum())
+
+            mu_lin = mu_lin + effect_indicator_ * tau[cohort_idx_, ev_idx_]
+
+            # --- covariates --------------------------------------------------------
+            if n_covariates > 0:
+                X_ = pm.Data("X", covariates, dims=["obs_ind", "coeffs"])
+                # ``beta`` keeps the codebase-wide ``(treated_units, coeffs)``
+                # dims so it reads like any other coefficient vector. ETWFE is a
+                # single-outcome estimator, so ``treated_units`` is always
+                # length 1 and only ``beta[0]`` is ever used.
+                beta = priors["beta"].create_variable("beta")
+                mu_lin = mu_lin + pt.dot(X_, beta[0])
+
+            # The [:, None] broadcast satisfies the codebase-wide 2-D
+            # (obs_ind, treated_units) convention that predict/score and the
+            # downstream impact machinery rely on.
+            # See BayesianBasisExpansionTimeSeries.build_model.
+            mu = pm.Deterministic(
+                "mu", mu_lin[:, None], dims=["obs_ind", "treated_units"]
+            )
+            priors["y_hat"].create_likelihood_variable("y_hat", mu=mu, observed=y_)
+
+    @staticmethod
+    def _create_beta_t_mundlak(priors: dict[str, Any]) -> Any:
+        """Create ``beta_t`` for the Mundlak variant, with a learned scale.
+
+        When the ``beta_t_mundlak`` prior does not specify its own ``sigma`` (the
+        default), a separate ``sd_bt`` variable is created from the ``sd_bt`` prior
+        and injected as the scale. A user who overrides ``beta_t_mundlak`` with an
+        explicit ``sigma`` takes full control and no ``sd_bt`` variable is made.
+        """
+        beta_t_prior = priors["beta_t_mundlak"]
+        if "sigma" in beta_t_prior.parameters:
+            return beta_t_prior.create_variable("beta_t")
+        sd_bt = priors["sd_bt"].create_variable("sd_bt")
+        return Prior(
+            beta_t_prior.distribution,
+            dims=beta_t_prior.dims,
+            **{**beta_t_prior.parameters, "sigma": sd_bt},
+        ).create_variable("beta_t")
+
+    def _ppc_var_names(self) -> list[str] | None:
+        """Draw ``mu`` alongside ``y_hat`` in the posterior predictive group."""
+        return ["y_hat", "mu"]
+
+    def _data_setter(self, X: xr.DataArray) -> None:
+        """Not supported: the design is bound to the panel used at build time.
+
+        Raises
+        ------
+        NotImplementedError
+            Always. ``unit_idx``, ``time_idx``, ``cohort_idx``, ``ev_idx``,
+            ``effect_indicator``, ``dbar_unit`` and ``dbar_time`` are all bound to
+            the specific panel supplied at build time, and none of them can be
+            derived from a bare ``X``.
+        """
+        raise NotImplementedError(
+            "ETWFERegression does not support out-of-sample prediction. Every index "
+            "array (unit_idx, time_idx, cohort_idx, ev_idx, effect_indicator, "
+            "dbar_unit, dbar_time) is bound to the panel passed at build time, and "
+            "cannot be reconstructed from X alone. Use predict() to retrieve the "
+            "in-sample mu draws."
+        )
+
+    def predict(
+        self,
+        X: xr.DataArray | dict[str, xr.DataArray] | None = None,
+        coords: dict[str, Any] | None = None,
+        out_of_sample: bool | None = False,
+        *,
+        group: Literal["prior", "posterior"] = "posterior",
+    ) -> xr.DataTree:
+        """Return the in-sample ``mu`` draws for the requested group.
+
+        ETWFE is an in-sample estimator: the saturated design is defined only over
+        the observed panel cells. ``mu`` is a deterministic of the graph, so its
+        draws already sit in the ``prior`` or ``posterior`` group and no forward
+        sampling is needed. They are returned in the ``posterior_predictive``
+        group, PyMC's canonical output location regardless of conditioning
+        group, on dims ``("chain", "draw", "obs_ind", "treated_units")``, so
+        :meth:`PyMCModel.score` and the downstream impact machinery work
+        unchanged.
+
+        Parameters
+        ----------
+        X : optional
+            Ignored; accepted for API compatibility.
+        coords : dict, optional
+            Ignored; accepted for API compatibility.
+        out_of_sample : bool, optional
+            Ignored; accepted for API compatibility.
+        group : {"prior", "posterior"}, default "posterior"
+            Draw group whose ``mu`` draws to return.
+
+        Returns
+        -------
+        xr.DataTree
+            DataTree with only a ``posterior_predictive`` group holding ``mu``.
+
+        Raises
+        ------
+        GroupNotSampledException
+            If the requested group has not been sampled.
+        """
+        draws = self.require_group(group)
+        return xr.DataTree.from_dict(
+            {"posterior_predictive": xr.Dataset({"mu": draws["mu"]})}
+        )

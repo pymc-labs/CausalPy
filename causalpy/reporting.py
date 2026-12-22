@@ -514,6 +514,47 @@ def _effect_summary_did(
     return EffectSummary(table=table, text=text)
 
 
+def _treated_weighted_mean(table: pd.DataFrame, column: str) -> float:
+    """Average an event-time column, weighting each row by its treated-cell count.
+
+    Event-time rows are not exchangeable under staggered adoption. Only the
+    earliest-adopting cohorts reach the largest event times, so late rows rest
+    on far fewer treated observations than early ones. Averaging the rows
+    equally therefore does not estimate the average effect on the treated: when
+    the effect grows with event time, the thin late rows are also the large
+    ones and the unweighted mean is biased upward.
+
+    Weighting by ``n_obs`` gives the "average over the treated" estimand used by
+    Callaway & Sant'Anna (2021) and Wooldridge (2021), which is what the ETWFE
+    estimator computes in-model as the inner product of the weight matrix with
+    the cohort by event-time effect surface.
+
+    Parameters
+    ----------
+    table : pd.DataFrame
+        Event-time table, typically a subset of ``result.att_event_time``. Uses the
+        ``n_obs`` column as weights when present.
+    column : str
+        Name of the column to average.
+
+    Returns
+    -------
+    float
+        The weighted mean, or the unweighted mean when ``n_obs`` is absent or
+        the weights sum to zero.
+    """
+    values = np.asarray(table[column], dtype=float)
+    if "n_obs" not in table.columns:
+        return float(values.mean())
+
+    weights = np.asarray(table["n_obs"], dtype=float)
+    total = weights.sum()
+    if not np.isfinite(total) or total <= 0:
+        return float(values.mean())
+
+    return float(np.average(values, weights=weights))
+
+
 def _bundle_hdi_prob(bundle) -> float | None:
     """Return stored interval coverage, or ``None`` when it cannot be used."""
     raw = getattr(bundle, "hdi_prob", None)
@@ -637,10 +678,12 @@ def _effect_summary_staggered_did(
         threshold for the pre-treatment placebo sentence. Bayesian summaries
         recompute HDIs from the posterior draws with probability ``1 - alpha``.
         Per-event table rows are HDIs of each event-time ATT. The prose
-        interval is the HDI of the unweighted mean of identified
-        post-treatment event-time ATTs, not the mean of those per-event
-        endpoints. Both are independent of the project-wide ``HDI_PROB`` and
-        of ``bundle.hdi_prob``, which record the probability used for plot
+        interval is the HDI of the treated-observation-weighted mean of
+        identified post-treatment event-time ATTs, not the mean of those
+        per-event endpoints. For ``estimator="etwfe"`` the in-model ATT is
+        reported first, with its own HDI at the same probability. Both are
+        independent of the project-wide ``HDI_PROB`` and of
+        ``bundle.hdi_prob``, which record the probability used for plot
         aggregation. A pre-treatment row is judged at ``alpha`` only when
         it has a usable standard error or stored bounds whose coverage decides
         that comparison. The mean of the pre-treatment estimates is not a pass.
@@ -671,8 +714,41 @@ def _effect_summary_staggered_did(
     # Generate prose summary
     prose_parts = []
 
-    # Overall ATT (unweighted mean of identified post-treatment event times).
-    # The interval is the HDI of that average, not the mean of per-event HDIs.
+    # ETWFE only: the aggregated ATT is estimated *inside* the model as a proper
+    # treated-cell-weighted combination of the (cohort, event-time) surface, so
+    # it leads the prose. The imputation bundle leaves ``att`` as None.
+    att_overall = getattr(result_bundle, "att", None)
+    att_se = getattr(result_bundle, "att_se", None)
+    if att_overall is not None:
+        if att_se is not None:
+            # OLS path: a point estimate with a linear-combination standard error.
+            prose_parts.append(
+                f"Average effect on the treated (in-model, treated-cell weighted): "
+                f"{float(att_overall):.2f} (SE {float(att_se):.2f})."
+            )
+        else:
+            # PyMC path: the draws of the in-model ``att`` deterministic.
+            att_lower, att_upper = hdi_bounds(att_overall, prob=1 - alpha)
+            prose_parts.append(
+                f"Average effect on the treated (in-model, treated-cell weighted): "
+                f"{float(np.asarray(att_overall).mean()):.2f} "
+                f"({_format_probability_as_percent(1 - alpha)} HDI "
+                f"[{att_lower:.2f}, {att_upper:.2f}])."
+            )
+
+    # Overall ATT: a treated-observation-weighted average over identified
+    # post-treatment event times. The interval is the HDI of that average, not
+    # the mean of per-event HDIs.
+    #
+    # An UNWEIGHTED mean over event-time rows is not the ATT. Under staggered
+    # adoption the panel is unbalanced in event time -- only the earliest
+    # cohorts reach the largest event times -- so late rows rest on far fewer
+    # treated observations. When the effect grows with event time those thin
+    # late cells are also the large ones, and weighting them equally with the
+    # dense early cells biases the summary upward. Weighting by ``n_obs``
+    # recovers the "average over the treated" estimand of Callaway &
+    # Sant'Anna (2021) and Wooldridge (2021); on noise-free data it is exact
+    # where the unweighted mean is not.
     if len(post_treatment) > 0:
         if "att_lower" in post_treatment.columns and has_posterior_draws(
             result_bundle.y_pred
@@ -685,15 +761,15 @@ def _effect_summary_staggered_did(
             hdi_coverage = _format_probability_as_percent(1 - alpha)
             prose_parts.append(
                 f"Staggered DiD analysis: The average post-treatment effect "
-                f"across event-times was {avg_post_att:.2f} "
+                f"over treated observations was {avg_post_att:.2f} "
                 f"({hdi_coverage} HDI [{avg_lower:.2f}, {avg_upper:.2f}])."
             )
         else:
             # OLS model
-            avg_post_att = post_treatment["att"].mean()
+            avg_post_att = _treated_weighted_mean(post_treatment, "att")
             prose_parts.append(
                 f"Staggered DiD analysis: The average post-treatment effect "
-                f"across event-times was {avg_post_att:.2f}."
+                f"over treated observations was {avg_post_att:.2f}."
             )
 
     # Pre-treatment placebo check. Judge each row; a cancelling mean is not a pass.

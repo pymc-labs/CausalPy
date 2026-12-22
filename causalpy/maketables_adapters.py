@@ -199,6 +199,14 @@ def _get_maketables_hdi_prob(experiment: Any) -> float:
 def coefficient_table(experiment: Any) -> pd.DataFrame:
     """Build a maketables coefficient frame from the canonical container.
 
+    Experiments whose coefficient block is not the backend's design-matrix
+    coefficient vector (the Bayesian ETWFE staggered DiD fit is one: with no
+    covariates its posterior has no ``beta`` at all) can supply their own draws
+    by exposing ``__maketables_coef_draws__``, an :class:`xarray.DataArray` in
+    the canonical ``("chain", "draw", "coeffs")`` layout whose ``coeffs``
+    coordinate matches ``experiment.labels``. Returning ``None`` from that hook
+    falls back to ``experiment._model_backend.coefficients()``.
+
     Parameters
     ----------
     experiment : Any
@@ -212,7 +220,9 @@ def coefficient_table(experiment: Any) -> pd.DataFrame:
     labels = list(getattr(experiment, "labels", []))
     if not labels:
         raise ValueError("Experiment has no coefficient labels for maketables export.")
-    coef_draws = experiment._model_backend.coefficients()
+    coef_draws = getattr(experiment, "__maketables_coef_draws__", None)
+    if coef_draws is None:
+        coef_draws = experiment._model_backend.coefficients()
 
     if (
         "treated_units" in coef_draws.dims

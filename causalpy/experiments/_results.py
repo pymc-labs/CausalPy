@@ -128,6 +128,16 @@ class StaggeredDifferenceInDifferencesResult:
     ``att_group_time`` and ``att_event_time`` are aggregated ATT tables;
     ``y_pred`` retains the raw counterfactual draws so placebos and alternate
     HDI levels can re-derive effects without resampling.
+
+    The trailing fields are populated by ``estimator="etwfe"`` only and stay
+    ``None`` for the imputation estimator. For ETWFE, ``y_pred`` is the
+    model-implied counterfactual ``mu - E * tau[g, k]``, so ``y - y_pred`` is
+    the estimated cell effect plus the fit residual. ``att`` is the in-model
+    treated-cell-weighted ATT: its draws on the Bayesian path, a point estimate
+    with standard error ``att_se`` on the OLS path. ``tau_surface`` is the
+    long-form ``(cohort, event_time)`` effect table and ``tau_draws`` the
+    ``(chain, draw, cohorts, ev)`` effect surface draws it was built from
+    (singleton ``chain``/``draw`` on the OLS path).
     """
 
     att_group_time: pd.DataFrame
@@ -135,6 +145,10 @@ class StaggeredDifferenceInDifferencesResult:
     y_pred: xr.DataArray
     hdi_prob: float
     score: pd.Series | None = None
+    att: xr.DataArray | float | None = None
+    att_se: float | None = None
+    tau_surface: pd.DataFrame | None = None
+    tau_draws: xr.DataArray | None = None
 
 
 #: Every bundle type the raising ``result`` / ``prior_result`` properties may

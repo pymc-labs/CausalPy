@@ -11,6 +11,8 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+from typing import Literal
+
 import arviz as az
 import numpy as np
 import pandas as pd
@@ -20,8 +22,10 @@ import xarray as xr
 from pymc_extras.prior import Prior
 
 import causalpy as cp
+from causalpy.custom_exceptions import GroupNotSampledException
 from causalpy.experiments.model_adapter import PyMCModelAdapter
 from causalpy.pymc_models import (
+    ETWFERegression,
     LinearRegression,
     PyMCModel,
     SoftmaxWeightedSumFitter,
@@ -1439,6 +1443,522 @@ class TestPriorIntegration:
         assert "beta" in model.priors
         beta_prior = model.priors["beta"]
         assert beta_prior.distribution == "Dirichlet"
+
+
+# ---------------------------------------------------------------------------
+# ETWFERegression
+# ---------------------------------------------------------------------------
+
+# A small hand-checkable panel:
+#   4 units x 5 periods, units 0 and 1 adopt at t=2, unit 2 adopts at t=3,
+#   unit 3 is never treated. Event-time grid is [0, 1, 2].
+ETWFE_N_UNITS = 4
+ETWFE_N_PERIODS = 5
+ETWFE_COHORTS = [2, 3]
+ETWFE_EV_GRID = [0, 1, 2]
+ETWFE_NEVER = 10**6
+
+
+def etwfe_panel(n_covariates: int = 0, seed: int = 0) -> dict:
+    """Build the index bundle for a small, hand-checkable staggered panel.
+
+    Mirrors the array contract that ``_build_etwfe_index`` produces, but is built
+    here with plain numpy so these tests do not depend on the experiment module.
+    """
+    n_units, n_periods = ETWFE_N_UNITS, ETWFE_N_PERIODS
+    n_obs = n_units * n_periods
+    unit_idx = np.repeat(np.arange(n_units), n_periods)
+    time_idx = np.tile(np.arange(n_periods), n_units)
+
+    adoption = np.array([2, 2, 3, ETWFE_NEVER])[unit_idx]
+    treated = (adoption < ETWFE_NEVER) & (time_idx >= adoption)
+    cohort_positions = {2: 0, 3: 1}
+    cohort_idx = np.array([cohort_positions.get(int(g), 0) for g in adoption])
+    ev_idx = np.where(treated, np.clip(time_idx - adoption, 0, 2), 0)
+    effect_indicator = treated.astype(float)
+
+    att_weights = np.zeros((len(ETWFE_COHORTS), len(ETWFE_EV_GRID)))
+    for c, e in zip(cohort_idx[treated], ev_idx[treated], strict=True):
+        att_weights[c, e] += 1.0
+    att_weights /= att_weights.sum()
+
+    dbar_unit = np.array(
+        [effect_indicator[unit_idx == u].mean() for u in range(n_units)]
+    )[unit_idx]
+    dbar_unit = dbar_unit - dbar_unit.mean()
+    dbar_time = np.array(
+        [effect_indicator[time_idx == t].mean() for t in range(n_periods)]
+    )[time_idx]
+    dbar_time = dbar_time - dbar_time.mean()
+
+    rng = np.random.default_rng(seed)
+    y = xr.DataArray(
+        rng.normal(size=(n_obs, 1)),
+        dims=["obs_ind", "treated_units"],
+        coords={"obs_ind": np.arange(n_obs), "treated_units": ["unit_0"]},
+    )
+    covariate_names = [f"x{i + 1}" for i in range(n_covariates)]
+    X = xr.DataArray(
+        rng.normal(size=(n_obs, n_covariates)),
+        dims=["obs_ind", "coeffs"],
+        coords={"obs_ind": np.arange(n_obs), "coeffs": covariate_names},
+    )
+    coords = {
+        "obs_ind": np.arange(n_obs),
+        "treated_units": ["unit_0"],
+        "coeffs": covariate_names,
+        "units": np.arange(n_units),
+        "periods": np.arange(n_periods),
+        "cohorts": ETWFE_COHORTS,
+        "ev": ETWFE_EV_GRID,
+    }
+
+    return {
+        "X": X,
+        "y": y,
+        "coords": coords,
+        "covariate_names": covariate_names,
+        "unit_idx": unit_idx,
+        "time_idx": time_idx,
+        "cohort_idx": cohort_idx,
+        "ev_idx": ev_idx,
+        "effect_indicator": effect_indicator,
+        "att_weights": att_weights,
+        "dbar_unit": dbar_unit,
+        "dbar_time": dbar_time,
+    }
+
+
+def etwfe_inputs(
+    panel: dict, conditioning: Literal["dummy", "mundlak"], **overrides
+) -> tuple[dict, dict, dict]:
+    """Pack a panel into the ``(X, y, coords)`` mapping inputs ETWFE builds from.
+
+    ``overrides`` replace individual arrays; an override of ``None`` drops the key.
+    """
+    arrays = {
+        key: panel[key]
+        for key in ("unit_idx", "time_idx", "cohort_idx", "ev_idx", "effect_indicator")
+    }
+    if conditioning == "mundlak":
+        arrays["dbar_unit"] = panel["dbar_unit"]
+        arrays["dbar_time"] = panel["dbar_time"]
+    att_weights = overrides.pop("att_weights", panel["att_weights"])
+    arrays.update(overrides)
+    X = {
+        "X": panel["X"],
+        **{
+            name: xr.DataArray(np.asarray(values), dims="obs_ind")
+            for name, values in arrays.items()
+            if values is not None
+        },
+        "att_weights": xr.DataArray(
+            np.asarray(att_weights, dtype=float), dims=["cohorts", "ev"]
+        ),
+    }
+    return X, {"y": panel["y"]}, panel["coords"]
+
+
+def fit_etwfe(
+    panel: dict,
+    conditioning: Literal["dummy", "mundlak"],
+    **model_kwargs,
+) -> ETWFERegression:
+    """Fit an ``ETWFERegression`` on a panel produced by :func:`etwfe_panel`."""
+    model = ETWFERegression(
+        sample_kwargs={"chains": 2, "draws": 10, "progressbar": False}, **model_kwargs
+    )
+    model.fit(*etwfe_inputs(panel, conditioning))
+    return model
+
+
+def test_etwfe_regression_builds_dummy_variant(mock_pymc_sample):
+    """The dummy variant creates free unit intercepts and no Mundlak terms."""
+    panel = etwfe_panel()
+    model = fit_etwfe(panel, "dummy")
+    posterior = model.idata["posterior"].to_dataset()
+
+    for name in ("alpha", "beta_t", "tau_bar", "sd_dev", "dev", "tau", "att"):
+        assert name in posterior, f"{name} missing from posterior"
+
+    assert posterior["alpha"].dims == ("chain", "draw", "units")
+    assert posterior["beta_t"].dims == ("chain", "draw", "periods")
+    assert posterior["tau_bar"].dims == ("chain", "draw", "ev")
+    assert posterior["dev"].dims == ("chain", "draw", "cohorts", "ev")
+    assert posterior["tau"].dims == ("chain", "draw", "cohorts", "ev")
+    assert posterior["att"].dims == ("chain", "draw")
+
+    # alpha is a free random variable under "dummy", not a Deterministic
+    deterministic_names = {var.name for var in model.deterministics}
+    assert "alpha" not in deterministic_names
+    assert {"tau", "att", "mu"} <= deterministic_names
+
+    # Mundlak-only machinery must be absent
+    for name in ("g_u", "g_t", "mu_a", "sd_a", "a_z", "sd_bt"):
+        assert name not in posterior
+    assert "dbar_unit" not in model.named_vars
+    assert "dbar_time" not in model.named_vars
+
+    # No covariates were supplied
+    assert "beta" not in posterior
+    assert "X" not in model.named_vars
+
+
+def test_etwfe_regression_builds_mundlak_variant(mock_pymc_sample):
+    """The mundlak variant adds hierarchical intercepts and treatment means."""
+    panel = etwfe_panel()
+    model = fit_etwfe(panel, "mundlak")
+    posterior = model.idata["posterior"].to_dataset()
+
+    for name in (
+        "alpha",
+        "beta_t",
+        "mu_a",
+        "sd_a",
+        "a_z",
+        "sd_bt",
+        "g_u",
+        "g_t",
+        "tau_bar",
+        "sd_dev",
+        "dev",
+        "tau",
+        "att",
+    ):
+        assert name in posterior, f"{name} missing from posterior"
+
+    assert posterior["alpha"].dims == ("chain", "draw", "units")
+    assert posterior["a_z"].dims == ("chain", "draw", "units")
+    assert posterior["beta_t"].dims == ("chain", "draw", "periods")
+    assert posterior["mu_a"].dims == ("chain", "draw")
+    assert posterior["g_u"].dims == ("chain", "draw")
+    assert posterior["g_t"].dims == ("chain", "draw")
+
+    # alpha is a Deterministic under "mundlak" (non-centred parameterisation)
+    deterministic_names = {var.name for var in model.deterministics}
+    assert "alpha" in deterministic_names
+
+    assert "dbar_unit" in model.named_vars
+    assert "dbar_time" in model.named_vars
+
+
+def test_etwfe_regression_fit_samples_both_phases(mock_pymc_sample):
+    """fit() fills the prior groups and puts mu next to y_hat in the predictive."""
+    panel = etwfe_panel()
+    model = fit_etwfe(panel, "mundlak")
+
+    for group in ("prior", "prior_predictive", "posterior", "posterior_predictive"):
+        assert group in model.idata.children
+    posterior_predictive = model.idata["posterior_predictive"]
+    assert "y_hat" in posterior_predictive
+    assert "mu" in posterior_predictive
+    assert posterior_predictive["mu"].dims == (
+        "chain",
+        "draw",
+        "obs_ind",
+        "treated_units",
+    )
+    # The in-model estimand is a deterministic, so the prior phase carries it too
+    assert "att" in model.idata["prior"]
+
+
+def test_etwfe_regression_with_covariates(mock_pymc_sample):
+    """Supplying covariates creates a beta with (treated_units, coeffs) dims."""
+    panel = etwfe_panel(n_covariates=2)
+    model = fit_etwfe(panel, "dummy")
+    posterior = model.idata["posterior"]
+
+    assert "beta" in posterior
+    assert posterior["beta"].dims == ("chain", "draw", "treated_units", "coeffs")
+    assert list(posterior["beta"].coords["coeffs"].values) == panel["covariate_names"]
+    assert "X" in model.named_vars
+
+
+def test_etwfe_regression_without_covariates_has_no_beta():
+    """A zero-column X must not create an X data node or a beta variable."""
+    panel = etwfe_panel(n_covariates=0)
+    model = ETWFERegression()
+    model.build_mapping(*etwfe_inputs(panel, "mundlak"))
+
+    assert "beta" not in model.named_vars
+    assert "X" not in model.named_vars
+
+
+def test_etwfe_regression_clone_is_unfitted(mock_pymc_sample):
+    """_clone() must return an unfitted instance of the same type."""
+    panel = etwfe_panel()
+    model = fit_etwfe(panel, "dummy")
+    assert model.idata is not None
+
+    clone = model._clone()
+    assert type(clone) is ETWFERegression
+    assert clone.idata is None
+    assert not clone._built
+    assert clone.sample_kwargs == model.sample_kwargs
+
+
+def test_etwfe_regression_clone_preserves_user_priors():
+    """User-supplied priors survive a clone, which PriorSensitivity relies on."""
+    custom = Prior("Normal", mu=0, sigma=7, dims="ev")
+    model = ETWFERegression(priors={"tau_bar": custom})
+    clone = model._clone()
+    assert clone.priors["tau_bar"] == custom
+
+
+def test_etwfe_regression_data_setter_raises():
+    """_data_setter is not supported: every index array is bound to the panel."""
+    model = ETWFERegression()
+    with pytest.raises(NotImplementedError, match="bound to the panel"):
+        model._data_setter(np.ones((3, 2)))
+
+
+def test_etwfe_regression_predict_raises_when_unsampled():
+    """predict() names the missing lifecycle call before any draws exist."""
+    model = ETWFERegression()
+    with pytest.raises(GroupNotSampledException, match="Call fit"):
+        model.predict()
+
+
+def test_etwfe_regression_predict_returns_in_sample_mu(mock_pymc_sample):
+    """predict() returns the group's in-sample mu draws in posterior_predictive."""
+    panel = etwfe_panel()
+    model = fit_etwfe(panel, "dummy")
+
+    prediction = model.predict()
+    assert isinstance(prediction, xr.DataTree)
+    assert list(prediction.children) == ["posterior_predictive"]
+    xr.testing.assert_allclose(
+        prediction["posterior_predictive"]["mu"],
+        model.idata["posterior"]["mu"],
+    )
+    prior_prediction = model.predict(group="prior")
+    xr.testing.assert_allclose(
+        prior_prediction["posterior_predictive"]["mu"],
+        model.idata["prior"]["mu"],
+    )
+
+    # mu carries dims (chain, draw, obs_ind, treated_units), so score() and the
+    # downstream impact machinery keep working off this in-sample prediction.
+    scores = model.score(panel["X"], panel["y"])
+    assert isinstance(scores, pd.Series)
+    assert prediction["posterior_predictive"]["mu"].dims[-2:] == (
+        "obs_ind",
+        "treated_units",
+    )
+
+
+def test_etwfe_regression_priors_from_data_scales_linearly():
+    """Scaling y by 10 scales every scale-adaptive prior by 10. No sampling."""
+    panel = etwfe_panel()
+    X, y, _ = etwfe_inputs(panel, "dummy")
+
+    model = ETWFERegression()
+    base = model.priors_from_data(X, y)
+    scaled = model.priors_from_data(X, {"y": y["y"] * 10})
+
+    for name in ("sd_a", "sd_bt", "sd_dev"):
+        assert scaled[name].parameters["sigma"] == pytest.approx(
+            10 * base[name].parameters["sigma"]
+        )
+    for name in ("g_u", "g_t", "tau_bar", "beta", "beta_t_dummy", "alpha_dummy"):
+        assert scaled[name].parameters["sigma"] == pytest.approx(
+            10 * base[name].parameters["sigma"]
+        )
+    assert scaled["mu_a"].parameters["mu"] == pytest.approx(
+        10 * base["mu_a"].parameters["mu"]
+    )
+    assert scaled["mu_a"].parameters["sigma"] == pytest.approx(
+        10 * base["mu_a"].parameters["sigma"]
+    )
+    assert scaled["y_hat"].parameters["sigma"].parameters["sigma"] == pytest.approx(
+        10 * base["y_hat"].parameters["sigma"].parameters["sigma"]
+    )
+
+
+def test_etwfe_regression_scale_adaptive_priors_are_not_in_default_priors():
+    """Scale-adaptive priors live only in priors_from_data.
+
+    Keeping the two sets disjoint means the defaults -> data-derived -> user
+    merge in ``PyMCModel.build`` never has to arbitrate between them.
+    """
+    scale_adaptive = {
+        "alpha_dummy",
+        "beta_t_dummy",
+        "mu_a",
+        "sd_a",
+        "sd_bt",
+        "g_u",
+        "g_t",
+        "tau_bar",
+        "sd_dev",
+        "beta",
+        "y_hat",
+    }
+    assert scale_adaptive.isdisjoint(ETWFERegression.default_priors)
+
+
+def test_etwfe_regression_user_priors_win_over_data_driven():
+    """A user-supplied prior survives the merge performed inside build()."""
+    panel = etwfe_panel()
+    custom = Prior("Normal", mu=0, sigma=0.123, dims="ev")
+    model = ETWFERegression(priors={"tau_bar": custom})
+    model.build_mapping(*etwfe_inputs(panel, "dummy"))
+    assert model.priors["tau_bar"] is custom
+
+
+def test_etwfe_regression_rejects_array_inputs():
+    """ETWFE needs the panel arrays, so plain-array fit and build are refused."""
+    panel = etwfe_panel()
+    model = ETWFERegression()
+    with pytest.raises(TypeError, match="only accepts mapping inputs"):
+        model.fit(panel["X"], panel["y"], panel["coords"])
+    with pytest.raises(TypeError, match="dictionaries mapping strings"):
+        model.build_mapping(panel["X"], panel["y"], panel["coords"])  # type: ignore[arg-type]
+
+
+def test_etwfe_regression_rejects_missing_index_array():
+    """A mapping without one of the required panel arrays names what is missing."""
+    panel = etwfe_panel()
+    X, y, coords = etwfe_inputs(panel, "dummy", ev_idx=None)
+    with pytest.raises(ValueError, match="missing \\['ev_idx'\\]"):
+        ETWFERegression().build_mapping(X, y, coords)
+
+
+def test_etwfe_regression_mundlak_requires_both_treatment_means():
+    """Supplying only one Mundlak mean is rejected rather than read as dummy."""
+    panel = etwfe_panel()
+    X, y, coords = etwfe_inputs(panel, "mundlak", dbar_time=None)
+    model = ETWFERegression()
+    with pytest.raises(ValueError, match="requires both dbar_unit and dbar_time"):
+        model.build_mapping(X, y, coords)
+    assert not model._built
+
+
+@pytest.mark.parametrize(
+    "mutate, match",
+    [
+        (lambda w: w * -1.0, "non-negative"),
+        (lambda w: w * 2.0, "must sum to 1.0"),
+    ],
+)
+def test_etwfe_regression_rejects_malformed_att_weights(mutate, match):
+    """Negative or non-normalised ATT weights are rejected before model build."""
+    panel = etwfe_panel()
+    X, y, coords = etwfe_inputs(
+        panel, "dummy", att_weights=mutate(np.asarray(panel["att_weights"]))
+    )
+    model = ETWFERegression()
+    with pytest.raises(ValueError, match=match):
+        model.build_mapping(X, y, coords)
+    assert not model._built
+
+
+def test_etwfe_regression_rejects_weight_on_unoccupied_cell():
+    """Weight on a cell with no in-scope observation is rejected.
+
+    The in-model ``att`` sums ``tau * att_weights`` over the whole surface, and
+    unoccupied cells carry a prior-only ``tau``. Putting weight there would
+    silently leak the prior into the headline estimand.
+    """
+    panel = etwfe_panel()
+    weights = np.zeros_like(np.asarray(panel["att_weights"], dtype=float))
+    # Move all the mass onto the last cell, then make sure nothing loads on it.
+    weights[-1, -1] = 1.0
+    effect = np.asarray(panel["effect_indicator"], dtype=float).copy()
+    last_cell = (np.asarray(panel["cohort_idx"]) == weights.shape[0] - 1) & (
+        np.asarray(panel["ev_idx"]) == weights.shape[1] - 1
+    )
+    effect[last_cell] = 0.0
+
+    X, y, coords = etwfe_inputs(
+        panel, "dummy", att_weights=weights, effect_indicator=effect
+    )
+    with pytest.raises(ValueError, match="no in-scope observation"):
+        ETWFERegression().build_mapping(X, y, coords)
+
+
+def test_etwfe_regression_mu_is_exact_given_known_parameters():
+    """The mu graph must equal alpha[u] + beta_t[t] + E * tau[g, k], exactly.
+
+    This is the highest-value structural test: it substitutes known constants for
+    the free random variables with ``pm.do`` and evaluates the resulting graph, so
+    every fancy-indexing bug shows up with no MCMC at all. ``build_mapping``
+    constructs the graph without sampling.
+    """
+    panel = etwfe_panel()
+    model = ETWFERegression()
+    model.build_mapping(*etwfe_inputs(panel, "dummy"))
+
+    alpha = np.array([1.0, -2.0, 0.5, 3.0])
+    beta_t = np.array([0.1, -0.4, 0.3, 0.0, -0.2])
+    tau = np.array([[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]])
+    # tau = tau_bar + sd_dev * dev, so tau_bar = 0 and sd_dev = 1 pins tau == dev
+    pinned = pm.do(
+        model,
+        {
+            "alpha": alpha,
+            "beta_t": beta_t,
+            "tau_bar": np.zeros(len(ETWFE_EV_GRID)),
+            "sd_dev": 1.0,
+            "dev": tau,
+        },
+    )
+
+    mu = pinned["mu"].eval()
+    expected = (
+        alpha[panel["unit_idx"]]
+        + beta_t[panel["time_idx"]]
+        + panel["effect_indicator"] * tau[panel["cohort_idx"], panel["ev_idx"]]
+    )
+    assert mu.shape == (len(expected), 1)
+    np.testing.assert_allclose(mu[:, 0], expected, rtol=0, atol=1e-12)
+
+    # And the in-model ATT is exactly the weighted sum of the tau surface
+    np.testing.assert_allclose(
+        pinned["att"].eval(),
+        float((tau * panel["att_weights"]).sum()),
+        rtol=0,
+        atol=1e-12,
+    )
+
+
+def test_etwfe_regression_mu_includes_mundlak_and_covariate_terms():
+    """Under mundlak with covariates, mu picks up g_u, g_t and X @ beta."""
+    panel = etwfe_panel(n_covariates=2)
+    model = ETWFERegression()
+    model.build_mapping(*etwfe_inputs(panel, "mundlak"))
+
+    alpha = np.array([1.0, -2.0, 0.5, 3.0])
+    beta_t = np.array([0.1, -0.4, 0.3, 0.0, -0.2])
+    tau = np.array([[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]])
+    g_u, g_t = 0.7, -0.3
+    beta = np.array([[2.0, -1.5]])
+
+    pinned = pm.do(
+        model,
+        {
+            "mu_a": 0.0,
+            "sd_a": 1.0,
+            "a_z": alpha,
+            "beta_t": beta_t,
+            "tau_bar": np.zeros(len(ETWFE_EV_GRID)),
+            "sd_dev": 1.0,
+            "dev": tau,
+            "g_u": g_u,
+            "g_t": g_t,
+            "beta": beta,
+        },
+    )
+
+    expected = (
+        alpha[panel["unit_idx"]]
+        + beta_t[panel["time_idx"]]
+        + g_u * panel["dbar_unit"]
+        + g_t * panel["dbar_time"]
+        + panel["effect_indicator"] * tau[panel["cohort_idx"], panel["ev_idx"]]
+        + panel["X"].values @ beta[0]
+    )
+    np.testing.assert_allclose(pinned["mu"].eval()[:, 0], expected, rtol=0, atol=1e-12)
 
 
 # ---------------------------------------------------------------------------

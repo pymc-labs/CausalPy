@@ -98,7 +98,7 @@ Each subclass's public `plot(*, ...)` delegates to `_render_plot()`, which calls
 | `InterruptedTimeSeries` | ITS | OLS + Bayes | 3-period design via `treatment_end_time` |
 | `PiecewiseITS` | Segmented ITS | OLS + Bayes | Fits full series; `step()`/`ramp()` transforms |
 | `DifferenceInDifferences` | DiD | OLS + Bayes | Effect from interaction coefficient |
-| `StaggeredDifferenceInDifferences` | Staggered DiD | OLS + Bayes | Fits untreated obs only |
+| `StaggeredDifferenceInDifferences` | Staggered DiD | OLS + Bayes | Imputation fits untreated obs only; `estimator="etwfe"` fits the full-sample saturated design |
 | `SyntheticControl` | SC | OLS + Bayes | Multi-unit; control/treated unit lists, no formula |
 | `UpDownGeoLift` | Three-arm geo lift | Bayes only | Extends synthetic control with up/down/control assignment and joint draw summaries |
 | `SyntheticDifferenceInDifferences` | SDiD | OLS + Bayes | Tau computed analytically from weight posteriors |
@@ -115,6 +115,7 @@ Each subclass's public `plot(*, ...)` delegates to `_render_plot()`, which calls
 - `WeightedSumFitter` / `SoftmaxWeightedSumFitter` — SyntheticControl
 - `SyntheticDifferenceInDifferencesWeightFitter` — SyntheticDifferenceInDifferences
 - `InstrumentalVariableRegression` — InstrumentalVariable
+- `ETWFERegression` — StaggeredDifferenceInDifferences with `estimator="etwfe"`. Takes mapping inputs (covariates plus panel index arrays) through `build_mapping`; the Mundlak means' presence selects `conditioning`. The in-model `att` deterministic is the headline estimand, and `predict()` returns the in-sample `mu` draws of the requested group (no out-of-sample prediction)
 - `PropensityScore` — InversePropensityWeighting
 - `BayesianBasisExpansionTimeSeries` / `StateSpaceTimeSeries` — ITS alternatives (experimental). Basis expansion calibrates stock coefficient, observation-noise, trend, and Fourier priors from fitted pre-period inputs; explicit priors and custom components take precedence, and `auto_scale_priors=False` retains the legacy scales.
 
