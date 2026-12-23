@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "first_pr_assignment.py"
@@ -365,16 +367,114 @@ def test_label_spec_matches_policy(script_module) -> None:
     assert len(spec["description"]) <= 100
 
 
-def test_welcome_comment_agrees_with_policy() -> None:
-    welcome = (REPO_ROOT / ".github" / "workflows" / "welcome.yml").read_text(
-        encoding="utf-8"
+@pytest.fixture(scope="module")
+def welcome_step():
+    path = REPO_ROOT / ".github" / "workflows" / "welcome.yml"
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return next(
+        step
+        for step in workflow["jobs"]["welcome"]["steps"]
+        if step["name"] == "Welcome first-time issue and PR authors"
     )
-    pr_message = welcome.split("pr_message:", 1)[1].split("issue_message:", 1)[0]
+
+
+def test_welcome_comment_agrees_with_policy(welcome_step) -> None:
+    pr_message = welcome_step["env"]["PR_MESSAGE"]
     assert "LinkedIn" not in pr_message
     assert "review your changes soon" not in pr_message
     assert "CONTRIBUTING.md#first-pull-requests" in pr_message
     assert "prek run --all-files" in pr_message
     assert "spam?" in pr_message
+
+
+@pytest.mark.parametrize(
+    ("event", "earlier_item", "already_welcomed", "message"),
+    [
+        ("issue", None, False, "ISSUE_MESSAGE"),
+        ("pull_request", None, False, "PR_MESSAGE"),
+        ("issue", {"number": 1292, "state": "closed", "pull_request": {}}, False, None),
+        ("pull_request", {"number": 1292, "state": "closed"}, False, None),
+        ("issue", None, True, None),
+    ],
+    ids=["first-issue", "first-pr", "prior-pr", "prior-issue", "rerun"],
+)
+def test_welcome_comment_requires_first_repository_interaction(
+    welcome_step, event, earlier_item, already_welcomed, message
+) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to run the workflow script")
+
+    item = {"number": 1560, "user": {"login": "reporter"}}
+    repo = {"owner": OWNER, "repo": REPO}
+    marker = "<!-- causalpy-welcome -->"
+    history = [[item, {"number": 1561}]]
+    if earlier_item is not None:
+        history.append([earlier_item])
+    comments = (
+        [{"user": {"login": "github-actions[bot]"}, "body": marker}]
+        if already_welcomed
+        else []
+    )
+    result = subprocess.run(
+        [
+            node,
+            "--input-type=module",
+            "--eval",
+            """
+            import assert from "node:assert/strict";
+
+            const { script, env, context, history, comments } = JSON.parse(process.argv[1]);
+            Object.assign(process.env, env);
+            const listForRepo = Symbol("listForRepo");
+            const listComments = Symbol("listComments");
+            const posted = [];
+            const paginate = async (endpoint) => {
+              assert.equal(endpoint, listComments);
+              return comments;
+            };
+            paginate.iterator = async function* (endpoint, args) {
+              assert.equal(endpoint, listForRepo);
+              assert.deepEqual(args, {
+                ...context.repo, creator: "reporter", state: "all", per_page: 100,
+              });
+              for (const data of history) yield { data };
+            };
+            const github = {
+              paginate,
+              rest: { issues: { listForRepo, listComments, createComment: post => posted.push(post) } },
+            };
+            const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+            await new AsyncFunction("context", "github", script)(context, github);
+            console.log(JSON.stringify(posted));
+            """,
+            json.dumps(
+                {
+                    "script": welcome_step["with"]["script"],
+                    "env": welcome_step["env"],
+                    "context": {"repo": repo, "payload": {event: item}},
+                    "history": history,
+                    "comments": comments,
+                }
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    expected = (
+        []
+        if message is None
+        else [
+            {
+                **repo,
+                "issue_number": 1560,
+                "body": f"{marker}\n{welcome_step['env'][message]}",
+            }
+        ]
+    )
+    assert json.loads(result.stdout) == expected
 
 
 def test_workflow_reads_association_from_the_pull_request_api() -> None:
