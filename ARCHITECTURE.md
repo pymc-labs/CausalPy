@@ -91,6 +91,8 @@ Draw-derived state lives in per-experiment bundles (`causalpy/experiments/_resul
 
 Each subclass's public `plot(*, ...)` delegates to `_render_plot()`, which calls the subclass's backend-agnostic `_plot(group=..., ...)`. Uncertainty rendering keys on data properties of the canonical prediction container (`has_posterior_draws()`), not on backend identity. `plot(group="prior")` renders a reduced panel set (counterfactual vs observed only). `effect_summary(group=...)` returns `EffectSummary(table, text)` using helpers from `causalpy.reporting`; prior-group prose reads as a plausibility check, not a causal claim.
 
+See [Understanding uncertainty in causal impact estimates](docs/source/knowledgebase/impact-uncertainty.md) for the interpretation of prediction and effect summaries by design.
+
 ## Experiment Inventory
 
 | Class | Method | Backends | Notable quirk |
@@ -127,7 +129,7 @@ Each subclass's public `plot(*, ...)` delegates to `_render_plot()`, which calls
 | **Formulas** | Patsy `dmatrices()` for design matrices; `build_design_matrices()` for counterfactual prediction. Bare datetime predictors are encoded as continuous elapsed days from the fitted origin; use `C(date)` for date fixed effects. `PiecewiseITS` uses `step()`/`ramp()` stateful transforms. |
 | **obs_ind** | All experiments set `data.index.name = "obs_ind"`. Canonical xarray/PyMC dimension name. |
 | **treated_units always 2D** | Even single-unit experiments use `treated_units=["unit_0"]`. Never pass 1D y to PyMC. |
-| **Impact uses mu, not y_hat** | The adapter's `predict()` extracts posterior `mu` (conditional expected outcome in observed units), not `y_hat` (with observation noise); impact is `y - predict(X)`. For GLMs, `mu` must be inverse-linked before impact; see `docs/source/knowledgebase/prediction-contract.md`. |
+| **Stored impact uses mu** | The adapter's `predict()` extracts `mu` in outcome units. Standard regression backends put the conditional mean there. Native state space has a legacy simulated observation path under both `mu` and `y_hat`. The forecasting adapter can receive expectations conditional on sampled state paths. Keep stored gaps, predictive comparisons and paired structural contrasts explicit. See `docs/source/knowledgebase/prediction-contract.md`. |
 | **Intercept handling** | Patsy includes intercept by default. sklearn models must use `fit_intercept=False`. |
 | **create_causalpy_compatible_class** | Applied during `make_model_adapter()` for sklearn backends; clones the user instance before patching. |
 | **Wide-panel counterfactuals** | New wide-panel experiments hold a `WidePanel` (`causalpy/experiments/_panel_counterfactual.py`) instead of subclassing `SyntheticControl`. The `coeffs` rename stays inside `SyntheticControl`. Post-period treated outcomes are impact and display only, not a fit or tuning input. #1243 and #1244 edit only their own new modules and do not edit `_panel_counterfactual.py` or `reporting.py` while the other is in progress. Non-goals live in the module docstring. If `WidePanel` is not enough for a caller, stop and extend it in a serial PR. |

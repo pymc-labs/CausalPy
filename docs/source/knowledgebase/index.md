@@ -6,6 +6,7 @@
 glossary
 estimands
 prediction-contract
+impact-uncertainty
 reporting_statistics
 design_notation
 quasi_dags.ipynb

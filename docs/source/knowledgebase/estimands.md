@@ -106,7 +106,7 @@ $$\text{impact}(t) = Y_{\text{observed}}(t) - \mathbb{E}[Y_{\text{counterfactual
 
 See the [Interrupted Time Series section of quasi_dags](quasi_dags.ipynb#interrupted-time-series) for the DAG representation.
 
-**Interpretation note**: The effect varies over time. Summarizing with a single number, such as average impact, loses information about the temporal pattern.
+**Interpretation note**. A forecast gap can vary over time, and an average loses information about its temporal pattern. A gap from the expected baseline and a gap from the missing untreated observation can have the same mean with different intervals. See {ref}`impact-uncertainty` for the interpretation of each target and the current backend exceptions.
 
 ---
 

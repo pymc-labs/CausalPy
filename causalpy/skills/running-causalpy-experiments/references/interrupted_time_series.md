@@ -52,5 +52,6 @@ result.plot()
 ## Interpretation Checks
 
 - Verify pre-period fit before interpreting post-period impacts.
+- Name the comparison in reports. A regression ITS summary compares observed outcomes with expected untreated responses. Native `StateSpaceTimeSeries` currently stores simulated observation paths, and optional forecasting models may retain state variation in their response means. A positive gap may also reflect shocks or failures of extrapolation. See [Understanding uncertainty in causal impact estimates](https://causalpy.readthedocs.io/en/latest/knowledgebase/impact-uncertainty.html).
 - If the intervention is temporary, pass `treatment_end_time` and consider `cp.checks.PersistenceCheck()`.
 - For explicit level and slope changes fitted over the whole series, use `PiecewiseITS`.

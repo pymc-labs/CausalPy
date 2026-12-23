@@ -1,6 +1,6 @@
 # Prediction contract for causal impact
 
-CausalPy calculates Bayesian causal impact as the difference between observed outcomes and a counterfactual **expected outcome** in observed outcome units. Experiments call the model adapter's ``predict()``, which extracts ``posterior_predictive["mu"]``, and subtract that from the observed ``y``. That subtraction only has a causal interpretation when ``mu`` is the conditional expectation :math:`E[Y \mid \text{parameters}, \text{covariates}]` on the **response scale**, excluding observation-level noise.
+For observed-minus-counterfactual comparisons, experiments call the model adapter's ``predict()``, which extracts ``posterior_predictive["mu"]``, then subtract the result from the observed outcome. The standard expectation contract calls for a conditional mean on the **response scale**, without observation-level noise. The conditioning set and study design determine what those differences mean.
 
 Gaussian models with an identity link make the linear predictor, conditional expectation, and outcome scale look interchangeable. For generalized linear models they are not. With a Poisson log link, the linear predictor :math:`\eta` is on the log-rate scale while counts live on the outcome scale; CausalPy needs :math:`\exp(\eta) = E[Y \mid \cdot]` in ``mu``, not :math:`\eta` itself. The same principle applies to Bernoulli/logit models, where ``mu`` must be a probability in :math:`(0, 1)`.
 
@@ -18,12 +18,12 @@ Posterior transformations for nonlinear models must be applied **draw by draw** 
 
 ## Backend obligations
 
-Every Bayesian backend that participates in impact calculation must expose outcome-scale conditional expectations through ``mu`` in the object returned by ``predict()``:
+A Bayesian backend implementing the expectation contract must expose outcome-scale conditional expectations through ``mu`` in the object returned by ``predict()``. The table also records legacy exceptions.
 
 | Backend | ``mu`` semantics today | Notes |
 | --- | --- | --- |
 | Native :class:`~causalpy.pymc_models.PyMCModel` subclasses (e.g. ``LinearRegression``) | ``Deterministic`` named ``mu`` in the PyMC graph | Identity-link Gaussian models satisfy the contract by construction. Custom subclasses must inverse-link before naming the node ``mu``. See {doc}`custom_pymc_models`. |
-| :class:`~causalpy.pymc_models.StateSpaceTimeSeries` | ``mu`` aliases the smoothed expected observation | Gaussian observation model; ``mu`` and ``y_hat`` coincide up to naming. |
+| :class:`~causalpy.pymc_models.StateSpaceTimeSeries` | Legacy exception. Both names refer to simulated observations. | The in-sample paths use smoothed observations and the forecasts use simulated untreated observations. Neither provides a separate forecast mean. |
 | :class:`~causalpy.pymc_forecast_models.PyMCForecastModel` | Explicit upstream ``expected_observation`` / ``expected_observation_future`` when present; otherwise ``mu`` / ``mu_future`` | With pymc-forecast 0.4, pass the response-scale expectation to ``predict(..., expected_observation=...)``. The fallback latent must already be an outcome-scale expectation; CausalPy does not infer inverse links. ``StatespaceForecaster`` is rejected because upstream does not yet expose a separate noise-free expectation (`pymc-forecast#50 <https://github.com/pymc-labs/pymc-forecast/issues/50>`_). |
 | scikit-learn adapters | Point predictions on the outcome scale | OLS backends return fitted values in ``y`` units; no separate ``mu`` draw dimension. |
 
@@ -63,6 +63,8 @@ The public posterior predictive name remains ``mu`` for backward compatibility. 
 Fast regression tests in ``causalpy/tests/test_prediction_contract.py`` encode this contract for identity-link Gaussian, Poisson log-link, and Bernoulli logit models.
 
 ## Related issues
+
+See {doc}`impact-uncertainty` for how to distinguish baseline, signal and predictive gaps, and for backend exceptions.
 
 - CausalPy #1016 (this documentation and contract tests)
 - CausalPy #1017 (g-computation tutorial notebook)

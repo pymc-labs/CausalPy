@@ -45,23 +45,25 @@ For experiments marked with ❌, use the experiment's `.summary()` method for re
 
 ## Bayesian Statistics (PyMC Models)
 
-When you use PyMC models, CausalPy performs Bayesian inference, yielding posterior distributions for causal effects. The reported statistics summarize these posterior distributions.
+For a time-series comparison, first identify whether the draws describe an expected baseline, an underlying signal or a missing untreated outcome. Interpreting a probability or practical-significance verdict depends on that target and the assumptions of the study. See {ref}`impact-uncertainty` for a worked example and the calculations used by each method.
+
+With PyMC, CausalPy summarizes draws of the reported gap, contrast or coefficient. Their interpretation follows the calculation for that experiment.
 
 ### Point Estimates
 
 **Mean**
 
 - The average of the posterior distribution
-- Represents the expected value of the causal effect
+- Gives the posterior mean of the reported quantity
 - **When to use:** Most commonly reported point estimate; balances all posterior information
-- **Interpretation:** "The average estimated effect is X"
+- Read it as the average across draws of the reported quantity.
 
 **Median**
 
 - The middle value of the posterior distribution (50th percentile)
 - Divides the posterior probability mass in half
 - **When to use:** Preferred when the posterior is skewed; more robust to outliers
-- **Interpretation:** "There's a 50% probability the effect is above/below X"
+- Read it as the midpoint of the ordered draws. Ties can put probability mass exactly at that value.
 
 :::{important}
 For symmetric posteriors, mean and median are nearly identical. For skewed posteriors, they may differ substantially. Report both to give readers a complete picture.
@@ -74,24 +76,23 @@ For symmetric posteriors, mean and median are nearly identical. For skewed poste
 - A {term}`credible interval` containing the specified percentage of posterior probability (default: 95%)
 - Reported as `hdi_lower` and `hdi_upper` in summary tables
 - The narrowest interval containing the specified probability mass
-- **Interpretation:** "We can be 95% certain the true effect lies between X and Y"
-- **Key difference from CI:** This is a probability statement about the parameter itself, not about the procedure
+- Read it as posterior probability mass for the reported quantity under the fitted model. A frequentist confidence interval instead describes the coverage of a procedure under repeated sampling.
 
 :::{note}
 Public `effect_summary()` methods take `alpha`, not `hdi_prob`: their HDI coverage is `1 - alpha`. The default `alpha=0.05` therefore reports a 95% HDI, while `alpha=0.025` reports a 97.5% HDI. This is independent of the project-wide `HDI_PROB = 0.94` setting used by other reporting and plotting APIs, so one experiment can legitimately show a 95% summary HDI and 94% plot bands.
 :::
 
-**Example interpretation:**
+**Example for an expected-baseline gap**
 
 ```text
 mean: 2.5, 95% HDI: [1.2, 3.8]
 ```
 
-"The estimated effect is 2.5 on average, and we can be 95% certain the true effect lies between 1.2 and 3.8."
+The estimated gap has mean 2.5, and the interval from 1.2 to 3.8 contains 95% of the fitted distribution of the gap from the expected baseline.
 
 ### Posterior Tail Summaries
 
-`direction` selects the tail summary that `effect_summary()` reports; it does not infer a direction from the posterior mean and does not change the HDI+ROPE conclusion.
+`direction` selects the tail summary for the same reported quantity. It leaves the HDI+ROPE conclusion unchanged. In the notation below, `effect` denotes the reported gap, contrast or coefficient.
 
 - `direction="increase"` reports `p_gt_0 = P(effect > 0)`.
 - `direction="decrease"` reports `p_lt_0 = P(effect < 0)`.
@@ -128,7 +129,7 @@ Without `min_effect`, `effect_summary()` remains strictly descriptive: it report
 
 #### Scope of the HDI+ROPE verdict
 
-The HDI+ROPE verdict accounts for only part of the relevant uncertainty. It is a within-model statement: it propagates posterior uncertainty about the effect parameter conditional on the model, its priors, and the observed data—and nothing else. Thus, a practically significant, practically equivalent, or inconclusive verdict describes practical significance only within those modelling assumptions.
+The HDI+ROPE verdict accounts for only part of the relevant uncertainty. It summarizes the distribution of the reported contrast conditional on the model, its priors and the supplied data. Depending on the contrast, its draws can represent uncertainty in parameters, an expected outcome or a missing observation. Thus, a practically significant, practically equivalent, or inconclusive verdict describes practical significance only within those modelling assumptions.
 
 It does not represent design or identification uncertainty: whether the counterfactual is credible, whether parallel trends hold, whether a synthetic-control donor reconstruction holds, or how much a comparable period or unit moves when no intervention happened at all.
 
@@ -190,7 +191,7 @@ mean: 2.5, 95% CI: [1.1, 3.9]
 "The estimated effect is 2.5. If we repeated this study many times, 95% of such confidence intervals would contain the true effect."
 
 :::{important}
-**Bayesian HDI vs Frequentist CI:** While numerically similar, they have fundamentally different interpretations. The HDI makes a direct probability statement about the parameter ("95% probability the effect is in this range"), while the CI makes a statement about the procedure ("95% of such intervals would contain the true parameter").
+**Bayesian HDI vs Frequentist CI:** While numerically similar, they have fundamentally different interpretations. The HDI describes probability mass for the reported quantity in the fitted model. A frequentist confidence interval describes the long-run coverage of the interval procedure under its assumptions.
 :::
 
 ### Hypothesis Testing

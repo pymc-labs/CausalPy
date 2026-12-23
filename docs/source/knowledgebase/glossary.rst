@@ -39,7 +39,7 @@ Glossary
       A hypothetical outcome that could or will occur under specific hypothetical circumstances.
 
    Credible interval
-      In Bayesian statistics, an interval containing a specified probability of the posterior distribution. For example, a 95% credible interval contains 95% of the posterior probability mass. Unlike confidence intervals, this is a direct probability statement about the parameter. The HDI (Highest Density Interval) is a specific type of credible interval. See :doc:`reporting_statistics` for details.
+      In Bayesian statistics, an interval containing a specified amount of posterior probability for the quantity being reported. A 95% credible interval contains 95% of that posterior distribution. See :doc:`reporting_statistics` and :ref:`impact-uncertainty`.
 
    Difference in differences
    DiD
@@ -123,6 +123,10 @@ Glossary
 
    Probabilistic Programming
       Probabilistic programming is the practice of expressing statistical using general-purpose programming languages extended with constructs for random variables, probability distributions, and inference. Prominent examples are `PyMC` and `Stan`
+
+   Predictive interval
+   Prediction interval
+      An interval for an unobserved outcome under a specified prediction model. In a Bayesian analysis it summarizes the posterior predictive distribution, which combines uncertainty in the fitted model and the variation the model allows around the expected response. See :ref:`impact-uncertainty`.
 
    Propensity scores
       An estimate of the probability of adopting a treatment status. Used in re-weighting schemes to balance observational data.
