@@ -125,6 +125,7 @@ ogp_description_length = 200
 # On a future rename, add old -> new and keep earlier keys (chains resolve).
 # New notebooks do not need entries; only renames and deletions do.
 rediraffe_redirects = {
+    "notebooks/synthetic-control-geo-spend-bundles-pymc": "notebooks/interrupted-time-series-geo-spend-bundles-pymc",
     "notebooks/ancova_pymc": "notebooks/ancova-pymc",
     "notebooks/did_pymc": "notebooks/difference-in-differences-pymc",
     "notebooks/did_pymc_banks": "notebooks/difference-in-differences-banks-pymc",
