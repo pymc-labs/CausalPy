@@ -1,7 +1,7 @@
 # Source of truth for docs/source/notebooks/index.md.
 # Regenerate with: python scripts/generate_gallery.py
 
-title: How-to
+title: Example gallery
 description: >-
   Example gallery of causal inference methods in Python: synthetic control,
   difference-in-differences, interrupted time series, regression discontinuity,
@@ -32,6 +32,10 @@ groups:
         cards:
           - title: Synthetic control with `pymc` models
             notebook: synthetic-control-pymc
+          - title: Plan a synthetic-control test
+            notebook: synthetic-control-design-pymc
+          - title: Compare synthetic-control durations
+            notebook: synthetic-control-duration-pymc
           - title: The effects of Brexit
             notebook: synthetic-control-brexit-pymc
           - title: Synthetic Difference-in-Differences with `pymc` models

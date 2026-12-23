@@ -627,9 +627,9 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
 
         Returns
         -------
-        fig : matplotlib.figure.Figure
+        fig : :class:`~matplotlib.figure.Figure`
             The figure that was created.
-        ax : list[matplotlib.axes.Axes]
+        ax : list of :class:`~matplotlib.axes.Axes`
             The three axes (top: predictions, middle: causal impact,
             bottom: cumulative impact).
         """
@@ -1311,7 +1311,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes.
             The .text attribute contains a detailed multi-paragraph narrative report.
         """

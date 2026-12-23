@@ -109,9 +109,9 @@ class SyntheticDifferenceInDifferences(
 
     References
     ----------
-    .. [1] Arkhangelsky, D., Athey, S., Hirshberg, D. A., Imbens, G. W., &
-       Wager, S. (2021). Synthetic Difference-in-Differences. *American
-       Economic Review*, 111(12), 4088-4118.
+    Arkhangelsky, D., Athey, S., Hirshberg, D. A., Imbens, G. W., &
+    Wager, S. (2021). Synthetic Difference-in-Differences. *American
+    Economic Review*, 111(12), 4088-4118.
 
     Examples
     --------
@@ -154,6 +154,11 @@ class SyntheticDifferenceInDifferences(
         pandas_data.index.name = "obs_ind"
         self.data = pandas_data
         self.input_validation(pandas_data, treatment_time)
+        overlap = sorted(set(control_units) & set(treated_units))
+        if overlap:
+            raise ValueError(
+                f"control_units and treated_units overlap: {', '.join(overlap)}."
+            )
         self.treatment_time = treatment_time
         self.control_units = control_units
         self.labels = control_units
@@ -190,6 +195,8 @@ class SyntheticDifferenceInDifferences(
             The time when treatment occurred, should be in reference to the
             data index.
         """
+        if not data.index.is_unique or not data.index.is_monotonic_increasing:
+            raise ValueError("data.index must be unique and monotonically increasing.")
         validate_treatment_time_against_index(data.index, treatment_time)
 
     def _prepare_data(self) -> None:
@@ -700,10 +707,10 @@ class SyntheticDifferenceInDifferences(
 
         Returns
         -------
-        fig : matplotlib.figure.Figure
+        fig : :class:`~matplotlib.figure.Figure`
             The figure containing the three stacked panels.
-        ax : numpy.ndarray
-            Array of the three :class:`matplotlib.axes.Axes` instances.
+        ax : :class:`~numpy.ndarray`
+            Array of the three :class:`~matplotlib.axes.Axes` instances.
         """
         return self._render_plot(
             show=show,
@@ -763,9 +770,9 @@ class SyntheticDifferenceInDifferences(
 
         Returns
         -------
-        fig : matplotlib.figure.Figure
+        fig : :class:`~matplotlib.figure.Figure`
             The matplotlib figure containing the plots.
-        ax : list of matplotlib.axes.Axes
+        ax : list of :class:`~matplotlib.axes.Axes`
             The three axes (counterfactual, impact, cumulative impact).
         """
         bundle = self._require_bundle(group)
@@ -1023,7 +1030,7 @@ class SyntheticDifferenceInDifferences(
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes.
         """
         from causalpy.reporting import (
