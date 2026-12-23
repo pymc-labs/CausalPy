@@ -35,6 +35,7 @@ from causalpy.checks.operating_characteristics import (
     compute_assurance_rates,
 )
 from causalpy.checks.placebo_in_time import PlaceboFoldResult, PlaceboInTime
+from causalpy.custom_exceptions import BadIndexException
 from causalpy.experiments.interrupted_time_series import InterruptedTimeSeries
 from causalpy.pipeline import Pipeline, PipelineContext
 from causalpy.steps.report import GenerateReport
@@ -1518,6 +1519,82 @@ def test_pipeline_run_seeds_default_model_template(monkeypatch):
 
     assert result.metadata["n_folds_completed"] == 2
     assert [model.sample_kwargs["random_seed"] for model in fitted_models] == [73, 74]
+
+
+def _three_period_placebo_frame() -> pd.DataFrame:
+    """Numeric ITS frame whose default folds end before the original treatment end."""
+    index = np.arange(80)
+    return pd.DataFrame(
+        {"y": index.astype(float) + 1.0, "t": index.astype(float)},
+        index=index,
+    )
+
+
+def _run_placebo_from_config(data: pd.DataFrame, **config: object) -> CheckResult:
+    """Fit one ITS and run the default placebo factory on that recorded config."""
+    model = cp.pymc_models.LinearRegression(
+        sample_kwargs={
+            "chains": 1,
+            "draws": 20,
+            "tune": 20,
+            "progressbar": False,
+            "random_seed": 1,
+        }
+    )
+    experiment = InterruptedTimeSeries(
+        data,
+        formula="y ~ 1 + t",
+        model=model,
+        **config,
+    ).fit()
+    context = PipelineContext(data=data)
+    context.experiment = experiment
+    context.experiment_config = {
+        "method": InterruptedTimeSeries,
+        "formula": "y ~ 1 + t",
+        "model": model,
+        **config,
+    }
+    return PlaceboInTime(
+        n_folds=2,
+        intervention_length=10,
+        sample_kwargs=model.sample_kwargs,
+    ).run(experiment, context)
+
+
+def test_three_period_its_placebo_folds_complete():
+    """A replayed treatment end must not skip every truncated placebo fold.
+
+    Default fold length is ``treatment_end_time - treatment_time``, and fold
+    data is ``index < plan.end``. Replaying the original absolute end (60)
+    puts it past pseudo starts 30 and 40, so both folds used to fail before
+    any null comparison.
+    """
+    result = _run_placebo_from_config(
+        _three_period_placebo_frame(),
+        treatment_time=50,
+        treatment_end_time=60,
+    )
+
+    assert result.metadata["n_folds_completed"] == 2
+    assert result.metadata["skipped_folds"] == []
+    assert "no folds completed" not in result.text.lower()
+    for fold in result.metadata["fold_results"]:
+        assert fold.experiment.treatment_end_time is None
+        assert fold.pseudo_treatment_time in (30, 40)
+
+
+def test_two_period_its_placebo_folds_still_complete():
+    """Dropping an absent treatment end must not change two-period folds."""
+    result = _run_placebo_from_config(
+        _three_period_placebo_frame(),
+        treatment_time=50,
+    )
+
+    assert result.metadata["n_folds_completed"] == 2
+    assert result.metadata["skipped_folds"] == []
+    for fold in result.metadata["fold_results"]:
+        assert fold.experiment.treatment_end_time is None
 
 
 @pytest.mark.integration
@@ -3368,6 +3445,120 @@ def test_comparison_frequency_is_enforced_for_generated_calibrated_windows(monke
         result.metadata["skipped_folds"][0]["reason"]
         == "comparison index does not match the complete requested frequency grid"
     )
+
+
+def test_string_treatment_times_on_datetime_index_fail_before_fitting():
+    """Explicit starts must be timestamps on a DatetimeIndex, like treatment_time."""
+    calls = []
+
+    def factory(data, treatment_time):  # pragma: no cover - must not fit
+        calls.append(treatment_time)
+        return _make_fake_bayesian_experiment(data, treatment_time)
+
+    check = _monthly_descriptive_check(
+        n_folds=1, treatment_times=["2010-01-01"], experiment_factory=factory
+    )
+    with pytest.raises(BadIndexException, match="treatment_times must be pd.Timestamp"):
+        check.run(_monthly_descriptive_experiment())
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("start", "match"),
+    [
+        pytest.param(
+            pd.Timestamp("2010-01-01").to_pydatetime(),
+            "treatment_times must be pd.Timestamp",
+            id="datetime",
+        ),
+        pytest.param(
+            np.datetime64("2010-01-01"),
+            "treatment_times must be pd.Timestamp",
+            id="datetime64",
+        ),
+        pytest.param(
+            pd.Timestamp("2010-01-01", tz="UTC"),
+            "timezone-aware or both be timezone-naive",
+            id="tz-mismatch",
+        ),
+    ],
+)
+def test_non_matching_treatment_times_on_datetime_index_fail_before_fitting(
+    start, match
+):
+    """Any start that does not match a naive DatetimeIndex fails in the preflight."""
+    check = _monthly_descriptive_check(n_folds=1, treatment_times=[start])
+    with pytest.raises(BadIndexException, match=match):
+        check.run(_monthly_descriptive_experiment())
+
+
+def test_timestamp_treatment_times_on_integer_index_fail_before_fitting():
+    """A timestamp start on an integer index fails in the preflight."""
+    data = pd.DataFrame({"y": 0.0}, index=np.arange(20))
+    check = PlaceboInTime(
+        n_folds=1,
+        treatment_times=[pd.Timestamp("2010-01-01")],
+        intervention_length=2,
+        calibrate=False,
+        experiment_factory=_make_fake_bayesian_experiment,
+        make_figures=False,
+    )
+    with pytest.raises(
+        BadIndexException, match="treatment_times must not be pd.Timestamp"
+    ):
+        check.run(_make_fake_bayesian_experiment(data, 18))
+
+
+def test_generated_calendar_skip_warns(monkeypatch):
+    """A fold skipped for a calendar gap warns like a fold skipped for history."""
+    index = pd.date_range("2010-01-01", periods=100, freq="D")
+    data = pd.DataFrame({"y": 0.0}, index=index.drop(pd.Timestamp("2010-03-17")))
+    check = PlaceboInTime(
+        n_folds=3,
+        intervention_length=pd.Timedelta(days=10),
+        comparison_frequency="D",
+        experiment_factory=_make_fake_bayesian_experiment,
+        make_figures=False,
+    )
+    monkeypatch.setattr(check, "_build_status_quo_model", _fake_status_quo_result)
+    with pytest.warns(
+        UserWarning,
+        match=r"1 fold\(s\) had a comparison window that does not match the "
+        r"complete comparison_frequency='D' grid\. .*fold data\. Check that "
+        r"comparison_frequency matches the data index frequency with no missing "
+        r"dates; skipped_folds metadata records each skipped fold and its reason\.$",
+    ):
+        result = check.run(
+            _make_fake_bayesian_experiment(data, pd.Timestamp("2010-04-01"))
+        )
+    assert [fold["reason"] for fold in result.metadata["skipped_folds"]] == [
+        "comparison index does not match the complete requested frequency grid"
+    ]
+
+
+def test_random_shortfall_warning_names_comparison_frequency():
+    """A random shortfall under a calendar grid names the grid and how to fix it."""
+    data = pd.DataFrame(
+        {"y": 0.0}, index=pd.date_range("2010-01-01", periods=200, freq="D")
+    )
+    check = PlaceboInTime(
+        n_folds=2,
+        selection_method="random",
+        random_seed=0,
+        intervention_length=pd.Timedelta(days=14),
+        comparison_frequency="W",
+        calibrate=False,
+        make_figures=False,
+        experiment_factory=_make_fake_bayesian_experiment,
+    )
+    with pytest.warns(
+        UserWarning,
+        match=r"only 0 of 2 .* comparison_frequency='W' grid constraints\. .*"
+        r"Check that comparison_frequency matches the data index.*"
+        r"each skipped fold and its reason\.$",
+    ):
+        result = check.run(_make_fake_bayesian_experiment(data, data.index[180]))
+    assert result.table["reason"].tolist() == ["insufficient_feasible_random_folds"] * 2
 
 
 def test_descriptive_plot_accepts_property_cycle_without_colors():

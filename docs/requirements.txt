@@ -1,3 +1,4 @@
-# Docs-only PyMC-Marketing pin for the documentation notebooks. It is kept out of the package metadata because its
-# declared pymc (>=6.2,<6.3) and pymc-extras (>=0.14,<0.15) ranges are narrower than CausalPy's runtime ranges.
-pymc-marketing==1.2.0
+# PyMC-Marketing specifies narrower PyMC and pymc-extras ranges than CausalPy.
+pymc-marketing==1.5.0
+# PyMC-Marketing 1.5.0 imports compute_ecdf, which ArviZ Stats 1.4 removed.
+arviz-stats<1.4

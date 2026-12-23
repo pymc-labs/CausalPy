@@ -494,12 +494,14 @@ def generate_geolift_data(seed: int | None = None) -> pd.DataFrame:
 
     Each unit's time series is a linear combination of K=3 shared seasonal
     factors (GP draws) with unit-specific loadings, plus observation noise.
-    Most countries share positive loadings and are therefore positively
-    correlated, while 2 "contrarian" countries carry a negative loading on
-    one factor, making them negatively correlated with the majority. The
-    treated unit (Denmark) is a Dirichlet-weighted combination of the
-    positively-loaded countries only, so it is well-reconstructed by good
-    donors but poorly correlated with the contrarian ones.
+    Most countries share positive loadings on all factors and are therefore
+    positively correlated with each other. Two contrarian countries (Greece
+    and Hungary) include negative loadings. A negative loading does not
+    guarantee a negative correlation with the treated unit: the sign depends
+    on the factor draws and the seed. Denmark is a Dirichlet-weighted
+    combination of the positively loaded countries only, so those donors
+    reconstruct it well. The public example uses seed 8927, under which
+    only Greece is negatively correlated with Denmark.
 
     This mirrors the latent factor DGP used to motivate synthetic control
     methods in Abadie (2010, 2021).
@@ -565,11 +567,16 @@ def generate_geolift_data(seed: int | None = None) -> pd.DataFrame:
 def generate_multicell_geolift_data(
     seed: int | None = None,
 ) -> pd.DataFrame:
-    """Generate synthetic data for a geolift example. This will consists of 6 untreated
-    countries. The treated unit `Denmark` is a weighted combination of the untreated
-    units. We additionally specify a treatment effect which takes effect after the
-    `treatment_time`. The timeseries data is observed at weekly resolution and has
-    annual seasonality, with this seasonality being a drawn from a Gaussian Process with
+    """Generate synthetic multi-cell geolift data.
+
+    The returned frame has 12 untreated columns `u1` through `u12` and 4
+    treated columns `t1` through `t4`. There is no `Denmark` column.
+
+    Each treated column is a Dirichlet-weighted combination of the untreated
+    units, plus a treatment effect after 2022-01-01. Observation noise with
+    `scale=0.1` is added to every geo after that weighted sum, so a pre-period
+    fit of a treated column on the untreated columns is not exact. The series
+    are weekly and have annual seasonality drawn from a Gaussian process with
     a periodic kernel.
 
     :param seed:
