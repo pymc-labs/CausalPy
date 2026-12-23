@@ -64,6 +64,37 @@ def test_2sls_recovers_planted_treatment_coefficient():
     assert abs(treatment - experiment.ols_beta_params["X"]) > 0.01
 
 
+@pytest.mark.parametrize("first_intercept", [0, 1])
+@pytest.mark.parametrize("second_intercept", [0, 1])
+def test_iv_coefficients_and_prior_centers_follow_formula_intercepts(
+    first_intercept, second_intercept
+):
+    """Each stage follows its own formula, including when column zero is a slope."""
+    frame = _planted_frame()
+    with pytest.warns(UserWarning, match="treatment variable is not Binary"):
+        experiment = cp.InstrumentalVariable(
+            instruments_data=frame[["X", "Z"]],
+            data=frame[["y", "X"]],
+            instruments_formula=f"X ~ {first_intercept} + Z",
+            formula=f"y ~ {second_intercept} + X",
+        )
+
+    Z = experiment.Z
+    first = np.linalg.lstsq(Z, frame["X"], rcond=None)[0]
+    second_design = experiment.X.copy()
+    second_design[:, experiment.labels.index("X")] = Z @ first
+    second = np.linalg.lstsq(second_design, frame["y"], rcond=None)[0]
+    naive = np.linalg.lstsq(experiment.X, frame["y"], rcond=None)[0]
+
+    np.testing.assert_allclose(experiment.ols_beta_first_params, first)
+    np.testing.assert_allclose(experiment.ols_beta_second_params, second)
+    np.testing.assert_allclose(experiment.priors["mus"][0], first)
+    np.testing.assert_allclose(experiment.priors["mus"][1], second)
+    assert experiment.ols_beta_params == pytest.approx(
+        dict(zip(experiment.labels, naive, strict=True))
+    )
+
+
 def test_reversed_instrument_rows_raise_before_2sls(monkeypatch):
     """A reversed instrument index is rejected before the 2SLS fit."""
     frame = _planted_frame()
