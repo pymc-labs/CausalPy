@@ -4,7 +4,7 @@ Agent workflow for working in this repo. For codebase design and conventions, re
 
 ## Choosing a method
 
-Before choosing a CausalPy method, answering a causal-inference question, or writing an example or notebook, read [`causalpy/skills/choosing-causalpy-methods/SKILL.md`](causalpy/skills/choosing-causalpy-methods/SKILL.md) and follow it. Once the method is chosen, use [`causalpy/skills/running-causalpy-experiments/SKILL.md`](causalpy/skills/running-causalpy-experiments/SKILL.md). These are user-facing skills, but they apply to maintainer work on examples and docs too.
+Before choosing a CausalPy method, answering a causal-inference question, or writing an example or notebook, read [`causalpy/skills/choosing-causalpy-methods/SKILL.md`](causalpy/skills/choosing-causalpy-methods/SKILL.md) and follow it. This includes plain-language impact questions that never say "causal", such as "did the campaign work?" or the lift of a rollout or policy (full list in its [triggers](causalpy/skills/choosing-causalpy-methods/references/triggers.md)). Once the method is chosen, use [`causalpy/skills/running-causalpy-experiments/SKILL.md`](causalpy/skills/running-causalpy-experiments/SKILL.md). These are user-facing skills, but they apply to maintainer work on examples and docs too.
 
 ## Existing functionality and API gaps
 
