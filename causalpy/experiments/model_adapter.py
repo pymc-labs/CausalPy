@@ -1106,7 +1106,7 @@ class PyMCForecastAdapter(ModelAdapter):
         return self._model.idata
 
     def sampling_diagnostics(self) -> _SamplingDiagnostics:
-        """Use the complete fit result rather than the predictive subsample."""
+        """Use the complete fit result, including sampler statistics."""
         try:
             fit_idata = self._model.fit_idata
         except (RuntimeError, AttributeError) as error:

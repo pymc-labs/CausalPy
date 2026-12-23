@@ -43,7 +43,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         Any eager dataframe Narwhals supports, such as pandas, Polars, or
         PyArrow. Converted to pandas internally.
     formula : str
-        A statistical model formula for the propensity model.
+        A Patsy formula for the propensity model, such as ``"trt ~ 1 + age + race"``. The left-hand side must be a single numeric 0/1 column or an unambiguous boolean column or expression such as ``I(trt == 1)``. Recode text and non-boolean categorical treatments as 0/1 or boolean. The right-hand side specifies the covariates used to estimate propensity scores.
     outcome_variable : str
         A string denoting the outcome variable in data to be reweighted.
     weighting_scheme : str
@@ -52,7 +52,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         "Foundations of Agnostic Statistics" for discussion and computation
         of these weighting schemes.
     model : PropensityScore, optional
-        A PyMC model. Defaults to PropensityScore.
+        A PyMC model that samples the posterior propensity scores. Defaults to PropensityScore. Sampler options are set through its ``sample_kwargs``, as in the example below.
 
     Notes
     -----
@@ -66,7 +66,14 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
     **Estimate extraction**
 
-    Fitting produces posterior propensity-score draws. ``get_ate()`` post-processes one draw at a time: ``"raw"`` and ``"robust"`` contrast inverse-probability-weighted mean outcomes for the treated and control potential outcomes, ``"overlap"`` contrasts overlap-weighted means for the overlap population, and ``"doubly_robust"`` augments inverse-probability weighting with separate OLS outcome regressions before averaging over all observations.
+    Fitting produces posterior propensity-score draws. ``get_ate()``
+    post-processes one draw at a time: ``"raw"`` and ``"robust"`` contrast
+    inverse-probability-weighted mean outcomes for the treated and control
+    potential outcomes, ``"overlap"`` contrasts overlap-weighted means for
+    the overlap population, and ``"doubly_robust"`` augments
+    inverse-probability weighting with separate OLS outcome regressions
+    before averaging over all observations. An unrecognized ``method`` raises
+    ``ValueError`` instead of silently returning the doubly-robust contrast.
 
     Examples
     --------
@@ -142,7 +149,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         self._t_design_info = t.design_info
         self._x_design_info = X.design_info
         self.labels = X.design_info.column_names
-        self.t, self.X = np.asarray(t), np.asarray(X)
+        self.t, self.X = self._treatment_column(t), np.asarray(X)
         kept_rows = np.asarray(X.index)
         self.y = np.asarray(self.data[self.outcome_variable])[kept_rows]
 
@@ -151,6 +158,52 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         self.X_outcome = pd.DataFrame(self.X, columns=self.labels)
         self.X_outcome["trt"] = self.t
         self.coords["outcome_coeffs"] = self.X_outcome.columns
+
+    @staticmethod
+    def _treatment_column(t: pd.DataFrame) -> np.ndarray:
+        """Return the formula's treatment as a single 0/1 column.
+
+        Patsy codes a boolean treatment, such as a bool column or
+        ``I(trt == 1)``, as one column per level, and its contrast matrix
+        records how each level is coded. The treatment is the column coded 1
+        for ``True`` and 0 for ``False``, whatever that column is named. A
+        boolean treatment with no ``True`` level is all controls. A boolean
+        treatment whose contrast has no such column is rejected, and so is any
+        other treatment that spans several columns, such as a text or
+        categorical column.
+        """
+        info = t.design_info
+        names = info.column_names
+        values = np.asarray(t)
+        factors = list(info.factor_infos.values())
+        levels = (
+            factors[0].categories
+            if len(info.terms) == 1
+            and len(factors) == 1
+            and factors[0].type == "categorical"
+            else ()
+        )
+        if levels and all(isinstance(level, bool | np.bool_) for level in levels):
+            if True not in levels:
+                return np.zeros((len(values), 1))
+            # Read the coding from the contrast matrix (rows are levels), not
+            # from the column names: a custom contrast can name its columns freely.
+            contrast = info.term_codings[info.terms[0]][0].contrast_matrices
+            coding = np.asarray(contrast[factors[0].factor].matrix)
+            is_treated = np.array([[bool(level)] for level in levels])
+            treated_columns = np.flatnonzero((coding == is_treated).all(axis=0))
+            if treated_columns.size:
+                return values[:, treated_columns[:1]]
+        elif len(names) == 1:
+            return values
+        raise DataException(
+            "The treatment produced by the formula must be one 0/1 or boolean "
+            f"column, but it produced the columns {names}. A text or categorical "
+            "treatment gets one column per level, and a boolean treatment needs "
+            "a column coded 1 for True and 0 for False. Recode it as 0/1 or "
+            'boolean, for example with I(group == "treated") as the left-hand '
+            "side."
+        )
 
     def _fit_inputs(self) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         """Return ``(X, y, coords)`` for the backend build step.
@@ -192,7 +245,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Parameters
         ----------
-        ps : np.ndarray
+        ps : numpy.ndarray
             Raw propensity scores for each observation, expected in [0, 1].
         eps : float, optional
             Clipping tolerance.  Scores are capped to the interval
@@ -200,7 +253,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Returns
         -------
-        np.ndarray
+        numpy.ndarray
             Clipped propensity scores in ``[eps, 1 - eps]``.
 
         Warns
@@ -244,7 +297,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Parameters
         ----------
-        ps : np.ndarray
+        ps : numpy.ndarray
             Propensity scores for each observation.
 
         Returns
@@ -284,7 +337,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Parameters
         ----------
-        ps : np.ndarray
+        ps : numpy.ndarray
             Propensity scores for each observation.
 
         Returns
@@ -325,7 +378,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Parameters
         ----------
-        ps : np.ndarray
+        ps : numpy.ndarray
             Propensity scores for each observation.
 
         Returns
@@ -368,7 +421,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Parameters
         ----------
-        ps : np.ndarray
+        ps : numpy.ndarray
             Propensity scores for each observation.
 
         Returns
@@ -404,7 +457,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Parameters
         ----------
-        ps : np.ndarray
+        ps : numpy.ndarray
             Propensity scores for each observation.
 
         Returns
@@ -434,7 +487,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Parameters
         ----------
-        ps : np.ndarray
+        ps : numpy.ndarray
             Propensity scores for each observation.
 
         Returns
@@ -464,7 +517,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Parameters
         ----------
-        ps : np.ndarray
+        ps : numpy.ndarray
             Propensity scores for each observation.
 
         Returns
@@ -494,7 +547,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Parameters
         ----------
-        ps : np.ndarray
+        ps : numpy.ndarray
             Propensity scores for each observation.
 
         Returns
@@ -530,10 +583,10 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         i : int
             Index of the posterior sample to process.
         idata : xarray.DataTree
-            DataTree containing the posterior samples.
+            DataTree containing the posterior samples, including the propensity score variable ``p``.
         method : str, optional
             Weighting scheme to use. One of 'robust', 'raw', 'overlap',
-            or 'doubly_robust'. Defaults to 'doubly_robust'.
+            or 'doubly_robust'. Defaults to 'doubly_robust'. An unknown value raises ``ValueError``.
 
         Returns
         -------
@@ -544,6 +597,11 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
             - trt: Weighted mean outcome for treated group
             - ntrt: Weighted mean outcome for non-treated group
         """
+        if method not in ("robust", "raw", "overlap", "doubly_robust"):
+            raise ValueError(
+                "method must be one of 'robust', 'raw', 'overlap', or "
+                f"'doubly_robust', got {method!r}."
+            )
         # IPW estimand is computed per-draw from propensity draws;
         # posterior-only helpers.
         self._resolve_group("posterior")
@@ -556,8 +614,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
             "doubly_robust": self._compute_ate_doubly_robust,
         }
 
-        compute_fn = ate_methods.get(method, self._compute_ate_doubly_robust)
-        ate, trt, ntrt = compute_fn(ps)
+        ate, trt, ntrt = ate_methods[method](ps)
 
         return [ate, trt, ntrt]
 
@@ -634,7 +691,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
         method : str | None, optional
             Weighting scheme to apply.  One of ``'robust'``, ``'raw'``,
             ``'overlap'``, or ``'doubly_robust'``.  If ``None``, falls back
-            to ``self.weighting_scheme``.
+            to ``self.weighting_scheme``.  An unknown value raises ``ValueError`` from :meth:`get_ate`.
         prop_draws : int, optional
             Number of posterior draws used for the propensity score histogram.
             Defaults to 100.
@@ -644,7 +701,7 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Returns
         -------
-        tuple[plt.Figure, list[plt.Axes]]
+        tuple of :class:`~matplotlib.figure.Figure` and list of :class:`~matplotlib.axes.Axes`
             The matplotlib Figure and a list of three Axes objects.
         """
         # IPW estimand is computed per-draw from propensity draws;
@@ -802,9 +859,9 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
 
         Parameters
         ----------
-        data : np.ndarray
+        data : numpy.ndarray
             One-dimensional array of data values.
-        weights : np.ndarray
+        weights : numpy.ndarray
             Non-negative weights corresponding to each element of ``data``.
         perc : float
             Desired percentile expressed as a fraction in ``[0, 1]``
@@ -853,12 +910,11 @@ class InversePropensityWeighting(BaseExperiment[ResultBundle]):
             uses the fitted model backend's DataTree.
         weighting_scheme : str | None, optional
             Weighting scheme to apply.  One of ``'raw'``, ``'robust'``, or
-            ``'overlap'``.  If ``None``, falls back to
-            ``self.weighting_scheme``.
+            ``'overlap'``.  Any other value, including ``'doubly_robust'``, uses the overlap weights.  If ``None``, falls back to ``self.weighting_scheme``.
 
         Returns
         -------
-        tuple[plt.Figure, list[plt.Axes]]
+        tuple of :class:`~matplotlib.figure.Figure` and list of :class:`~matplotlib.axes.Axes`
             The matplotlib Figure and a list of two Axes objects (raw ECDF on
             the left, weighted ECDF on the right).
         """

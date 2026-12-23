@@ -154,6 +154,11 @@ class SyntheticDifferenceInDifferences(
         pandas_data.index.name = "obs_ind"
         self.data = pandas_data
         self.input_validation(pandas_data, treatment_time)
+        overlap = sorted(set(control_units) & set(treated_units))
+        if overlap:
+            raise ValueError(
+                f"control_units and treated_units overlap: {', '.join(overlap)}."
+            )
         self.treatment_time = treatment_time
         self.control_units = control_units
         self.labels = control_units
@@ -190,6 +195,8 @@ class SyntheticDifferenceInDifferences(
             The time when treatment occurred, should be in reference to the
             data index.
         """
+        if not data.index.is_unique or not data.index.is_monotonic_increasing:
+            raise ValueError("data.index must be unique and monotonically increasing.")
         validate_treatment_time_against_index(data.index, treatment_time)
 
     def _prepare_data(self) -> None:
@@ -306,9 +313,9 @@ class SyntheticDifferenceInDifferences(
 
         Parameters
         ----------
-        Y_co : np.ndarray
+        Y_co : numpy.ndarray
             Control outcomes with shape ``(N_co, T)``.
-        y_tr : np.ndarray
+        y_tr : numpy.ndarray
             Mean treated outcomes with shape ``(T,)``.
         T_pre : int
             Number of pre-treatment time periods.
@@ -377,11 +384,11 @@ class SyntheticDifferenceInDifferences(
 
         Returns
         -------
-        omega : np.ndarray
+        omega : numpy.ndarray
             Unit-weight draws with shape ``(chain, draw, N_co)``.
-        omega0 : np.ndarray
+        omega0 : numpy.ndarray
             Unit intercept draws with shape ``(chain, draw)``.
-        lam : np.ndarray
+        lam : numpy.ndarray
             Time-weight draws with shape ``(chain, draw, T_pre)``.
         n_chains : int
             Number of MCMC chains.
@@ -412,20 +419,20 @@ class SyntheticDifferenceInDifferences(
 
         Parameters
         ----------
-        omega : np.ndarray
+        omega : numpy.ndarray
             Unit-weight posterior with shape ``(chain, draw, N_co)``.
-        omega0 : np.ndarray
+        omega0 : numpy.ndarray
             Unit intercept posterior with shape ``(chain, draw)``.
-        Y_co : np.ndarray
+        Y_co : numpy.ndarray
             Control outcomes with shape ``(N_co, T)``.
-        y_tr : np.ndarray
+        y_tr : numpy.ndarray
             Mean treated outcomes with shape ``(T,)``.
 
         Returns
         -------
-        sc_all : np.ndarray
+        sc_all : numpy.ndarray
             Synthetic control with shape ``(chain, draw, T)``.
-        gaps : np.ndarray
+        gaps : numpy.ndarray
             Treated minus synthetic, shape ``(chain, draw, T)``.
         """
         sc_all = omega0[..., np.newaxis] + np.einsum("cdn,nt->cdt", omega, Y_co)
@@ -447,9 +454,9 @@ class SyntheticDifferenceInDifferences(
 
         Parameters
         ----------
-        gaps : np.ndarray
+        gaps : numpy.ndarray
             Treated-minus-synthetic gaps with shape ``(chain, draw, T)``.
-        lam : np.ndarray
+        lam : numpy.ndarray
             Time-weight posterior with shape ``(chain, draw, T_pre)``.
         T_pre : int
             Number of pre-treatment time periods.
@@ -502,7 +509,7 @@ class SyntheticDifferenceInDifferences(
 
         Parameters
         ----------
-        sc_all : np.ndarray
+        sc_all : numpy.ndarray
             Synthetic control predictions for every time point, shape
             ``(chain, draw, T)``.
         T_pre : int
@@ -585,7 +592,7 @@ class SyntheticDifferenceInDifferences(
 
         Parameters
         ----------
-        mu_vals : np.ndarray
+        mu_vals : numpy.ndarray
             Array of shape (chain, draw, T) with the mean predictions.
         index : pandas.Index
             Time index for the obs_ind coordinate.
@@ -700,10 +707,10 @@ class SyntheticDifferenceInDifferences(
 
         Returns
         -------
-        fig : matplotlib.figure.Figure
+        fig : :class:`~matplotlib.figure.Figure`
             The figure containing the three stacked panels.
-        ax : numpy.ndarray
-            Array of the three :class:`matplotlib.axes.Axes` instances.
+        ax : :class:`~numpy.ndarray`
+            Array of the three :class:`~matplotlib.axes.Axes` instances.
         """
         return self._render_plot(
             show=show,
@@ -763,9 +770,9 @@ class SyntheticDifferenceInDifferences(
 
         Returns
         -------
-        fig : matplotlib.figure.Figure
+        fig : :class:`~matplotlib.figure.Figure`
             The matplotlib figure containing the plots.
-        ax : list of matplotlib.axes.Axes
+        ax : list of :class:`~matplotlib.axes.Axes`
             The three axes (counterfactual, impact, cumulative impact).
         """
         bundle = self._require_bundle(group)
