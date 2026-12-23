@@ -2,9 +2,9 @@ name: ci
 
 on:
   pull_request:
-    branches: [main, pymc6_and_pymcmarketing1_migration]
+    branches: [main]
   push:
-    branches: [main, pymc6_and_pymcmarketing1_migration]
+    branches: [main]
 
 permissions: {}
 
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
@@ -36,17 +36,17 @@ jobs:
         # cannot install arbitrary tools, so that hook is skipped there via
         # the `ci.skip` list in .pre-commit-config.yaml; the dedicated
         # `uv-lock-check` CI job covers it in that case).
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Run prek on changed files in PRs
         if: github.event_name == 'pull_request'
-        uses: j178/prek-action@1382ad72dea72f9d53832f2bcb65b3e87a947204 # v3.0.1
+        uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           extra-args: --from-ref ${{ github.event.pull_request.base.sha }} --to-ref ${{ github.event.pull_request.head.sha }}
       - name: Run prek on all files on pushes
         if: github.event_name != 'pull_request'
-        uses: j178/prek-action@1382ad72dea72f9d53832f2bcb65b3e87a947204 # v3.0.1
+        uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           extra-args: --all-files
 
@@ -60,7 +60,7 @@ jobs:
           # Security: do not set to true — prevents credential leakage (GitHub Advanced Security).
           persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       # Run only the pyproject2conda-yaml prek hook so that the pin (rev),
@@ -68,7 +68,7 @@ jobs:
       # of truth (.pre-commit-config.yaml). This eliminates the dual-pin /
       # duplicated-args drift surface that previously lived in this job.
       - name: Run pyproject2conda via prek hook
-        uses: j178/prek-action@1382ad72dea72f9d53832f2bcb65b3e87a947204 # v3.0.1
+        uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           extra-args: pyproject2conda-yaml --all-files
       - name: Check environment.yml is in sync with pyproject.toml
@@ -94,7 +94,7 @@ jobs:
           # Security: do not set to true — prevents credential leakage (GitHub Advanced Security).
           persist-credentials: false
       - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Check uv.lock is in sync with pyproject.toml
@@ -133,7 +133,7 @@ jobs:
           # Security: do not set to true — prevents credential leakage (GitHub Advanced Security).
           persist-credentials: false
       - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Install Python ${{ matrix.python-version }}
@@ -260,6 +260,9 @@ jobs:
       - name: Type check
         # Runs here rather than in prek because mypy only says anything useful when the real dependencies are importable, and the pre-commit env has none of them (issue #1127). Scope and the per-module allowlist that keeps this green live in [tool.mypy] in pyproject.toml.
         run: uv run --no-sync make typecheck
+      - name: Check notebook calls
+        if: matrix.python-version == '3.12' && matrix.pandas-version == '3.x'
+        run: uv run --no-sync make check-notebook-calls
       - name: Run doctests
         # Doctests listed in causalpy/tests/doctest_sampling.py NIGHTLY_DOCTESTS get the `nightly` marker and are deselected here by the default addopts; the nightly workflow runs them.
         # -p causalpy.tests.doctest_sampling loads the plugin that mocks

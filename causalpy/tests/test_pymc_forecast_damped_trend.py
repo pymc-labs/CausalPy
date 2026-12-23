@@ -18,12 +18,15 @@ import pandas as pd
 import pymc as pm
 import pytensor.tensor as pt
 import pytest
+from packaging.specifiers import SpecifierSet
 from pytensor import scan
 
 import causalpy as cp
 from causalpy.pymc_forecast_models import PyMCForecastModel
 
-pf = pytest.importorskip("pymc_forecast")
+pf = pytest.importorskip("pymc_forecast", minversion="0.4")
+if not SpecifierSet(">=0.4,<0.5").contains(pf.__version__, prereleases=False):
+    pytest.skip("requires pymc-forecast>=0.4,<0.5", allow_module_level=True)
 
 LEVEL_SCALE = 0.15
 SLOPE_SCALE = 0.1

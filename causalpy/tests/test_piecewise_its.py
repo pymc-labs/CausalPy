@@ -19,7 +19,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
-from patsy import dmatrix
 from sklearn.linear_model import LinearRegression
 
 import causalpy as cp
@@ -105,61 +104,6 @@ def test_ramp_transform_datetime():
     # Ramp in days: 0 for days before, then 0, 1, 2, 3, 4 for days at/after threshold
     expected = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0])
     np.testing.assert_array_equal(result, expected)
-
-
-@pytest.mark.skip(
-    reason="Known Python 3.13 + patsy + pytest interaction bug causes INTERNAL ERROR"
-)
-def test_transforms_with_patsy_dmatrix():
-    """Test that step and ramp work correctly with patsy dmatrix.
-
-    Note: This test works correctly but is skipped due to a pytest INTERNALERROR
-    when patsy raises errors in Python 3.13. The functionality is covered by
-    integration tests that use PiecewiseITS with formulas.
-    """
-    df = pd.DataFrame({"t": np.arange(100), "y": np.random.randn(100)})
-
-    mat = dmatrix("1 + t + step(t, 50) + ramp(t, 50)", df)
-
-    assert mat.shape[1] == 4  # Intercept, t, step, ramp
-    assert "step(t, 50)" in mat.design_info.column_names
-    assert "ramp(t, 50)" in mat.design_info.column_names
-
-    # Verify step values
-    step_col = mat[:, mat.design_info.column_names.index("step(t, 50)")]
-    assert np.all(step_col[:50] == 0)
-    assert np.all(step_col[50:] == 1)
-
-    # Verify ramp values
-    ramp_col = mat[:, mat.design_info.column_names.index("ramp(t, 50)")]
-    assert np.all(ramp_col[:50] == 0)
-    np.testing.assert_array_equal(ramp_col[50:], np.arange(50))
-
-
-@pytest.mark.skip(
-    reason="Known Python 3.13 + patsy + pytest interaction bug causes INTERNAL ERROR"
-)
-def test_transforms_with_patsy_datetime():
-    """Test that step and ramp work with datetime in patsy.
-
-    Note: This test works correctly but is skipped due to a pytest INTERNALERROR
-    when patsy raises errors in Python 3.13. The functionality is covered by
-    integration tests that use PiecewiseITS with datetime formulas.
-    """
-    df = pd.DataFrame(
-        {
-            "date": pd.date_range("2020-01-01", periods=100, freq="D"),
-            "y": np.random.randn(100),
-        }
-    )
-
-    mat = dmatrix("1 + step(date, '2020-02-20') + ramp(date, '2020-02-20')", df)
-
-    assert mat.shape[1] == 3  # Intercept, step, ramp
-    # Day 50 is 2020-02-20 (0-indexed)
-    step_col = mat[:, mat.design_info.column_names.index("step(date, '2020-02-20')")]
-    assert np.all(step_col[:50] == 0)
-    assert np.all(step_col[50:] == 1)
 
 
 # ==============================================================================
@@ -613,6 +557,327 @@ def test_piecewise_its_extract_interruption_times():
     assert 50 in result.interruption_times
     assert 100 in result.interruption_times
     assert len(result.interruption_times) == 2
+
+
+def _piecewise_post_window_frame(time, knots, time_col):
+    """Build a series whose effect is the sum of unit steps at ``knots``."""
+    time = pd.Series(time, name=time_col)
+    if isinstance(knots[0], str):
+        thresholds = pd.Series(pd.to_datetime(list(knots)))
+    else:
+        thresholds = pd.Series(knots, dtype=float)
+    outcome = np.zeros(len(time), dtype=float)
+    for threshold in thresholds:
+        outcome += (time >= threshold).astype(float)
+    return pd.DataFrame({time_col: time, "y": outcome}), thresholds
+
+
+def _step_term(time_col, knot):
+    if time_col == "date":
+        return f"step(date, '{knot}')"
+    return f"step(t, {knot})"
+
+
+@pytest.mark.parametrize(
+    ("time_col", "knots"),
+    [
+        ("t", (25, 10)),
+        ("t", (12.5, 3.5)),
+        ("t", (30, 4.25, 18)),
+        ("date", ("2020-06-01", "2020-01-15", "2020-03-01")),
+    ],
+)
+def test_piecewise_its_post_window_starts_at_earliest_interruption(time_col, knots):
+    """Post window starts at the earliest knot, not the first formula term."""
+    if time_col == "date":
+        time = pd.date_range("2020-01-01", periods=200, freq="D")
+    else:
+        time = np.unique(
+            np.concatenate([np.arange(0, 40), np.asarray(knots, dtype=float)])
+        )
+
+    df, thresholds = _piecewise_post_window_frame(time, knots, time_col)
+    earliest = min(thresholds)
+    # The cited failure is formula order. Every case keeps a later knot first.
+    assert thresholds.iloc[0] != earliest
+
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + " + " + ".join(_step_term(time_col, knot) for knot in knots),
+        model=LinearRegression(),
+    ).fit()
+
+    assert result.interruption_times[0] != earliest
+    post = df.loc[df[time_col] >= earliest]
+    assert result.datapost[time_col].iloc[0] == earliest
+    pd.testing.assert_series_equal(
+        result.datapost[time_col].reset_index(drop=True),
+        post[time_col].reset_index(drop=True),
+        check_names=False,
+    )
+
+    summary = result.effect_summary(relative=False)
+    post_outcome = post["y"].to_numpy()
+    assert summary.table.loc["average", "mean"] == pytest.approx(post_outcome.mean())
+    assert summary.table.loc["cumulative", "mean"] == pytest.approx(post_outcome.sum())
+
+
+def test_piecewise_its_cited_formula_order_probe():
+    """The reported probe: later knot first, effects 1 at 10 and 2 at 25."""
+    t = np.arange(40)
+    df = pd.DataFrame({"t": t, "y": 1 * (t >= 10) + 2 * (t >= 25)})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(t, 25) + step(t, 10)",
+        model=LinearRegression(),
+    ).fit()
+
+    assert result.interruption_times == [25, 10]
+    assert result.datapost["t"].iloc[0] == 10
+    assert len(result.datapost) == 30
+    summary = result.effect_summary(relative=False)
+    assert summary.table.loc["average", "mean"] == pytest.approx(2)
+    assert summary.table.loc["cumulative", "mean"] == pytest.approx(60)
+
+
+def test_effect_summary_windows_formula_time_column_not_range_index():
+    """A numeric window follows the formula time column, not the RangeIndex.
+
+    Weeks 1..40 live in ``week`` while the frame keeps a default RangeIndex.
+    Index labels 20..22 are weeks 21..23. The window must sum weeks 20..22.
+    """
+    week = np.arange(1, 41)
+    y = np.where(week >= 20, 10 + (week - 20), 10).astype(float)
+    df = pd.DataFrame({"week": week, "y": y})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(week, 20) + ramp(week, 20)",
+        model=LinearRegression(),
+    ).fit()
+
+    summary = result.effect_summary(window=(20, 22), relative=False)
+    selected = result.datapost.loc[
+        (result.datapost["week"] >= 20) & (result.datapost["week"] <= 22)
+    ]
+    # Neighboring RangeIndex rows 20..22 are weeks 21..23 (effects 1+2+3).
+    assert list(selected["week"]) == [20, 21, 22]
+    assert summary.table.loc["cumulative", "mean"] == pytest.approx(3.0)
+    assert summary.table.loc["cumulative", "mean"] != pytest.approx(6.0)
+    assert "Post-period (20 to 22)" in summary.text
+    assert result.result.impact_post.coords["obs_ind"].values.tolist()[:3] == [
+        20,
+        21,
+        22,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("window", "selected_times"),
+    [("post", [3, 4, 5, 6, 7]), (slice(3, 7, 2), [3, 5])],
+)
+def test_effect_summary_windows_unsorted_formula_times_in_time_order(
+    window, selected_times
+):
+    """Order the window by time and keep each impact with its counterfactual."""
+    time = np.array([1, 2, 6, 5, 4, 3, 7])
+    response = 10 + time + 2 * (time >= 3) + 2 * np.maximum(time - 3, 0)
+    result = cp.PiecewiseITS(
+        pd.DataFrame({"t": time, "y": response}),
+        formula="y ~ 1 + t + step(t, 3) + ramp(t, 3)",
+        model=LinearRegression(fit_intercept=False),
+    ).fit()
+
+    summary = result.effect_summary(window=window)
+    selected = np.asarray(selected_times)
+    impact = 2 + 2 * (selected - 3)
+    assert f"Post-period ({selected[0]} to {selected[-1]})" in summary.text
+    assert summary.table.loc["cumulative", "mean"] == pytest.approx(impact.sum())
+    assert summary.table.loc["average", "relative_mean"] == pytest.approx(
+        np.mean(impact / (10 + selected)) * 100
+    )
+
+
+def test_effect_summary_date_window_uses_date_column():
+    """A date window on a date column selects those dates and the prose names them."""
+    dates = pd.date_range("2020-01-01", periods=100, freq="D")
+    t_numeric = np.arange(100)
+    y = 10 + (t_numeric >= 50).astype(float)
+    df = pd.DataFrame({"date": dates, "y": y})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(date, '2020-02-20')",
+        model=LinearRegression(),
+    ).fit()
+
+    summary = result.effect_summary(window=("2020-02-20", "2020-03-01"), relative=False)
+    assert "2020-02-20" in summary.text
+    assert "2020-03-01" in summary.text
+    assert "Post-period (50 to 99)" not in summary.text
+    assert summary.table.loc["cumulative", "mean"] == pytest.approx(11.0)
+    assert isinstance(result.datapost.index, pd.DatetimeIndex)
+    assert result.datapost.index.min() == pd.Timestamp("2020-02-20")
+    assert result.datapost.index.max() == pd.Timestamp("2020-04-09")
+
+
+def test_piecewise_its_timezone_aware_string_threshold():
+    """A timezone-aware column accepts the same wall-time string as step()."""
+    dates = pd.date_range("2020-01-01", periods=40, freq="D", tz="America/New_York")
+    df = pd.DataFrame({"date": dates, "y": np.arange(len(dates), dtype=float)})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(date, '2020-01-15')",
+        model=LinearRegression(),
+    ).fit()
+
+    expected = pd.Timestamp("2020-01-15", tz="America/New_York")
+    assert result.interruption_times == [expected]
+    assert result.datapost["date"].iloc[0] == expected
+    assert result.datapost.index[0] == expected
+    assert result.result.impact_post.sizes["obs_ind"] == len(result.datapost)
+    assert pd.Timestamp(result.result.impact_post.coords["obs_ind"].values[0]) == (
+        expected.tz_convert("UTC").tz_localize(None)
+    )
+
+
+def test_piecewise_its_aware_threshold_converts_into_column_zone():
+    """An aware threshold is converted into the time column's zone."""
+    dates = pd.date_range("2020-01-01", periods=40, freq="D", tz="America/New_York")
+    df = pd.DataFrame({"date": dates, "y": np.arange(len(dates), dtype=float)})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(date, '2020-01-15T05:00:00+00:00')",
+        model=LinearRegression(),
+    )
+
+    expected = pd.Timestamp("2020-01-15", tz="America/New_York")
+    assert result.interruption_times == [expected]
+    assert result.datapost["date"].iloc[0] == expected
+
+
+def test_piecewise_its_rejects_duplicate_times():
+    """Duplicate formula times cannot be the effect window."""
+    df = pd.DataFrame({"week": [1, 2, 2, 3], "y": [0.0, 1.0, 1.0, 2.0]})
+    with pytest.raises(FormulaException, match="duplicate"):
+        cp.PiecewiseITS(
+            df,
+            formula="y ~ 1 + step(week, 2)",
+            model=LinearRegression(),
+        )
+
+
+def test_piecewise_its_repeated_missing_times_are_not_duplicates():
+    """Two missing clocks still construct; two identical observed times do not."""
+    frames = (
+        pd.DataFrame(
+            {"t": [1.0, 2.0, np.nan, np.nan, 4.0], "y": [0.0, 1.0, 2.0, 3.0, 4.0]}
+        ),
+        pd.DataFrame(
+            {
+                "t": pd.Series([1, 2, pd.NA, pd.NA, 4], dtype="Int64"),
+                "y": [0.0, 1.0, 2.0, 3.0, 4.0],
+            }
+        ),
+        pd.DataFrame(
+            {
+                "date": [
+                    pd.Timestamp("2020-01-01"),
+                    pd.NaT,
+                    pd.NaT,
+                    pd.Timestamp("2020-01-04"),
+                ],
+                "y": [0.0, 1.0, 2.0, 3.0],
+            }
+        ),
+    )
+    formulas = (
+        "y ~ 1 + step(t, 2)",
+        "y ~ 1 + step(t, 2)",
+        "y ~ 1 + step(date, '2020-01-02')",
+    )
+    for df, formula in zip(frames, formulas, strict=True):
+        result = cp.PiecewiseITS(df, formula=formula, model=LinearRegression())
+        assert result.datapost[result.time_col].notna().all()
+        assert result.datapost[result.time_col].is_unique
+
+    with pytest.raises(FormulaException, match="duplicate observed times"):
+        cp.PiecewiseITS(
+            pd.DataFrame({"week": [1, 2, 2, 3], "y": [0.0, 1.0, 1.0, 2.0]}),
+            formula="y ~ 1 + step(week, 2)",
+            model=LinearRegression(),
+        )
+
+
+def test_piecewise_its_all_missing_datetime_cannot_place_threshold():
+    """A datetime column with no observed times cannot locate a threshold."""
+    df = pd.DataFrame({"date": pd.Series([pd.NaT, pd.NaT]), "y": [0.0, 1.0]})
+    with pytest.raises(FormulaException, match="no non-null values"):
+        cp.PiecewiseITS(
+            df,
+            formula="y ~ 1 + step(date, '2020-01-15')",
+            model=LinearRegression(),
+        )
+
+
+def test_piecewise_its_empty_post_window_still_constructs():
+    """An interruption after every observed time leaves an empty post window."""
+    df = pd.DataFrame({"t": [1, 2, 3], "y": [0.0, 1.0, 2.0]})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(t, 10)",
+        model=LinearRegression(),
+    )
+    assert result.datapost.empty
+    assert result.datapost.index.name == "obs_ind"
+
+
+def test_piecewise_its_names_index_when_no_interruptions_remain():
+    """The empty-interruption branch still names the post index."""
+    df = pd.DataFrame({"t": [0, 1], "y": [0.0, 1.0]})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(t, 1)",
+        model=LinearRegression(),
+    )
+    result.interruption_times = []
+    result._create_post_intervention_attributes()
+    assert result.datapost.empty
+    assert result.datapost.index.name == "obs_ind"
+
+
+def test_effect_summary_unchanged_when_time_column_is_the_index():
+    """A time column that already equals the index keeps that index."""
+    t = np.arange(40)
+    df = pd.DataFrame({"t": t, "y": np.where(t >= 10, t - 10, 0).astype(float)})
+    result = cp.PiecewiseITS(
+        df,
+        formula="y ~ 1 + step(t, 10) + ramp(t, 10)",
+        model=LinearRegression(),
+    ).fit()
+
+    assert result.datapost.index.equals(pd.RangeIndex(10, 40, name="obs_ind"))
+    summary = result.effect_summary(window=(10, 12), relative=False)
+    assert summary.table.loc["cumulative", "mean"] == pytest.approx(3.0)
+
+
+def test_effect_summary_does_not_window_polars_range_index():
+    """Polars has no index; do not window the RangeIndex ``to_pandas`` assigns."""
+    pl = pytest.importorskip("polars")
+    week = np.arange(1, 41)
+    frame = pl.DataFrame(
+        {
+            "week": week,
+            "y": np.where(week >= 20, (week - 20).astype(float), 0.0),
+        }
+    )
+    result = cp.PiecewiseITS(
+        frame,
+        formula="y ~ 1 + step(week, 20) + ramp(week, 20)",
+        model=LinearRegression(),
+    ).fit()
+
+    summary = result.effect_summary(window=(20, 22), relative=False)
+    assert summary.table.loc["cumulative", "mean"] == pytest.approx(3.0)
+    assert result.datapost.index.tolist()[:3] == [20, 21, 22]
 
 
 # ==============================================================================
