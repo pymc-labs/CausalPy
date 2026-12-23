@@ -1847,15 +1847,6 @@ def _compute_statistics_did_ols(
     """
     causal_impact = _as_scalar(experiment.result.causal_impact)
 
-    # Calculate standard error from model residuals
-    residuals = _point_residuals(experiment)
-    X_da = experiment.design["X"]
-    n, p = X_da.shape
-    df = n - p
-    # Unbiased estimator of the residual variance: SSR / (n - p), consistent
-    # with the degrees of freedom used below for the t-distribution.
-    mse = np.sum(residuals**2) / df
-
     # Find the interaction term coefficient index. patsy names interaction
     # columns by formula order (e.g. "post_treatment[T.True]:group" for a
     # formula written as "post_treatment*group"), so match structurally via
@@ -1876,18 +1867,26 @@ def _compute_statistics_did_ols(
             f"and '{experiment.post_treatment_variable_name}' in model"
         )
 
-    X = X_da
-    try:
-        # Try to get X as numpy array
-        if hasattr(X, "values"):
-            X = X.values
-        elif hasattr(X, "data"):
-            X = X.data
-        XtX_inv = np.linalg.inv(X.T @ X)
-        se = np.sqrt(mse * XtX_inv[coeff_idx, coeff_idx])
-    except (np.linalg.LinAlgError, AttributeError):
-        # Fallback: use simple approximation
-        se = np.std(residuals) / np.sqrt(n)
+    X = np.asarray(experiment.design["X"])
+    n, p = X.shape
+    # The minimum-norm solution of X.T @ weights = contrast gives the interaction row of the pseudoinverse of X. Its squared norm is the corresponding diagonal of (X.T @ X)^-1 for a full-rank design.
+    contrast = np.zeros(p)
+    contrast[coeff_idx] = 1
+    weights, _, rank, _ = np.linalg.lstsq(X.T, contrast, rcond=None)
+    if rank < p:
+        raise ValueError(
+            "Cannot compute the DiD interaction standard error because the design "
+            "matrix is rank deficient. Remove collinear terms from the formula."
+        )
+    df = n - p
+    if df <= 0:
+        raise ValueError(
+            "Cannot compute the DiD interaction standard error without positive "
+            "residual degrees of freedom."
+        )
+    residuals = _point_residuals(experiment)
+    mse = np.sum(residuals**2) / df
+    se = np.sqrt(mse) * np.linalg.norm(weights)
 
     # t-critical value
     t_critical = t.ppf(1 - alpha / 2, df=df)

@@ -804,6 +804,11 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
         -------
         ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes
+
+        Raises
+        ------
+        ValueError
+            If the OLS design matrix is rank deficient or the fit has no residual degrees of freedom.
         """
         bundle = self._require_bundle(group)
         if self._model_backend.is_bayesian:

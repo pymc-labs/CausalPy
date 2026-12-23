@@ -264,6 +264,41 @@ def test_effect_summary_rope(mock_pymc_sample, its_data):
 
 
 @pytest.mark.integration
+def test_effect_summary_ols_did_rejects_collinear_covariates(did_data):
+    """A sample-mean standard error cannot stand in for coefficient uncertainty."""
+    from sklearn.linear_model import LinearRegression
+
+    z = np.random.default_rng(0).normal(size=len(did_data))
+    result = cp.DifferenceInDifferences(
+        did_data.assign(z1=z, z2=2 * z),
+        formula="y ~ group * post_treatment + z1 + z2",
+        time_variable_name="t",
+        group_variable_name="group",
+        model=LinearRegression(fit_intercept=False),
+    ).fit()
+
+    with pytest.raises(ValueError, match="DiD.*rank deficient"):
+        result.effect_summary()
+
+
+@pytest.mark.integration
+def test_effect_summary_ols_did_requires_residual_degrees_of_freedom(did_data):
+    """One observation per group and period leaves no residual variance estimate."""
+    from sklearn.linear_model import LinearRegression
+
+    result = cp.DifferenceInDifferences(
+        did_data.drop_duplicates(["group", "post_treatment"]),
+        formula="y ~ group * post_treatment",
+        time_variable_name="t",
+        group_variable_name="group",
+        model=LinearRegression(fit_intercept=False),
+    ).fit()
+
+    with pytest.raises(ValueError, match="DiD.*residual degrees of freedom"):
+        result.effect_summary()
+
+
+@pytest.mark.integration
 def test_effect_summary_ols_did_residuals_are_per_observation(
     mock_pymc_sample, did_data
 ):
