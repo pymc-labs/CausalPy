@@ -4,6 +4,8 @@ For observed-minus-counterfactual comparisons, experiments call the model adapte
 
 Gaussian models with an identity link make the linear predictor, conditional expectation, and outcome scale look interchangeable. For generalized linear models they are not. With a Poisson log link, the linear predictor :math:`\eta` is on the log-rate scale while counts live on the outcome scale; CausalPy needs :math:`\exp(\eta) = E[Y \mid \cdot]` in ``mu``, not :math:`\eta` itself. The same principle applies to Bernoulli/logit models, where ``mu`` must be a probability in :math:`(0, 1)`.
 
+This reference is for people building or adapting models. If you are interpreting a plot or an effect summary, start with {doc}`impact-uncertainty`.
+
 ## Three prediction quantities
 
 | Quantity | Typical name in CausalPy | Scale | Includes observation noise? | Used for impact? |
@@ -63,8 +65,6 @@ The public posterior predictive name remains ``mu`` for backward compatibility. 
 Fast regression tests in ``causalpy/tests/test_prediction_contract.py`` encode this contract for identity-link Gaussian, Poisson log-link, and Bernoulli logit models.
 
 ## Related issues
-
-See {doc}`impact-uncertainty` for how to distinguish baseline, signal and predictive gaps, and for backend exceptions.
 
 - CausalPy #1016 (this documentation and contract tests)
 - CausalPy #1017 (g-computation tutorial notebook)
