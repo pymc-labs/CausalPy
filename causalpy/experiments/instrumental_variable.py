@@ -342,7 +342,8 @@ class InstrumentalVariable(BaseExperiment[ResultBundle]):
         This function is called by the experiment, results are used for
         priors if none are provided.
         """
-        first_stage_reg = sk_lin_reg().fit(self.Z, self.t)
+        # Patsy includes an intercept column only when the corresponding formula requests one.
+        first_stage_reg = sk_lin_reg(fit_intercept=False).fit(self.Z, self.t)
         fitted_Z_values = first_stage_reg.predict(self.Z)
         if self.instrument_variable_name in self.data.columns:
             second_stage_data = self.data.copy(deep=True)
@@ -355,13 +356,9 @@ class InstrumentalVariable(BaseExperiment[ResultBundle]):
                 self.instrument_variable_name
             ]
             X2[:, treatment_slice] = fitted_Z_values
-        second_stage_reg = sk_lin_reg().fit(X=X2, y=self.y)
-        betas_first = list(first_stage_reg.coef_[0][1:])
-        betas_first.insert(0, first_stage_reg.intercept_[0])
-        betas_second = list(second_stage_reg.coef_[0][1:])
-        betas_second.insert(0, second_stage_reg.intercept_[0])
-        self.ols_beta_first_params = betas_first
-        self.ols_beta_second_params = betas_second
+        second_stage_reg = sk_lin_reg(fit_intercept=False).fit(X=X2, y=self.y)
+        self.ols_beta_first_params = list(first_stage_reg.coef_[0])
+        self.ols_beta_second_params = list(second_stage_reg.coef_[0])
         self.first_stage_reg = first_stage_reg
         self.second_stage_reg = second_stage_reg
 
@@ -370,12 +367,8 @@ class InstrumentalVariable(BaseExperiment[ResultBundle]):
 
         This function is called by the experiment.
         """
-        ols_reg = sk_lin_reg().fit(self.X, self.y)
-        beta_params = list(ols_reg.coef_[0][1:])
-        beta_params.insert(0, ols_reg.intercept_[0])
-        self.ols_beta_params = dict(
-            zip(self._x_design_info.column_names, beta_params, strict=False)
-        )
+        ols_reg = sk_lin_reg(fit_intercept=False).fit(self.X, self.y)
+        self.ols_beta_params = dict(zip(self.labels, ols_reg.coef_[0], strict=True))
         self.ols_reg = ols_reg
 
     def plot(

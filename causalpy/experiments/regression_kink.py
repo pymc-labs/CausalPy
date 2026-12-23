@@ -524,7 +524,7 @@ class RegressionKink(BaseExperiment[KinkResult]):
             **style,
             plot_hdi_kwargs={"color": "C1"},
         )
-        handles = [(h_line, h_patch)]
+        handles = [tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)]
         labels = ["Posterior mean"]
 
         # create strings to compose title
@@ -533,11 +533,11 @@ class RegressionKink(BaseExperiment[KinkResult]):
             [(1 - ci_prob) / 2, 1 - (1 - ci_prob) / 2]
         ).values
         ci = (
-            rf"$CI_{{{ci_prob * 100:.0f}\%}}$"
+            f"{ci_prob:.0%} ETI "
             + f"[{round_num(percentiles[0], round_to if round_to is not None else 2)}, {round_num(percentiles[1], round_to if round_to is not None else 2)}]"
         )
         grad_change = f"""
-            Change in gradient = {round_num(bundle.gradient_change.mean(), round_to if round_to is not None else 2)},
+            Change in expected outcome slope = {round_num(bundle.gradient_change.mean(), round_to if round_to is not None else 2)},
             """
         ax.set(title=r2 + "\n" + grad_change + ci)
         # Intervention line
@@ -638,7 +638,7 @@ class RegressionKink(BaseExperiment[KinkResult]):
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes
         """
         # Resolve the group's bundle once; helpers consume containers.

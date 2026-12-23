@@ -605,15 +605,15 @@ class RegressionDiscontinuity(BaseExperiment[DiscontinuityResult]):
                 [(1 - ci_prob) / 2, 1 - (1 - ci_prob) / 2]
             ).values
             ci = (
-                rf"$CI_{{{ci_prob * 100:.0f}\%}}$"
+                f"{ci_prob:.0%} ETI "
                 + f"[{round_num(percentiles[0], round_to)}, {round_num(percentiles[1], round_to)}]"
             )
             discon = f"""
-            Discontinuity at threshold = {round_num(bundle.discontinuity_at_threshold.mean(), round_to)},
+            Expected outcome jump at threshold = {round_num(bundle.discontinuity_at_threshold.mean(), round_to)},
             """
             title = r2 + "\n" + discon + ci
         else:
-            discon = f"Discontinuity at threshold = {round_num(_as_scalar(bundle.discontinuity_at_threshold), round_to)}"
+            discon = f"Expected outcome jump at threshold = {round_num(_as_scalar(bundle.discontinuity_at_threshold), round_to)}"
             title = r2 + "\n" + discon
             model_fit = pd.DataFrame(
                 {
@@ -795,7 +795,7 @@ class RegressionDiscontinuity(BaseExperiment[DiscontinuityResult]):
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes
         """
         # Resolve the group's bundle once; helpers consume containers.

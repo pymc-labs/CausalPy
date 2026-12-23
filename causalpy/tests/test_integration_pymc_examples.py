@@ -197,7 +197,7 @@ def test_its_single_post_observation_plot(mock_pymc_sample, its_data):
            style so it reads as an annotation, never as data;
         2. overlays an explicit median-plus-HDI errorbar on every panel;
         3. swaps the legend handle to that errorbar so the legend matches
-           what is drawn (and drops the "Causal impact" entry whose
+           what is drawn (and drops the "Observed gap" entry whose
            ``fill_between`` collapses to nothing).
     """
     from matplotlib.collections import LineCollection
@@ -247,13 +247,13 @@ def test_its_single_post_observation_plot(mock_pymc_sample, its_data):
 
     # Top-panel legend must reflect what is actually drawn: a Counterfactual
     # entry backed by the ErrorbarContainer (not a Line2D + ribbon tuple),
-    # and no "Causal impact" entry (since its fill_between is degenerate).
+    # and no "Observed gap" entry (since its fill_between is degenerate).
     legend = ax[0].get_legend()
     assert legend is not None, "top panel should have a legend"
     legend_labels = [t.get_text() for t in legend.get_texts()]
     assert "Counterfactual" in legend_labels
-    assert "Causal impact" not in legend_labels, (
-        "Causal impact entry must be dropped when its fill_between collapses"
+    assert "Observed gap" not in legend_labels, (
+        "Observed gap entry must be dropped when its fill_between collapses"
     )
     cf_idx = legend_labels.index("Counterfactual")
     cf_handle = legend.legend_handles[cf_idx]

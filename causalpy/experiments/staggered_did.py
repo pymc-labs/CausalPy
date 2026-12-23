@@ -33,6 +33,7 @@ from causalpy.custom_exceptions import DataException, FormulaException
 from causalpy.experiments._response_type import (
     check_response_type,
     finish_response_plot,
+    response_metadata,
 )
 from causalpy.experiments._results import StaggeredDifferenceInDifferencesResult
 from causalpy.experiments.model_adapter import build_coords
@@ -43,6 +44,30 @@ from causalpy.pymc_models import LinearRegression, PyMCModel
 from causalpy.reporting import EffectSummary
 
 from .base import BaseExperiment
+
+
+def _uses_period_index(time: pd.Series) -> bool:
+    """Datetime and timedelta grids are period indexes, not numeric lags."""
+    return bool(
+        pd.api.types.is_datetime64_any_dtype(time)
+        or pd.api.types.is_timedelta64_dtype(time)
+    )
+
+
+def _event_time_table_key(value: Any) -> int | float:
+    """Keep a real lag. Cast only a lag that is already an integer."""
+    number = float(value)
+    if number.is_integer():
+        return int(number)
+    return number
+
+
+def _label_event_time_column(values: pd.Series) -> pd.Series:
+    """Table keys for lags, integral on an integer grid and fractional otherwise."""
+    labels = [_event_time_table_key(value) for value in values]
+    if all(isinstance(label, int) for label in labels):
+        return pd.Series(labels, index=values.index, dtype="int64")
+    return pd.Series(labels, index=values.index, dtype="float64")
 
 
 class StaggeredDifferenceInDifferences(
@@ -70,7 +95,10 @@ class StaggeredDifferenceInDifferences(
     unit_variable_name : str
         Name of the column identifying units.
     time_variable_name : str
-        Name of the column identifying time periods.
+        Name of the column identifying time periods. Numeric lags keep their
+        original units. Datetime and timedelta lags count positions in the
+        sorted observation times. Treatment between two observations uses the
+        next observation time as its event-time origin.
     treated_variable_name : str, optional
         Name of the column indicating treatment status (0/1). Defaults to "treated".
     treatment_time_variable_name : str, optional
@@ -226,7 +254,7 @@ class StaggeredDifferenceInDifferences(
         # Step 1: Compute treatment time G_i for each unit
         self._compute_treatment_times()
 
-        # Step 2: Compute event time for each observation
+        self._calendar_period_index: pd.Index | None = None
         self._compute_event_times()
 
         # Step 3: Identify untreated observations (training set)
@@ -340,19 +368,82 @@ class StaggeredDifferenceInDifferences(
         )
 
     def _compute_event_times(self) -> None:
-        """Compute event time (t - G) for each observation."""
-        # Construct a floating result before adding missing never-treated values:
-        # pandas 3 disallows dtype-changing in-place assignment.
-        event_time = (self.data[self.time_variable_name] - self.data["G"]).astype(float)
+        """Compute event time for each observation.
+
+        Numeric period indexes stay ``time - G``. A datetime or timedelta time
+        column is mapped to the ordered unique observation times before
+        subtraction, so a month is one period and a timedelta is never cast to
+        float. A treatment time that is not itself an observation uses the
+        first observation at or after it as its origin, and does not become
+        its own period. Lags in ``(-1, 0)`` stay fractional; only an
+        already-integral lag is an int.
+        """
+        time = self.data[self.time_variable_name]
+        cohort = self.data["G"]
+        if _uses_period_index(time):
+            self._calendar_period_index = pd.Index(time.unique()).sort_values()
+            self._reject_treatment_times_after_the_panel(cohort)
+            origin = cohort.map(self._cohort_origin_time)
+            event_time = pd.Series(
+                self._period_codes(time) - self._period_codes(origin),
+                index=self.data.index,
+            )
+        else:
+            self._calendar_period_index = None
+            # Floating result before missing never-treated values: pandas 3
+            # disallows dtype-changing in-place assignment.
+            event_time = (time - cohort).astype(float)
         self.data["event_time"] = event_time.where(
-            self.data["G"] != self.never_treated_value, np.nan
+            cohort != self.never_treated_value, np.nan
         )
+
+    def _reject_treatment_times_after_the_panel(self, cohort: pd.Series) -> None:
+        """Reject a treatment time with no observation at or after it."""
+        treated = cohort[cohort != self.never_treated_value].drop_duplicates()
+        missing = [
+            value for value in treated if pd.isna(self._cohort_origin_time(value))
+        ]
+        if not missing:
+            return
+        listed = ", ".join(str(value) for value in missing)
+        raise DataException(
+            f"Time column '{self.time_variable_name}' has no observation at or "
+            f"after treatment time(s) {listed}, so event time cannot be "
+            "measured in periods."
+        )
+
+    def _cohort_origin_time(self, cohort: Any) -> Any:
+        """First observation time at or after ``cohort``.
+
+        Never-treated sentinels and treatment times past the panel return a
+        missing value. An on-grid treatment time is its own origin.
+        """
+        if cohort == self.never_treated_value or pd.isna(cohort):
+            return pd.NaT
+        ordered = self._calendar_period_index
+        assert ordered is not None
+        position = ordered.searchsorted(cohort)
+        if position == len(ordered):
+            return pd.NaT
+        return ordered[position]
+
+    def _period_codes(self, values: pd.Series) -> np.ndarray:
+        """Period index of observation times. Unknown values, including a sentinel, are NaN."""
+        ordered = self._calendar_period_index
+        assert ordered is not None
+        codes = pd.Series(np.arange(len(ordered), dtype=float), index=ordered)
+        return values.map(codes).to_numpy(dtype=float)
 
     def _identify_untreated_observations(self) -> None:
         """Identify untreated observations for the training set."""
         # Untreated if: (t < G) OR (never-treated)
         is_never_treated = self.data["G"] == self.never_treated_value
-        is_pre_treatment = self.data[self.time_variable_name] < self.data["G"]
+        if self._calendar_period_index is None:
+            is_pre_treatment = self.data[self.time_variable_name] < self.data["G"]
+        else:
+            # The stored temporal lag excludes never-treated rows, whose
+            # sentinel may be incomparable with the observation times.
+            is_pre_treatment = self.data["event_time"] < 0
         self.data["_is_untreated"] = is_never_treated | is_pre_treatment
 
         # Verify we have some training data
@@ -443,7 +534,7 @@ class StaggeredDifferenceInDifferences(
             cohort
         ) and self._is_calendar_period_identified(period)
 
-    def _is_event_time_att_identified(self, event_time: int) -> bool:
+    def _is_event_time_att_identified(self, event_time: float) -> bool:
         """Return whether aggregated ATT(e) is identified.
 
         Observations from a cohort with no untreated observation of its own unit
@@ -453,27 +544,13 @@ class StaggeredDifferenceInDifferences(
         event time with no contributing cohort stays identified, matching the
         previous empty-cell result.
         """
-        has_any = False
-        has_eligible = False
-        calendar_ok = True
-        for cohort in self.cohorts:
-            period = cohort + event_time
-            has_contributing_obs = (
-                (self.data["G"] == cohort)
-                & (self.data[self.time_variable_name] == period)
-                & (self.data["event_time"] == event_time)
-            ).any()
-            if not has_contributing_obs:
-                continue
-            has_any = True
-            if not self._cohort_has_own_untreated_support(cohort):
-                continue
-            has_eligible = True
-            if not self._is_calendar_period_identified(period):
-                calendar_ok = False
-        if not has_any:
+        rows = self.data.loc[self.data["event_time"] == event_time]
+        if rows.empty:
             return True
-        return has_eligible and calendar_ok
+        periods = rows.loc[self._event_time_mean_mask(rows), self.time_variable_name]
+        return (
+            not periods.empty and not periods.isin(self.non_identified_periods_).any()
+        )
 
     def _event_time_mean_mask(self, frame: pd.DataFrame) -> pd.Series:
         """Rows that enter an event-time mean.
@@ -505,16 +582,19 @@ class StaggeredDifferenceInDifferences(
             ]
         if len(treated) == 0:
             return att_df
-        present = {int(event_time) for event_time in att_df["event_time"].tolist()}
+        present = {
+            _event_time_table_key(event_time)
+            for event_time in att_df["event_time"].tolist()
+        }
         rows = []
         for event_time, group in treated.groupby("event_time", observed=True):
             if self._eligible_event_positions(treated, event_time).size > 0:
                 continue
-            event_time_int = int(event_time)
-            if event_time_int in present:
+            event_time_key = _event_time_table_key(event_time)
+            if event_time_key in present:
                 continue
             row: dict[str, int | float] = {
-                "event_time": event_time_int,
+                "event_time": event_time_key,
                 "n_obs": int(len(group)),
             }
             for column in ("att", "att_lower", "att_upper", "att_std"):
@@ -524,7 +604,7 @@ class StaggeredDifferenceInDifferences(
         if not rows:
             return att_df
         extra = pd.DataFrame(rows)
-        extra["event_time"] = extra["event_time"].astype(int)
+        extra["event_time"] = _label_event_time_column(extra["event_time"])
         extra["n_obs"] = extra["n_obs"].astype(int)
         for column in ("att", "att_lower", "att_upper", "att_std"):
             if column in extra.columns:
@@ -563,7 +643,7 @@ class StaggeredDifferenceInDifferences(
                 att_df["identified"] = pd.Series(dtype=bool)
             else:
                 att_df["identified"] = att_df["event_time"].apply(
-                    lambda e: self._is_event_time_att_identified(int(e))
+                    lambda e: self._is_event_time_att_identified(float(e))
                 )
         else:
             att_df["identified"] = True
@@ -651,7 +731,7 @@ class StaggeredDifferenceInDifferences(
         # check): G != never_treated_value AND event_time < 0
         pretreatment_data = self.data.iloc[self._get_pretreatment_positions()].copy()
 
-        # The two helpers compute genuinely different statistics: HDI bounds
+        # The two helpers compute genuinely different statistics: equal-tailed bounds
         # need posterior draws, sample dispersion needs only point residuals.
         if has_posterior_draws(y_pred):
             att_group_time, att_event_time, hdi_prob = self._aggregate_effects_bayesian(
@@ -686,22 +766,21 @@ class StaggeredDifferenceInDifferences(
 
         Parameters
         ----------
-        y_pred : xr.DataArray
+        y_pred : xarray.DataArray
             Counterfactual draws for every observation.
-        treated_data : pd.DataFrame
+        treated_data : pandas.DataFrame
             DataFrame containing only treated observations (event_time >= 0)
-        pretreatment_data : pd.DataFrame
+        pretreatment_data : pandas.DataFrame
             DataFrame containing pre-treatment observations from eventually-treated
             units (event_time < 0) for placebo check
         hdi_prob : float, optional
-            Probability mass for the HDI interval bounds. Defaults to
+            Probability mass for the equal-tailed interval bounds. Defaults to
             :data:`~causalpy.constants.HDI_PROB` (currently 0.94).
 
         Returns
         -------
-        tuple[pd.DataFrame, pd.DataFrame, float]
-            The group-time ATT table, the event-time ATT table, and the HDI
-            probability used for the interval bounds.
+        tuple[:class:`pandas.DataFrame`, :class:`pandas.DataFrame`, float]
+            The group-time ATT table, event-time ATT table, and interval probability.
         """
         lower_pct = (1 - hdi_prob) / 2 * 100
         upper_pct = (1 + hdi_prob) / 2 * 100
@@ -770,7 +849,7 @@ class StaggeredDifferenceInDifferences(
                 tau_e = tau_draws_pretreat[:, :, positions_arr].mean(axis=2)
                 att_et_rows.append(
                     {
-                        "event_time": int(e),
+                        "event_time": _event_time_table_key(e),
                         "att": float(tau_e.mean()),
                         "att_lower": float(np.percentile(tau_e, lower_pct)),
                         "att_upper": float(np.percentile(tau_e, upper_pct)),
@@ -793,7 +872,7 @@ class StaggeredDifferenceInDifferences(
             tau_e = tau_draws_treated[:, :, positions_arr].mean(axis=2)
             att_et_rows.append(
                 {
-                    "event_time": int(e),
+                    "event_time": _event_time_table_key(e),
                     "att": float(tau_e.mean()),
                     "att_lower": float(np.percentile(tau_e, lower_pct)),
                     "att_upper": float(np.percentile(tau_e, upper_pct)),
@@ -823,18 +902,18 @@ class StaggeredDifferenceInDifferences(
 
         Parameters
         ----------
-        y_pred : xr.DataArray
+        y_pred : xarray.DataArray
             Point counterfactual predictions for every observation (with
             singleton ``chain``/``draw`` dimensions).
-        treated_data : pd.DataFrame
+        treated_data : pandas.DataFrame
             DataFrame containing only treated observations (event_time >= 0)
-        pretreatment_data : pd.DataFrame
+        pretreatment_data : pandas.DataFrame
             DataFrame containing pre-treatment observations from eventually-treated
             units (event_time < 0) for placebo check
 
         Returns
         -------
-        tuple[pd.DataFrame, pd.DataFrame]
+        tuple[:class:`pandas.DataFrame`, :class:`pandas.DataFrame`]
             The group-time ATT table and the event-time ATT table.
         """
         # Point counterfactual predictions per observation; treatment
@@ -887,7 +966,7 @@ class StaggeredDifferenceInDifferences(
                 .reset_index()
             )
             att_et.columns = ["event_time", "att", "att_std", "n_obs"]
-            att_et["event_time"] = att_et["event_time"].astype(int)
+            att_et["event_time"] = _label_event_time_column(att_et["event_time"])
         att_event_time = self._mark_non_identified_att_rows(att_et)
 
         return att_group_time, att_event_time
@@ -994,13 +1073,11 @@ class StaggeredDifferenceInDifferences(
             renders the event study and requires :meth:`fit`. The two
             groups intentionally return different axes layouts.
         hdi_prob : float, optional
-            Probability mass of the highest density interval. Posterior
-            event-study bounds are fixed during effect aggregation, so an
-            explicit value must match ``result.hdi_prob`` or a
-            :class:`ValueError` is raised. For ``group="prior"``, this controls
-            the counterfactual band computed at plot time. Pass ``None`` (the
-            default) to use the selected bundle's stored value. Ignored for
-            OLS models.
+            Interval probability. Posterior effects use equal-tailed intervals.
+            In expectation mode an explicit value must match the stored
+            ``result.hdi_prob``. In predictive mode bounds are recomputed.
+            For ``group="prior"``, this controls the outcome band's HDI. Pass
+            ``None`` (the default) to use the stored value. Ignored for OLS models.
         response_type : {"expectation", "prediction"}, default "expectation"
             ``"prediction"`` aggregates observed-minus-predictive differences,
             including observation noise. Intervals are equal-tailed and are
@@ -1062,13 +1139,11 @@ class StaggeredDifferenceInDifferences(
             :meth:`sample_prior_predictive`; ``"posterior"`` (default)
             renders the cohort trajectories and requires :meth:`fit`.
         hdi_prob : float, optional
-            Probability mass of the highest density interval. Posterior
-            ``ATT(g, t)`` bounds are fixed during effect aggregation, so an
-            explicit value must match ``result.hdi_prob`` or a
-            :class:`ValueError` is raised. For ``group="prior"``, this controls
-            the counterfactual band computed at plot time. Pass ``None`` (the
-            default) to use the selected bundle's stored value. Ignored for
-            OLS models.
+            Interval probability. Posterior effects use equal-tailed intervals.
+            In expectation mode an explicit value must match the stored
+            ``result.hdi_prob``. In predictive mode bounds are recomputed.
+            For ``group="prior"``, this controls the outcome band's HDI. Pass
+            ``None`` (the default) to use the stored value. Ignored for OLS models.
         layout : {"facet", "overlay"}
             Plot layout. ``"facet"`` draws one row per cohort and
             ``"overlay"`` draws all cohorts on a single axes. Defaults to
@@ -1155,12 +1230,11 @@ class StaggeredDifferenceInDifferences(
             via :meth:`_plot_prior_checks`; ``"posterior"`` renders the
             event study or cohort trajectories.
         hdi_prob : float, optional
-            Probability mass of the highest density interval. Posterior
-            effect bounds are fixed during aggregation: an explicit value
-            must match ``bundle.hdi_prob`` or a :class:`ValueError` is raised.
-            Prior counterfactual bands are computed at plot time with the
-            requested probability. Pass ``None`` (the default) to use the
-            selected bundle's stored value. Ignored for point-estimate models.
+            Interval probability. Posterior effects use equal-tailed intervals.
+            In expectation mode an explicit value must match the stored
+            ``bundle.hdi_prob``. In predictive mode bounds are recomputed.
+            For ``group="prior"``, this controls the outcome band's HDI. Pass
+            ``None`` (the default) to use the stored value. Ignored for OLS models.
         figsize : tuple of (float, float), optional
             Width and height of the figure in inches. Defaults to ``(10, 6)``.
         view : {"event_time", "group_time"}, optional
@@ -1201,8 +1275,8 @@ class StaggeredDifferenceInDifferences(
                 and hdi_prob != bundle.hdi_prob
             ):
                 raise ValueError(
-                    "StaggeredDiD HDI bounds are computed during effect aggregation. "
-                    f"The stored HDI probability is {bundle.hdi_prob}, but plot() received "
+                    "StaggeredDiD equal-tailed bounds are computed during effect aggregation. "
+                    f"The stored interval probability is {bundle.hdi_prob}, but plot() received "
                     f"hdi_prob={hdi_prob}. Omit it to use the stored value."
                 )
             estimate_label = (
@@ -1278,7 +1352,7 @@ class StaggeredDifferenceInDifferences(
                     color=color,
                     alpha=alpha,
                 )
-                label += f" ({int(bundle.hdi_prob * 100)}% ETI)"
+                label += f" ({bundle.hdi_prob * 100:g}% ETI)"
             elif "att_std" in frame.columns:
                 se = frame["att_std"] / np.sqrt(frame["n_obs"])
                 ax.errorbar(
@@ -1306,15 +1380,15 @@ class StaggeredDifferenceInDifferences(
         # Add horizontal line at zero
         ax.axhline(y=0, color="black", linestyle="--", linewidth=1, alpha=0.7)
 
-        # Add vertical line at event_time = 0 (treatment onset)
-        ax.axvline(x=-0.5, color="red", linestyle="-", linewidth=2, alpha=0.7)
+        onset = self._event_time_plot_boundary()
+        ax.axvline(x=onset, color="red", linestyle="-", linewidth=2, alpha=0.7)
 
         # Shade pre-treatment region
         event_min = att_et["event_time"].min()
         if event_min < 0:
             ax.axvspan(
-                event_min - 0.5,
-                -0.5,
+                event_min + onset,
+                onset,
                 alpha=0.1,
                 color="gray",
             )
@@ -1325,7 +1399,7 @@ class StaggeredDifferenceInDifferences(
         ax.set_title("Staggered DiD Event Study", fontsize=14)
         ax.legend(fontsize=LEGEND_FONT_SIZE)
 
-        # Set integer ticks for event time
+        # Show the stored lags as ticks.
         ax.set_xticks(att_et["event_time"].values)
 
         return fig, [ax]
@@ -1487,13 +1561,16 @@ class StaggeredDifferenceInDifferences(
             y_label = f"{y_label} / placebo"
 
         if x_axis == "event_time":
-            att_gt["event_time"] = att_gt["time"] - att_gt["cohort"]
+            att_gt = self._attach_stored_event_time(att_gt)
             return (
                 att_gt,
                 "event_time",
                 "Event Time (periods relative to treatment)",
                 y_label,
             )
+        if pd.api.types.is_timedelta64_dtype(self.data[self.time_variable_name]):
+            att_gt["time"] = pd.to_timedelta(att_gt["time"]) / pd.Timedelta(days=1)
+            return att_gt, "time", "Calendar Time (days)", y_label
         return att_gt, "time", "Calendar Time", y_label
 
     def _get_group_time_placebo_data(
@@ -1501,7 +1578,7 @@ class StaggeredDifferenceInDifferences(
     ) -> pd.DataFrame:
         """Return cohort-time placebo estimates for eventually-treated units.
 
-        The two helpers compute genuinely different statistics: HDI bounds
+        The two helpers compute genuinely different statistics: equal-tailed bounds
         need posterior draws, sample dispersion needs only point residuals.
         """
         if has_posterior_draws(bundle.y_pred):
@@ -1517,7 +1594,7 @@ class StaggeredDifferenceInDifferences(
     def _get_group_time_placebo_data_bayesian(
         self, *, bundle: StaggeredDifferenceInDifferencesResult
     ) -> pd.DataFrame:
-        """Return Bayesian cohort-time placebo estimates with HDI bounds."""
+        """Return Bayesian cohort-time placebo estimates with equal-tailed bounds."""
         pretreatment_positions = self._get_pretreatment_positions()
         pretreatment_data = self.data.iloc[pretreatment_positions]
         if len(pretreatment_data) == 0:
@@ -1609,6 +1686,12 @@ class StaggeredDifferenceInDifferences(
             cohort: axes_arr[row_idx, 0] for row_idx, cohort in enumerate(cohorts)
         }
 
+    def _event_time_plot_boundary(self) -> float:
+        """Mark onset between periods on integer grids and at zero for fractional lags."""
+        if self.data["event_time"].dropna().mod(1).ne(0).any():
+            return 0.0
+        return -0.5
+
     def _format_group_time_axis(
         self,
         ax: plt.Axes,
@@ -1620,16 +1703,20 @@ class StaggeredDifferenceInDifferences(
     ) -> None:
         """Apply shared formatting for cohort trajectory axes."""
         ax.axhline(y=0, color="black", linestyle="--", linewidth=1, alpha=0.7)
+        boundary = None
         if x_axis == "event_time":
-            ax.axvline(x=-0.5, color="red", linestyle="-", linewidth=1, alpha=0.5)
+            boundary = self._event_time_plot_boundary()
         elif cohort is not None:
-            ax.axvline(
-                x=treatment_time - 0.5,
-                color="red",
-                linestyle="-",
-                linewidth=1,
-                alpha=0.5,
-            )
+            boundary = treatment_time
+            if pd.api.types.is_timedelta64_dtype(self.data[self.time_variable_name]):
+                boundary = pd.Timedelta(treatment_time) / pd.Timedelta(days=1)
+            elif (
+                pd.api.types.is_number(treatment_time)
+                and float(treatment_time).is_integer()
+            ):
+                boundary = treatment_time + self._event_time_plot_boundary()
+        if boundary is not None:
+            ax.axvline(x=boundary, color="red", linestyle="-", linewidth=1, alpha=0.5)
         ax.set_xlabel(x_label, fontsize=12)
         ax.set_ylabel(y_label, fontsize=12)
         if cohort is None:
@@ -1650,6 +1737,21 @@ class StaggeredDifferenceInDifferences(
             return ""
         return x_label
 
+    def _attach_stored_event_time(self, att_gt: pd.DataFrame) -> pd.DataFrame:
+        """Use the period lag already stored on each cohort-time cell."""
+        observed_lags = self.data.loc[self.data["event_time"].notna()]
+        lags = (
+            observed_lags.groupby(["G", self.time_variable_name], observed=True)[
+                "event_time"
+            ]
+            .first()
+            .rename_axis(["cohort", "time"])
+            .reset_index()
+        )
+        return att_gt.drop(columns=["event_time"], errors="ignore").merge(
+            lags, on=["cohort", "time"], how="left"
+        )
+
     def _plot_group_time_segment(
         self,
         ax: plt.Axes,
@@ -1662,7 +1764,7 @@ class StaggeredDifferenceInDifferences(
         """Plot one placebo or ATT segment for a cohort.
 
         Uncertainty rendering keys on which columns the aggregation produced:
-        HDI bounds (``att_lower`` / ``att_upper``) draw a shaded band, sample
+        Equal-tailed bounds (``att_lower`` / ``att_upper``) draw a shaded band, sample
         dispersion (``att_std`` / ``n_obs``) draws 1.96-SE error bars, and
         bare point estimates draw a plain line.
         """
@@ -1726,22 +1828,24 @@ class StaggeredDifferenceInDifferences(
             :meth:`sample_prior_predictive`; ``"posterior"`` requires
             :meth:`fit`.
         hdi_prob : float, optional
-            Probability for HDI interval. Only used by models carrying
+            Probability for the equal-tailed interval. Only used by models carrying
             draws; when it differs from the value stored on the result
             bundle, the intervals are recomputed. Defaults to
             :data:`~causalpy.constants.HDI_PROB` (currently 0.94).
 
         response_type : {"expectation", "prediction"}, default "expectation"
-            ``"prediction"`` returns aggregated observed-minus-predictive
-            differences, including noise, with equal-tailed intervals. Existing
-            column names are retained; ``DataFrame.attrs`` records the target.
-            Stored ATT results and summaries remain expectation-based.
+            Both options subtract untreated outcomes from fixed observations
+            before aggregation. ``"expectation"`` subtracts expected outcomes.
+            ``"prediction"`` subtracts predictive draws including observation
+            noise. Existing column names are retained. The frame attributes
+            record the quantity and interval. Stored ATT results and summaries
+            remain expectation-based.
 
         Returns
         -------
-        pd.DataFrame
+        :class:`pandas.DataFrame`
             DataFrame with ``event_time`` and ``att`` columns plus
-            ``att_lower`` / ``att_upper`` HDI bounds (draw-carrying models)
+            ``att_lower`` / ``att_upper`` equal-tailed bounds (draw-carrying models)
             or ``att_std`` / ``n_obs`` dispersion columns (point estimates).
             Includes both pre-treatment (placebo) and post-treatment
             effects. Not cached on the experiment.
@@ -1752,23 +1856,25 @@ class StaggeredDifferenceInDifferences(
             group=group,
             hdi_prob=hdi_prob,
         )
-        if response_type == "prediction":
-            frame = bundle.att_event_time.copy()
-            frame.attrs.update(
-                response_type=response_type,
-                group=group,
-                quantity="predictive difference",
-                interval_kind="eti",
-                interval_probability=hdi_prob,
-            )
-            return frame
         # If there are no draws, or the requested hdi_prob matches what was
         # used during aggregation, return the pre-computed results
         stored_hdi_prob = bundle.hdi_prob
-        if not has_posterior_draws(bundle.y_pred) or np.isclose(
-            hdi_prob, stored_hdi_prob
-        ):
-            return bundle.att_event_time.copy()
+        with_uncertainty = "att_lower" in bundle.att_event_time.columns
+        use_stored = not with_uncertainty or np.isclose(hdi_prob, stored_hdi_prob)
+        metadata = response_metadata(
+            response_type=response_type,
+            group=group,
+            quantity="predictive difference"
+            if response_type == "prediction"
+            else "expected difference",
+            has_draws=with_uncertainty,
+            ci_kind="eti",
+            ci_prob=stored_hdi_prob if use_stored else hdi_prob,
+        )
+        if use_stored:
+            frame = bundle.att_event_time.copy()
+            frame.attrs.update(metadata)
+            return frame
 
         # Recompute intervals with the requested hdi_prob
         lower_pct = (1 - hdi_prob) / 2 * 100
@@ -1810,7 +1916,7 @@ class StaggeredDifferenceInDifferences(
                 tau_e = tau_draws_pretreat[:, :, positions_arr].mean(axis=2)
                 att_et_rows.append(
                     {
-                        "event_time": int(e),
+                        "event_time": _event_time_table_key(e),
                         "att": float(tau_e.mean()),
                         "att_lower": float(np.percentile(tau_e, lower_pct)),
                         "att_upper": float(np.percentile(tau_e, upper_pct)),
@@ -1841,7 +1947,7 @@ class StaggeredDifferenceInDifferences(
             tau_e = tau_draws_treated[:, :, positions_arr].mean(axis=2)
             att_et_rows.append(
                 {
-                    "event_time": int(e),
+                    "event_time": _event_time_table_key(e),
                     "att": float(tau_e.mean()),
                     "att_lower": float(np.percentile(tau_e, lower_pct)),
                     "att_upper": float(np.percentile(tau_e, upper_pct)),
@@ -1849,12 +1955,14 @@ class StaggeredDifferenceInDifferences(
                 }
             )
 
-        return self._mark_non_identified_att_rows(
+        frame = self._mark_non_identified_att_rows(
             pd.DataFrame(
                 att_et_rows,
                 columns=["event_time", "att", "att_lower", "att_upper", "n_obs"],
             )
         )
+        frame.attrs.update(metadata)
+        return frame
 
     def _event_time_summary_frame(
         self,
@@ -1896,7 +2004,7 @@ class StaggeredDifferenceInDifferences(
                 )
                 att_et_rows.append(
                     {
-                        "event_time": int(event_time),
+                        "event_time": _event_time_table_key(event_time),
                         "att": float(tau_e.mean()),
                         "att_lower": lower,
                         "att_upper": upper,
@@ -1924,7 +2032,7 @@ class StaggeredDifferenceInDifferences(
             lower, upper = hdi_bounds(tau_e, prob=hdi_prob, flatten_chains_draws=True)
             att_et_rows.append(
                 {
-                    "event_time": int(event_time),
+                    "event_time": _event_time_table_key(event_time),
                     "att": float(tau_e.mean()),
                     "att_lower": lower,
                     "att_upper": upper,
@@ -1967,7 +2075,7 @@ class StaggeredDifferenceInDifferences(
 
         att_draws: list[np.ndarray] = []
         for event_time in sorted(event_times_post):
-            if not self._is_event_time_att_identified(int(event_time)):
+            if not self._is_event_time_att_identified(float(event_time)):
                 continue
             positions = self._eligible_event_positions(treated_data, event_time)
             tau_e = tau_draws_treated[:, :, positions].mean(axis=2)
@@ -2006,7 +2114,7 @@ class StaggeredDifferenceInDifferences(
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes
         """
         # Resolve the requested group's bundle; the helper reads ATT tables

@@ -51,6 +51,7 @@ from causalpy.constants import HDI_PROB, LEGEND_FONT_SIZE
 from causalpy.date_utils import _combine_datetime_indices, format_date_axes
 from causalpy.experiments._results import CausalResult
 from causalpy.plot_utils import (
+    _draw_singleton_hdi_marker,
     _PosteriorPlotStyle,
     get_hdi_to_df,
     has_posterior_draws,
@@ -632,6 +633,15 @@ def _plot_prior_check(
         **style,
         plot_hdi_kwargs={"color": "C1"},
     )
+    if len(post_index) == 1 and style["kind"] == "ribbon":
+        _draw_singleton_hdi_marker(
+            ax,
+            post_index,
+            post_pred,
+            color="C1",
+            hdi_prob=style["ci_prob"],
+            ci_kind=style["ci_kind"],
+        )
     ax.plot(post_index, post_treated, "k.", zorder=3)
     converted = _convert_treatment_time_for_axis(ax, treatment_time)
     ax.axvline(x=converted, ls="-", lw=3, color="r", zorder=1.5)
@@ -677,6 +687,7 @@ def _plot_counterfactual(
     Called only by :meth:`WidePanel.plot`. The returned axes are the ndarray
     from ``plt.subplots``, not a list.
     """
+    singleton = len(post_index) == 1 and style["kind"] == "ribbon"
     counterfactual_label = "Counterfactual"
     with_uncertainty = has_posterior_draws(pre_pred)
     fig, ax = plt.subplots(3, 1, sharex=True, figsize=figsize)
@@ -690,7 +701,7 @@ def _plot_counterfactual(
             **style,
             plot_hdi_kwargs={"color": "C0"},
         )
-        handles.append((h_line, h_patch))
+        handles.append(tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch))
         labels.append("Pre-intervention period")
 
         (h,) = ax[0].plot(pre_index, pre_treated, "k.", label="Observations")
@@ -704,7 +715,21 @@ def _plot_counterfactual(
             **style,
             plot_hdi_kwargs={"color": "C1"},
         )
-        handles.append((h_line, h_patch))
+        if singleton:
+            handles.append(
+                _draw_singleton_hdi_marker(
+                    ax[0],
+                    post_index,
+                    post_pred,
+                    color="C1",
+                    hdi_prob=style["ci_prob"],
+                    ci_kind=style["ci_kind"],
+                )
+            )
+        else:
+            handles.append(
+                tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)
+            )
         labels.append(counterfactual_label)
         ax[0].plot(post_index, post_treated, "k.")
     else:
@@ -732,7 +757,7 @@ def _plot_counterfactual(
         alpha=0.25,
         label=impact_label,
     )
-    if with_uncertainty:
+    if with_uncertainty and not singleton:
         handles.append(h)
         labels.append(impact_label)
 
@@ -788,12 +813,24 @@ def _plot_counterfactual(
     ax[2].axhline(y=0, c="k")
     ax[2].set(title=cumulative_title, ylabel=cumulative_ylabel)
 
+    if with_uncertainty and singleton:
+        for axis, values in ((ax[1], post_impact), (ax[2], post_impact_cumulative)):
+            _draw_singleton_hdi_marker(
+                axis,
+                post_index,
+                values,
+                color="C1",
+                hdi_prob=style["ci_prob"],
+                ci_kind=style["ci_kind"],
+            )
+
     for i in [0, 1, 2]:
         converted = _convert_treatment_time_for_axis(ax[i], treatment_time)
         ax[i].axvline(
             x=converted,
             ls="-",
-            lw=3,
+            lw=1.5 if singleton else 3,
+            zorder=1.5,
             color="r",
             label=None if with_uncertainty else "Treatment time",
         )

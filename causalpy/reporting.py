@@ -40,6 +40,7 @@ from causalpy.experiments._results import (
     KinkResult,
     StaggeredDifferenceInDifferencesResult,
 )
+from causalpy.transforms import _threshold_in_column_timezone
 from causalpy.utils import _as_scalar, has_posterior_draws
 
 
@@ -49,7 +50,7 @@ class EffectSummary:
 
     Attributes
     ----------
-    table : pd.DataFrame
+    table : pandas.DataFrame
         DataFrame containing summary statistics (mean, median, HDI, tail probabilities)
     text : str
         Detailed multi-paragraph narrative report with
@@ -124,7 +125,7 @@ def _compute_tail_probabilities(
 
     Parameters
     ----------
-    effect : xr.DataArray
+    effect : xarray.DataArray
         Effect posterior draws
     direction : {"increase", "decrease", "two-sided"}
         Direction for tail probability
@@ -154,7 +155,7 @@ def _compute_rope_probability(
 
     Parameters
     ----------
-    effect : xr.DataArray
+    effect : xarray.DataArray
         Effect posterior draws
     min_effect : float
         Minimum effect size threshold
@@ -353,7 +354,7 @@ def _compute_statistics_scalar(
 
     Parameters
     ----------
-    effect : xr.DataArray
+    effect : xarray.DataArray
         Scalar effect with posterior draws (must have chain, draw dimensions)
     hdi_prob : float
         Probability for HDI interval
@@ -536,7 +537,10 @@ def _pre_treatment_placebo_sentence(
     A mean of zero is not evidence of parallel trends. Rows without a usable
     standard error or a stored interval that decides ``alpha`` stay untested.
     """
-    from causalpy.checks.pre_treatment_placebo import _row_judgment
+    from causalpy.checks.pre_treatment_placebo import (
+        _named_event_time,
+        _row_judgment,
+    )
 
     usable = pre_treatment[np.isfinite(pre_treatment["att"].to_numpy(dtype=float))]
     if usable.empty:
@@ -554,10 +558,12 @@ def _pre_treatment_placebo_sentence(
     )
     tested_at_threshold = [tested for _status, tested in judgments]
     event_times = [
-        int(value) for value in usable.iloc[np.flatnonzero(differs)]["event_time"]
+        _named_event_time(value)
+        for value in usable.iloc[np.flatnonzero(differs)]["event_time"]
     ]
     untested_times = [
-        int(value) for value in usable.iloc[np.flatnonzero(untested)]["event_time"]
+        _named_event_time(value)
+        for value in usable.iloc[np.flatnonzero(untested)]["event_time"]
     ]
     if event_times:
         listed = ", ".join(str(value) for value in event_times)
@@ -765,14 +771,14 @@ def _select_treated_unit(data: xr.DataArray, treated_unit: str | None) -> xr.Dat
 
     Parameters
     ----------
-    data : xr.DataArray
+    data : xarray.DataArray
         Data with treated_units dimension
     treated_unit : str or None
         Name of treated unit to select. If None, selects first unit.
 
     Returns
     -------
-    xr.DataArray
+    :class:`xarray.DataArray`
         Data for the selected treated unit
     """
     # Validate coordinate/dimension size match
@@ -789,6 +795,21 @@ def _select_treated_unit(data: xr.DataArray, treated_unit: str | None) -> xr.Dat
         return data.isel(treated_units=0)
 
 
+def _datetime_bound_in_index_timezone(
+    bound, post_index: pd.DatetimeIndex
+) -> pd.Timestamp:
+    """Align a datetime window bound with ``post_index`` before comparing.
+
+    Uses the same column-zone rule as ``step()``: a string or naive timestamp
+    is a wall time in the index timezone, and an aware bound is converted into
+    that zone. A naive index keeps the parsed bound unchanged.
+    """
+    origin = pd.Timestamp(0)
+    if post_index.tz is not None:
+        origin = origin.tz_localize(post_index.tz)
+    return _threshold_in_column_timezone(bound, origin)
+
+
 def _extract_window(
     post_impact: xr.DataArray,
     post_index: pd.Index,
@@ -799,17 +820,20 @@ def _extract_window(
 
     Parameters
     ----------
-    post_impact : xr.DataArray
+    post_impact : xarray.DataArray
         The group bundle's ``impact_post`` container with canonical
         prediction dimensions (singleton ``chain``/``draw`` for OLS backends).
-    post_index : pd.Index
+    post_index : pandas.Index
         Index of the post-treatment period (e.g. ``experiment.datapost.index``).
     window : str, tuple, or slice
         Window specification: "post", inclusive (start, end) tuple, or
         slice. Numeric bounds are compared directly and are not truncated
         to integers; a bound need not be an index label. Datetime slices
         with integer bounds are positional (exclusive stop); datetime label
-        slices include both bounds. Slice steps are applied after selection.
+        slices include both bounds. A date string or naive timestamp is a
+        wall time in the index timezone when that index is timezone-aware;
+        an aware bound is converted into that zone. Naive indexes keep the
+        parsed bound unchanged. Slice steps are applied after selection.
         Numeric-index slices use an exclusive stop.
     treated_unit : str, optional
         For multi-unit experiments, specify which treated unit to analyze
@@ -833,11 +857,8 @@ def _extract_window(
         # Handle (start, end) tuple
         start, end = window
         if isinstance(post_index, pd.DatetimeIndex):
-            # Datetime index - convert to timestamps if needed
-            if not isinstance(start, pd.Timestamp):
-                start = pd.Timestamp(start)
-            if not isinstance(end, pd.Timestamp):
-                end = pd.Timestamp(end)
+            start = _datetime_bound_in_index_timezone(start, post_index)
+            end = _datetime_bound_in_index_timezone(end, post_index)
             window_coords = post_index[(post_index >= start) & (post_index <= end)]
         else:
             # Numeric index: inclusive bounds, compared directly and not truncated
@@ -859,12 +880,12 @@ def _extract_window(
                         "with datetime labels"
                     )
                 start = (
-                    pd.Timestamp(window.start)
+                    _datetime_bound_in_index_timezone(window.start, post_index)
                     if window.start is not None
                     else post_index.min()
                 )
                 stop = (
-                    pd.Timestamp(window.stop)
+                    _datetime_bound_in_index_timezone(window.stop, post_index)
                     if window.stop is not None
                     else post_index.max()
                 )
@@ -902,17 +923,17 @@ def _extract_counterfactual(
 
     Parameters
     ----------
-    post_pred : xr.DataArray
+    post_pred : xarray.DataArray
         The group bundle's ``predictions_post`` container with canonical
         prediction dimensions (singleton ``chain``/``draw`` for OLS backends).
-    window_coords : pd.Index
+    window_coords : pandas.Index
         Window coordinates from :func:`_extract_window`
     treated_unit : str, optional
         For multi-unit experiments, specify which treated unit to analyze
 
     Returns
     -------
-    xr.DataArray
+    :class:`xarray.DataArray`
         Counterfactual predictions for the window
     """
     pred = post_pred
@@ -946,13 +967,13 @@ def _effect_summary_timeseries(
 
     Parameters
     ----------
-    windowed_impact : xr.DataArray
+    windowed_impact : xarray.DataArray
         Causal impact in the analysis window with canonical prediction
         dimensions.
-    counterfactual : xr.DataArray
+    counterfactual : xarray.DataArray
         Counterfactual predictions in the analysis window with canonical
         prediction dimensions.
-    window_coords : pd.Index
+    window_coords : pandas.Index
         Window coordinates from :func:`_extract_window`.
     direction : {"increase", "decrease", "two-sided"}, default "increase"
         Selects the Bayesian tail probability reported in prose and the
@@ -1268,7 +1289,7 @@ def _generate_prose_detailed(
     ----------
     stats : dict
         Statistics dictionary from _compute_statistics()
-    window_coords : pd.Index
+    window_coords : pandas.Index
         Window coordinates for the analysis period
     alpha : float, default=0.05
         Significance level for HDI interval
@@ -1471,7 +1492,7 @@ def _generate_prose_detailed_ols(
     ----------
     stats : dict
         Statistics dictionary from _compute_statistics_ols()
-    window_coords : pd.Index
+    window_coords : pandas.Index
         Window coordinates for the analysis period
     alpha : float, default=0.05
         Significance level for CI interval
@@ -1517,31 +1538,49 @@ def _generate_prose_detailed_ols(
     avg_lower = stats["avg"]["ci_lower"]
     avg_upper = stats["avg"]["ci_upper"]
     p_val = stats["avg"]["p_value"]
+    avg_interval_defined = np.isfinite(avg_lower) and np.isfinite(avg_upper)
 
     # Paragraph 1: Average effect description
     paragraphs = []
 
     if observed_avg is not None and counterfactual_avg is not None:
-        cf_interval_lower = observed_avg - avg_upper
-        cf_interval_upper = observed_avg - avg_lower
+        if avg_interval_defined:
+            cf_interval_lower = observed_avg - avg_upper
+            cf_interval_upper = observed_avg - avg_lower
+            counterfactual_sentence = (
+                f" The {ci_coverage} confidence interval of this "
+                f"counterfactual prediction is [{fmt_num(cf_interval_lower)}, "
+                f"{fmt_num(cf_interval_upper)}]."
+            )
+            effect_sentence = (
+                f" This effect is {fmt_num(avg_mean)} "
+                f"with a {ci_coverage} confidence interval of [{fmt_num(avg_lower)}, "
+                f"{fmt_num(avg_upper)}]."
+            )
+        else:
+            counterfactual_sentence = ""
+            effect_sentence = f" This effect is {fmt_num(avg_mean)}."
 
         para1 = (
             f"During the {prefix} ({window_str}), the response variable had "
             f"an average value of approx. {fmt_num(observed_avg)}. By contrast, in the "
             f"absence of an intervention, we would have expected an average response of "
-            f"{fmt_num(counterfactual_avg)}. The {ci_coverage} confidence interval of this "
-            f"counterfactual prediction is [{fmt_num(cf_interval_lower)}, "
-            f"{fmt_num(cf_interval_upper)}]. Subtracting this prediction "
+            f"{fmt_num(counterfactual_avg)}.{counterfactual_sentence} Subtracting this prediction "
             f"from the observed response yields an estimate of the causal effect the "
-            f"intervention had on the response variable. This effect is {fmt_num(avg_mean)} "
-            f"with a {ci_coverage} confidence interval of [{fmt_num(avg_lower)}, "
-            f"{fmt_num(avg_upper)}]."
+            f"intervention had on the response variable.{effect_sentence}"
         )
-    else:
+    elif avg_interval_defined:
         para1 = (
             f"During the {prefix} ({window_str}), the estimated average causal "
             f"effect of the intervention is {fmt_num(avg_mean)} "
             f"({ci_coverage} CI [{fmt_num(avg_lower)}, {fmt_num(avg_upper)}]). "
+            f"This represents the difference between the observed response and the "
+            f"counterfactual prediction of what would have occurred without the intervention."
+        )
+    else:
+        para1 = (
+            f"During the {prefix} ({window_str}), the estimated average causal "
+            f"effect of the intervention is {fmt_num(avg_mean)}. "
             f"This represents the difference between the observed response and the "
             f"counterfactual prediction of what would have occurred without the intervention."
         )
@@ -1552,31 +1591,46 @@ def _generate_prose_detailed_ols(
         cum_mean = stats["cum"]["mean"]
         cum_lower = stats["cum"]["ci_lower"]
         cum_upper = stats["cum"]["ci_upper"]
+        cum_interval_defined = np.isfinite(cum_lower) and np.isfinite(cum_upper)
 
         if observed_cum is not None and counterfactual_cum is not None:
-            cum_cf_lower = observed_cum - cum_upper
-            cum_cf_upper = observed_cum - cum_lower
+            if cum_interval_defined:
+                cum_cf_lower = observed_cum - cum_upper
+                cum_cf_upper = observed_cum - cum_lower
+                cum_interval_sentence = (
+                    f" The {ci_coverage} confidence interval "
+                    f"of this prediction is [{fmt_num(cum_cf_lower)}, {fmt_num(cum_cf_upper)}]."
+                )
+            else:
+                cum_interval_sentence = ""
 
             para2 = (
                 f"Summing up the individual data points during the {prefix}, "
                 f"the response variable had an overall value of {fmt_num(observed_cum)}. "
                 f"By contrast, had the intervention not taken place, we would have expected "
-                f"a sum of {fmt_num(counterfactual_cum)}. The {ci_coverage} confidence interval "
-                f"of this prediction is [{fmt_num(cum_cf_lower)}, {fmt_num(cum_cf_upper)}]."
+                f"a sum of {fmt_num(counterfactual_cum)}.{cum_interval_sentence}"
             )
-        else:
+        elif cum_interval_defined:
             para2 = (
                 f"The cumulative effect over the {prefix} "
                 f"was {fmt_num(cum_mean)} ({ci_coverage} CI [{fmt_num(cum_lower)}, "
                 f"{fmt_num(cum_upper)}])."
             )
+        else:
+            para2 = f"The cumulative effect over the {prefix} was {fmt_num(cum_mean)}."
         paragraphs.append(para2)
 
     # Paragraph 3: Statistical summary
-    ci_excludes_zero = (avg_lower > 0) or (avg_upper < 0)
-
     significance_parts = []
-    if ci_excludes_zero:
+    if len(window_coords) == 1:
+        significance_parts.append(
+            "The cross-time interval is undefined for a single time point."
+        )
+    elif not avg_interval_defined:
+        significance_parts.append(
+            "The cross-time confidence interval could not be computed."
+        )
+    elif (avg_lower > 0) or (avg_upper < 0):
         significance_parts.append(
             f"The {ci_coverage} confidence interval of the effect [{fmt_num(avg_lower)}, "
             f"{fmt_num(avg_upper)}] does not include zero (p-value {fmt_num(p_val, 3)})."
@@ -1591,11 +1645,17 @@ def _generate_prose_detailed_ols(
         rel_mean = stats["avg"]["relative_mean"]
         rel_lower = stats["avg"]["relative_ci_lower"]
         rel_upper = stats["avg"]["relative_ci_upper"]
-        significance_parts.append(
-            f"Relative to the counterfactual, the effect represents a "
-            f"{fmt_num(rel_mean)}% change ({ci_coverage} CI [{fmt_num(rel_lower)}%, "
-            f"{fmt_num(rel_upper)}%])."
-        )
+        if np.isfinite(rel_lower) and np.isfinite(rel_upper):
+            significance_parts.append(
+                f"Relative to the counterfactual, the effect represents a "
+                f"{fmt_num(rel_mean)}% change ({ci_coverage} CI [{fmt_num(rel_lower)}%, "
+                f"{fmt_num(rel_upper)}%])."
+            )
+        elif np.isfinite(rel_mean):
+            significance_parts.append(
+                f"Relative to the counterfactual, the effect represents a "
+                f"{fmt_num(rel_mean)}% change."
+            )
 
     para3 = " ".join(significance_parts)
     paragraphs.append(para3)
@@ -1623,9 +1683,9 @@ def _compute_statistics_ols(
 
     Parameters
     ----------
-    impact : np.ndarray
+    impact : numpy.ndarray
         Impact values (y_true - y_pred) as 1D numpy array
-    counterfactual : np.ndarray
+    counterfactual : numpy.ndarray
         Counterfactual predictions as 1D numpy array
     alpha : float
         Significance level
@@ -1642,8 +1702,41 @@ def _compute_statistics_ols(
     stats = {}
 
     # Average effect over window
-    avg_effect = np.mean(impact)
+    avg_effect = float(np.mean(impact))
     n = len(impact)
+    stats["avg"] = {"mean": avg_effect}
+
+    # A cross-time t-interval needs at least two points. One observation has
+    # no sample dispersion under ddof=1, so leave the interval and p-value
+    # unavailable rather than reporting a NaN interval.
+    if n < 2:
+        unavailable = float("nan")
+        stats["avg"].update(
+            ci_lower=unavailable,
+            ci_upper=unavailable,
+            p_value=unavailable,
+        )
+        if cumulative:
+            stats["cum"] = {
+                "mean": float(np.sum(impact)),
+                "ci_lower": unavailable,
+                "ci_upper": unavailable,
+                "p_value": unavailable,
+            }
+        if relative:
+            relative_effect = (impact / counterfactual) * 100
+            stats["avg"]["relative_mean"] = float(np.mean(relative_effect))
+            stats["avg"]["relative_ci_lower"] = unavailable
+            stats["avg"]["relative_ci_upper"] = unavailable
+            if cumulative:
+                cum_counterfactual = np.sum(counterfactual)
+                stats["cum"]["relative_mean"] = float(
+                    stats["cum"]["mean"] * 100.0 / cum_counterfactual
+                )
+                stats["cum"]["relative_ci_lower"] = unavailable
+                stats["cum"]["relative_ci_upper"] = unavailable
+        return stats
+
     # Calculate standard error of mean
     se_avg = np.std(impact, ddof=1) / np.sqrt(n)
     # Degrees of freedom
@@ -1656,12 +1749,11 @@ def _compute_statistics_ols(
     t_stat = avg_effect / se_avg
     p_value = 2 * (1 - t.cdf(abs(t_stat), df=df))
 
-    stats["avg"] = {
-        "mean": float(avg_effect),
-        "ci_lower": float(ci_lower),
-        "ci_upper": float(ci_upper),
-        "p_value": float(p_value),
-    }
+    stats["avg"].update(
+        ci_lower=float(ci_lower),
+        ci_upper=float(ci_upper),
+        p_value=float(p_value),
+    )
 
     # Cumulative effect
     if cumulative:
@@ -1755,15 +1847,6 @@ def _compute_statistics_did_ols(
     """
     causal_impact = _as_scalar(experiment.result.causal_impact)
 
-    # Calculate standard error from model residuals
-    residuals = _point_residuals(experiment)
-    X_da = experiment.design["X"]
-    n, p = X_da.shape
-    df = n - p
-    # Unbiased estimator of the residual variance: SSR / (n - p), consistent
-    # with the degrees of freedom used below for the t-distribution.
-    mse = np.sum(residuals**2) / df
-
     # Find the interaction term coefficient index. patsy names interaction
     # columns by formula order (e.g. "post_treatment[T.True]:group" for a
     # formula written as "post_treatment*group"), so match structurally via
@@ -1784,18 +1867,26 @@ def _compute_statistics_did_ols(
             f"and '{experiment.post_treatment_variable_name}' in model"
         )
 
-    X = X_da
-    try:
-        # Try to get X as numpy array
-        if hasattr(X, "values"):
-            X = X.values
-        elif hasattr(X, "data"):
-            X = X.data
-        XtX_inv = np.linalg.inv(X.T @ X)
-        se = np.sqrt(mse * XtX_inv[coeff_idx, coeff_idx])
-    except (np.linalg.LinAlgError, AttributeError):
-        # Fallback: use simple approximation
-        se = np.std(residuals) / np.sqrt(n)
+    X = np.asarray(experiment.design["X"])
+    n, p = X.shape
+    # The minimum-norm solution of X.T @ weights = contrast gives the interaction row of the pseudoinverse of X. Its squared norm is the corresponding diagonal of (X.T @ X)^-1 for a full-rank design.
+    contrast = np.zeros(p)
+    contrast[coeff_idx] = 1
+    weights, _, rank, _ = np.linalg.lstsq(X.T, contrast, rcond=None)
+    if rank < p:
+        raise ValueError(
+            "Cannot compute the DiD interaction standard error because the design "
+            "matrix is rank deficient. Remove collinear terms from the formula."
+        )
+    df = n - p
+    if df <= 0:
+        raise ValueError(
+            "Cannot compute the DiD interaction standard error without positive "
+            "residual degrees of freedom."
+        )
+    residuals = _point_residuals(experiment)
+    mse = np.sum(residuals**2) / df
+    se = np.sqrt(mse) * np.linalg.norm(weights)
 
     # t-critical value
     t_critical = t.ppf(1 - alpha / 2, df=df)

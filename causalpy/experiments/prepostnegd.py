@@ -560,11 +560,11 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
             2, 1, figsize=figsize, gridspec_kw={"height_ratios": [3, 1]}
         )
 
-        # Plot raw data
+        # Plot observations on the response scale of the prediction curves.
         sns.scatterplot(
-            x="pre",
-            y="post",
-            hue="group",
+            x=self.pretreatment_variable_name,
+            y=self.design["y"].isel(treated_units=0).to_numpy(),
+            hue=self.group_variable_name,
             alpha=0.5,
             data=self.data,
             legend=True,
@@ -581,7 +581,7 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
             plot_hdi_kwargs={"color": "C0"},
             label="Control group",
         )
-        handles = [(h_line, h_patch)]
+        handles = [tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)]
         labels = ["Control group"]
 
         # plot posterior predictive of treated
@@ -593,7 +593,7 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
             plot_hdi_kwargs={"color": "C1"},
             label="Treatment group",
         )
-        handles.append((h_line, h_patch))
+        handles.append(tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch))
         labels.append("Treatment group")
 
         ax[0].legend(
@@ -610,7 +610,7 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
             ref_val=0,
             round_to=round_to,
         )
-        ax[1].set(title="Estimated treatment effect")
+        ax[1].set(title="Baseline-adjusted treatment coefficient")
         return finish_response_plot(
             fig,
             ax,
@@ -640,11 +640,11 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
         """
         fig, ax = plt.subplots(figsize=figsize)
 
-        # Plot raw data
+        # Plot observations on the response scale of the prediction curves.
         sns.scatterplot(
-            x="pre",
-            y="post",
-            hue="group",
+            x=self.pretreatment_variable_name,
+            y=self.design["y"].isel(treated_units=0).to_numpy(),
+            hue=self.group_variable_name,
             alpha=0.5,
             data=self.data,
             legend=True,
@@ -713,7 +713,7 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes
         """
         bundle = self._require_bundle(group)

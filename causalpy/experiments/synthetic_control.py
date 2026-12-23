@@ -29,6 +29,7 @@ from causalpy.experiments._panel_counterfactual import WidePanel, resolve_treate
 from causalpy.experiments._response_type import (
     check_response_type,
     finish_response_plot,
+    gap_view,
     quantity_for,
 )
 from causalpy.experiments._results import CausalResult
@@ -56,7 +57,7 @@ class SyntheticControl(BaseExperiment[CausalResult]):
         Any eager dataframe Narwhals supports. For a pandas dataframe the index
         carries the time axis. Dataframes from other libraries have no index,
         so those callers must pass ``time_column``.
-    treatment_time : int, float, or pd.Timestamp
+    treatment_time : int, float, or pandas.Timestamp
         The time when treatment occurred, in reference to the data index.
     control_units : list of str
         A list of control units to be used in the experiment.
@@ -145,6 +146,11 @@ class SyntheticControl(BaseExperiment[CausalResult]):
         pandas_data.index.name = "obs_ind"
         self.data = pandas_data
         self.input_validation(pandas_data, treatment_time)
+        overlap = sorted(set(control_units) & set(treated_units))
+        if overlap:
+            raise ValueError(
+                f"control_units and treated_units overlap: {', '.join(overlap)}."
+            )
         self.treatment_time = treatment_time
         self.control_units = control_units
         self.labels = control_units
@@ -394,11 +400,13 @@ class SyntheticControl(BaseExperiment[CausalResult]):
 
         Parameters
         ----------
-        data : pd.DataFrame
+        data : pandas.DataFrame
             The experiment data.
-        treatment_time : int, float, or pd.Timestamp
+        treatment_time : int, float, or pandas.Timestamp
             The treatment time, expected to be compatible with ``data.index``.
         """
+        if not data.index.is_unique or not data.index.is_monotonic_increasing:
+            raise ValueError("data.index must be unique and monotonically increasing.")
         validate_treatment_time_against_index(data.index, treatment_time)
 
     def _pre_treatment_correlations(self) -> dict[str, float]:
@@ -631,6 +639,7 @@ class SyntheticControl(BaseExperiment[CausalResult]):
         figsize : tuple of (float, float), optional
             Width and height of the figure in inches. Defaults to ``(7, 8)``.
         """
+        gap = gap_view(response_type, stored=self._model_backend.stored_response)
         bundle = self._bundle_for_response(
             self._require_bundle(group),
             response_type=response_type,
@@ -648,7 +657,6 @@ class SyntheticControl(BaseExperiment[CausalResult]):
             if group == "posterior"
             else ""
         )
-        predictive = response_type == "prediction"
         fig, ax = self._panel.plot(
             bundle,
             group=group,
@@ -657,19 +665,16 @@ class SyntheticControl(BaseExperiment[CausalResult]):
             style=style,
             figsize=figsize,
             plot_predictors=plot_predictors,
-            impact_label="Predictive difference" if predictive else "Causal impact",
-            impact_title="Predictive difference" if predictive else "Causal Impact",
-            cumulative_title="Cum. predictive difference"
-            if predictive
-            else "Cumulative Causal Impact",
-            impact_ylabel="Difference" if predictive else "",
-            cumulative_ylabel="Cum.\ndifference" if predictive else "",
+            impact_label="Observed gap",
+            impact_title=gap.title,
+            cumulative_title="Cumulative gap since intervention",
         )
         return finish_response_plot(
             fig,
             ax,
             group=group,
-            response_type=response_type,
+            response_type=gap.response,
+            gap=gap,
             ci_prob=ci_prob,
             ci_kind=ci_kind,
             kind=kind,
@@ -707,19 +712,21 @@ class SyntheticControl(BaseExperiment[CausalResult]):
             of the treated unit. If ``None``, uses the first treated unit.
         response_type : {"expectation", "prediction"}, default "expectation"
             Which quantity the returned prediction and impact columns use.
-            ``"prediction"`` rebuilds them from posterior predictive draws,
+            ``"prediction"`` rebuilds them from predictive draws,
             which include observation noise. Stored results stay on ``mu``.
             Point-estimate backends reject ``"prediction"``.
 
         Returns
         -------
-        pd.DataFrame
+        :class:`pandas.DataFrame`
             Observed data with ``prediction`` and ``impact`` columns plus HDI
-            bounds when draws are available. Not cached on the experiment.
+            bounds when draws are available. ``DataFrame.attrs`` identifies
+            the group, response, gap and pointwise interval. Not cached on the experiment.
             Observation columns follow a later write to ``self.data``.
             ``prediction``, ``impact``, and HDI columns stay computed even
             when the input frame already uses those names.
         """
+        gap = gap_view(response_type, stored=self._model_backend.stored_response)
         bundle = self._bundle_for_response(
             self._require_bundle(group),
             response_type=response_type,
@@ -745,6 +752,9 @@ class SyntheticControl(BaseExperiment[CausalResult]):
         overlay = [column for column in observed.columns if column not in computed]
         if overlay:
             frame.loc[:, overlay] = observed.loc[:, overlay]
+        frame.attrs.update(
+            gap.metadata(group, has_posterior_draws(bundle.predictions_pre), hdi_prob)
+        )
         return frame
 
     def _get_score_title(
@@ -810,7 +820,7 @@ class SyntheticControl(BaseExperiment[CausalResult]):
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes.
             The .text attribute contains a detailed multi-paragraph narrative report.
         """

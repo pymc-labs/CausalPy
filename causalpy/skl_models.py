@@ -13,10 +13,8 @@
 #   limitations under the License.
 """Custom scikit-learn models for causal inference."""
 
-from functools import partial
-
 import numpy as np
-from scipy.optimize import fmin_slsqp
+from scipy.optimize import minimize
 from sklearn.base import RegressorMixin
 from sklearn.linear_model._base import LinearModel
 
@@ -42,37 +40,77 @@ class WeightedProportion(ScikitLearnAdaptor, LinearModel, RegressorMixin):
 
         Parameters
         ----------
-        W : np.ndarray
+        W : numpy.ndarray
             Convex combination weights.
-        X : np.ndarray
+        X : numpy.ndarray
             Donor matrix.
-        y : np.ndarray
+        y : numpy.ndarray
             Treated unit outcomes in the pre-treatment period.
         """
         weights = np.ravel(W)
         prediction = np.ravel(np.dot(X, weights))
         outcome = np.ravel(y)
-        return np.sqrt(np.mean((outcome - prediction) ** 2))
+        residual = outcome - prediction
+        # Scale before squaring so a finite RMSE survives very small or large units.
+        scale = np.max(np.abs(residual))
+        if scale == 0:
+            return 0.0
+        return scale * np.sqrt(np.mean((residual / scale) ** 2))
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> "WeightedProportion":
         """Fit model on data X with predictor y.
 
         Parameters
         ----------
-        X : np.ndarray
+        X : numpy.ndarray
             Donor matrix.
-        y : np.ndarray
+        y : numpy.ndarray
             Treated unit outcomes in the pre-treatment period.
+
+        Raises
+        ------
+        RuntimeError
+            If the constrained optimizer fails to converge.
         """
-        w_start = [1 / X.shape[1]] * X.shape[1]
-        coef_ = fmin_slsqp(
-            partial(self.loss, X=X, y=y),
-            np.array(w_start),
-            f_eqcons=lambda w: np.sum(w) - 1,
-            bounds=[(0.0, 1.0)] * len(w_start),
-            disp=False,
+        # Since weights sum to one, (X - y[:, None]) @ w equals X @ w - y. Scaling these differences keeps the solver tolerance independent of the panel's units and shared baseline.
+        differences = np.asarray(X, dtype=float) - np.ravel(y)[:, None]
+        n, donors = differences.shape
+        scale = np.max(np.abs(differences))
+        if scale > 0:
+            differences /= scale
+
+        def objective(weights: np.ndarray) -> tuple[float, np.ndarray]:
+            """Return scaled RMSE and a subgradient, choosing zero at an exact fit.
+
+            Parameters
+            ----------
+            weights : numpy.ndarray
+                Candidate donor weights.
+            """
+            residual = differences @ weights
+            rmse = np.sqrt(np.mean(residual**2))
+            if rmse == 0:
+                return 0.0, np.zeros_like(weights)
+            return rmse, differences.T @ residual / (n * rmse)
+
+        result = minimize(
+            objective,
+            np.full(donors, 1 / donors),
+            method="SLSQP",
+            jac=True,
+            constraints={
+                "type": "eq",
+                "fun": lambda w: w.sum() - 1,
+                "jac": np.ones_like,
+            },
+            bounds=[(0.0, 1.0)] * donors,
+            options={"ftol": 1e-14, "maxiter": 1000},
         )
-        self.coef_ = np.atleast_2d(coef_)  # return as column vector
+        if not result.success:
+            raise RuntimeError(
+                f"WeightedProportion optimization failed: {result.message}"
+            )
+        self.coef_ = np.atleast_2d(result.x)
         self.mse = self.loss(W=self.coef_, X=X, y=y)
         return self
 
@@ -81,7 +119,7 @@ class WeightedProportion(ScikitLearnAdaptor, LinearModel, RegressorMixin):
 
         Parameters
         ----------
-        X : np.ndarray
+        X : numpy.ndarray
             Donor matrix to predict from.
         """
         return np.dot(X, self.coef_.T)

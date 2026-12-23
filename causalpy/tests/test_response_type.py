@@ -247,6 +247,9 @@ def _sklearn_its():
 def test_sklearn_its_rejects_prediction_mode_and_keeps_default_plots_unlabeled():
     """OLS has no observation-noise draws, so prediction mode is an error."""
     experiment = _sklearn_its()
+    attrs = experiment.get_plot_data().attrs
+    assert attrs["response_type"] == "point"
+    assert attrs["interval_kind"] is attrs["interval_probability"] is None
     stored = experiment.result.predictions_post.copy()
     fig, _ax = experiment.plot(show=False)
     assert fig.texts == []

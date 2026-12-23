@@ -30,6 +30,7 @@ from causalpy.custom_exceptions import FormulaException
 from causalpy.experiments._response_type import (
     check_response_type,
     finish_response_plot,
+    response_metadata,
 )
 from causalpy.experiments._results import CausalResult
 from causalpy.experiments.model_adapter import build_coords
@@ -43,7 +44,11 @@ from causalpy.plot_utils import (
 )
 from causalpy.pymc_models import LinearRegression, PyMCModel
 from causalpy.reporting import EffectSummary
-from causalpy.transforms import ramp, step  # noqa: F401
+from causalpy.transforms import (  # noqa: F401
+    _threshold_in_column_timezone,
+    ramp,
+    step,
+)
 
 from .base import BaseExperiment
 
@@ -108,7 +113,7 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
 
     The `step` and `ramp` transforms are patsy stateful transforms that handle
     both numeric and datetime time columns. For datetime, thresholds can be
-    specified as strings (e.g., '2020-06-01') or pd.Timestamp objects.
+    specified as strings (e.g., '2020-06-01') or :class:`pandas.Timestamp` objects.
 
     Bare datetime predictors are represented as continuous elapsed days. Use
     ``C(date)`` when date fixed effects are intended instead.
@@ -302,14 +307,15 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
 
             if is_datetime:
                 try:
-                    value: int | float | pd.Timestamp = pd.to_datetime(
-                        raw_threshold, errors="raise"
-                    )
+                    parsed = pd.to_datetime(raw_threshold, errors="raise")
                 except (TypeError, ValueError) as exc:
                     raise FormulaException(
                         f"Invalid datetime threshold '{term['raw_threshold']}' for "
                         f"time variable '{time_col}'."
                     ) from exc
+                value = _threshold_in_column_timezone(
+                    parsed, self._time_column_timezone_origin(time_values, time_col)
+                )
             else:
                 try:
                     if re.fullmatch(r"[-+]?\d+", raw_threshold):
@@ -405,6 +411,45 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         )
         self._assign_bundle(group, bundle)
 
+    def _time_column_timezone_origin(
+        self, time_values: pd.Series, time_col: str
+    ) -> pd.Timestamp:
+        """First non-null time, the origin used to place a threshold in that zone."""
+        present = time_values.dropna()
+        if present.empty:
+            raise FormulaException(
+                f"Time variable '{time_col}' has no non-null values, so a datetime "
+                "threshold cannot be placed in the column's timezone."
+            )
+        return pd.Timestamp(present.iloc[0])
+
+    def _index_post_window_on_time_column(self) -> None:
+        """Window the post period on the formula time column, not the row index.
+
+        ``datapost`` is masked by that column but otherwise keeps the caller's
+        index. A RangeIndex from pandas, or the one ``to_pandas`` assigns to
+        Polars and PyArrow, is then one step off the model's clock, and a date
+        window cannot be compared with it. Unique times become the post index
+        that ``effect_summary`` and the post ``obs_ind`` coordinates already
+        read. An index that already equals the time column is left alone.
+        """
+        time_values = self.data[self.time_col]
+        # Nulls are not times: ``duplicated`` would treat a repeated NaN/NaT/NA
+        # as a duplicate, but a missing clock never becomes a post-window label.
+        if time_values.dropna().duplicated().any():
+            raise FormulaException(
+                f"Time variable '{self.time_col}' has duplicate observed times. "
+                "PiecewiseITS windows effects on that column, so each observed "
+                "time must be unique."
+            )
+        if self.datapost.empty:
+            return
+        time_index = pd.Index(self.datapost[self.time_col])
+        if self.datapost.index.equals(time_index):
+            return
+        self.datapost.index = time_index
+        self.datapost.index.name = "obs_ind"
+
     def _earliest_interruption_time(self) -> int | float | pd.Timestamp:
         """Return the earliest interruption, independent of formula order."""
         return min(self.interruption_times)
@@ -419,6 +464,7 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         if not self.interruption_times:
             # No interruptions - all data is "pre-intervention"
             self.datapost = self.data.iloc[0:0]  # Empty DataFrame
+            self.datapost.index.name = "obs_ind"
             return
 
         earliest_interruption = self._earliest_interruption_time()
@@ -429,6 +475,7 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         # Create datapost - the post-intervention data
         self.datapost = self.data[post_mask].copy()
         self.datapost.index.name = "obs_ind"
+        self._index_post_window_on_time_column()
 
     def summary(self, round_to: int | None = None) -> None:
         """Print summary of main results and model coefficients.
@@ -648,7 +695,7 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         effect = bundle.impact_pre
         cumulative_effect = bundle.impact_pre.cumsum(dim="obs_ind")
 
-        fig, ax = plt.subplots(3, 1, sharex=True, figsize=figsize)
+        fig, ax = plt.subplots(3, 1, sharex=True, figsize=figsize, layout="tight")
 
         # TOP PLOT: Observed, Fitted, and Counterfactual
         (h_obs,) = ax[0].plot(
@@ -676,8 +723,12 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
             )
             handles: list[Any] = [
                 h_obs,
-                (h_line_fit, h_patch_fit),
-                (h_line_cf, h_patch_cf),
+                tuple(h_line_fit)
+                if isinstance(h_line_fit, list)
+                else (h_line_fit, h_patch_fit),
+                tuple(h_line_cf)
+                if isinstance(h_line_cf, list)
+                else (h_line_cf, h_patch_cf),
             ]
             labels_legend = ["Observations", "Fitted", "Counterfactual"]
         else:
@@ -722,7 +773,7 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
             ax[1].plot(time_values, effect_mean, "C2-", linewidth=2)
             ax[1].fill_between(time_values, y1=effect_mean, alpha=0.25, color="C2")
             ax[1].axhline(y=0, c="k", linestyle="--", alpha=0.5)
-        ax[1].set(title="Causal Effect", ylabel="Effect")
+        ax[1].set(title="Expected outcome contrast", ylabel="Effect")
 
         # BOTTOM PLOT: Cumulative Effect
         if with_uncertainty:
@@ -741,7 +792,9 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
                 linewidth=2,
             )
         ax[2].axhline(y=0, c="k", linestyle="--", alpha=0.5)
-        ax[2].set(title="Cumulative Causal Effect", ylabel="Cumulative Effect")
+        ax[2].set(
+            title="Cumulative expected outcome contrast", ylabel="Cumulative effect"
+        )
 
         # Add vertical lines for interruptions
         for i, t_k in enumerate(self.interruption_times):
@@ -766,7 +819,6 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
             # Collect labelled artists (including the interruption lines)
             ax[0].legend(fontsize=LEGEND_FONT_SIZE)
 
-        plt.tight_layout()
         return finish_response_plot(
             fig,
             ax,
@@ -798,7 +850,7 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         y_pred_mu, y_cf_mu = predictions, counterfactual
         time_values = self.data[self.time_col].values
 
-        fig, ax = plt.subplots(1, 1, figsize=figsize)
+        fig, ax = plt.subplots(1, 1, figsize=figsize, layout="tight")
         (h_obs,) = ax.plot(
             time_values,
             self.design["y"].isel(treated_units=0),
@@ -836,7 +888,6 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         )
         ax.set(title="Prior predictive check", ylabel=self.outcome_variable_name)
 
-        plt.tight_layout()
         return fig, [ax]
 
     def get_plot_data(
@@ -871,8 +922,10 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
 
         Returns
         -------
-        pd.DataFrame
+        :class:`pandas.DataFrame`
             DataFrame containing observed data, predictions, and effects.
+            The attributes record the fitted/counterfactual target, interval,
+            and structural effect quantity.
             Not cached on the experiment.
         """
         bundle = self._require_bundle(group)
@@ -920,7 +973,21 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
             data[f"cumulative_effect_hdi_lower_{hdi_pct}"] = cum_lower
             data[f"cumulative_effect_hdi_upper_{hdi_pct}"] = cum_upper
 
-        return pd.DataFrame(data)
+        frame = pd.DataFrame(data)
+        frame.attrs.update(
+            response_metadata(
+                response_type=response_type,
+                group=group,
+                quantity="predictive outcome"
+                if response_type == "prediction"
+                else "expected outcome",
+                has_draws=with_uncertainty,
+                ci_kind="hdi",
+                ci_prob=hdi_prob,
+            ),
+            effect_quantity="expected structural contrast",
+        )
+        return frame
 
     def effect_summary(
         self,
@@ -948,7 +1015,8 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
             prior-specification problem rather than a causal finding.
             ``"posterior"`` requires :meth:`fit`.
         window : str, tuple, or slice, default "post"
-            Time window for analysis (see :meth:`BaseExperiment.effect_summary`).
+            Time window on the formula time column in chronological order
+            (see :meth:`BaseExperiment.effect_summary`).
         direction : {"increase", "decrease", "two-sided"}, default "increase"
             Direction for tail probability calculation (PyMC only).
         alpha : float, default 0.05
@@ -981,9 +1049,17 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         # Resolve the group's bundle once; helpers consume containers.
         bundle = self._require_bundle(group)
 
+        # Window on chronological labels and keep the impacts paired with them.
+        # The counterfactual is selected by the same labels below.
+        post_index = self.datapost.index
+        post_impact = bundle.impact_post
+        if not post_index.is_monotonic_increasing:
+            post_index = post_index.sort_values()
+            post_impact = post_impact.sel(obs_ind=post_index)
+
         windowed_impact, window_coords = _extract_window(
-            bundle.impact_post,
-            self.datapost.index,
+            post_impact,
+            post_index,
             window,
             treated_unit=treated_unit,
         )

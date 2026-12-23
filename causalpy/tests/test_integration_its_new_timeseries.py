@@ -134,8 +134,21 @@ def test_its_with_state_space_model(mock_pymc_sample):
     assert isinstance(fig, plt.Figure)
     assert isinstance(ax, np.ndarray)
 
+    assert ax[1].get_title() == "Gap from simulated observation"
+    note = " ".join(fig.texts[0].get_text().split())
+    assert "simulated observations" in note
+    assert "excludes observation noise" not in note
+    plt.close(fig)
+    for method in (result.plot, result.get_plot_data):
+        with pytest.raises(ValueError, match="separate expected response"):
+            method(response_type="expectation")
+        with pytest.raises(ValueError, match="unsupported"):
+            method(response_type="prediction")
+
     # Plot data should include expected columns
     plot_data = result.get_plot_data()
+    assert plot_data.attrs["response_type"] == "simulated_observation"
+    assert plot_data.attrs["effect_quantity"] == "observed minus simulated observation"
     assert isinstance(plot_data, pd.DataFrame)
     expected_columns = {
         "prediction",

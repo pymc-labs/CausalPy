@@ -1107,6 +1107,7 @@ def test_get_plot_data_uses_hdi_for_skewed_impacts():
         datapost=pd.DataFrame({"y": [0.0, 0.0]}, index=post_index),
         _require_bundle=lambda group: bundle,
     )
+    result._model_backend = SimpleNamespace(stored_response="expectation")
     result._bundle_for_response = InterruptedTimeSeries._bundle_for_response.__get__(
         result
     )
@@ -1280,8 +1281,9 @@ def test_plot_forwards_ci_prob_to_all_singleton_hdi_markers(monkeypatch):
         return ax.plot([], [])[0]
 
     stub._require_bundle = lambda group: bundle
+    stub._model_backend = SimpleNamespace(stored_response="expectation")
     stub._bundle_for_response = InterruptedTimeSeries._bundle_for_response.__get__(stub)
-    stub._draw_singleton_hdi_marker = fake_singleton_marker
+    monkeypatch.setattr(its_module, "_draw_singleton_hdi_marker", fake_singleton_marker)
 
     monkeypatch.setattr(its_module, "plot_posterior_over_x", fake_plot_posterior)
 

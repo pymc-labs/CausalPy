@@ -13,6 +13,7 @@
 #   limitations under the License.
 """Select and label expectation or observation-level predictive outcomes."""
 
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from matplotlib.figure import Figure
@@ -22,6 +23,128 @@ from matplotlib.textpath import TextToPath
 ResponseType = Literal["expectation", "prediction"]
 Quantity = Literal["mu", "y_hat"]
 _NOTE_FONT_SIZE = 8
+
+
+def response_metadata(
+    *,
+    response_type: str,
+    group: str,
+    quantity: str,
+    has_draws: bool,
+    ci_kind: str,
+    ci_prob: float,
+) -> dict[str, Any]:
+    """Describe the selected distribution independently of legacy column names.
+
+    Parameters
+    ----------
+    response_type : str
+        Resolved response, including legacy and point-only outputs.
+    group : str
+        Prior or posterior draw group.
+    quantity : str
+        Quantity reported in the prediction columns.
+    has_draws : bool
+        Whether the export supplies interval bounds.
+    ci_kind : str
+        Interval construction when bounds are present.
+    ci_prob : float
+        Probability mass of each interval.
+    """
+    return {
+        "response_type": response_type,
+        "group": group,
+        "quantity": quantity,
+        "interval_kind": ci_kind if has_draws else None,
+        "interval_probability": ci_prob if has_draws else None,
+    }
+
+
+@dataclass(frozen=True)
+class GapView:
+    """Common vocabulary for observed-minus-counterfactual figures and exports."""
+
+    response: str
+    quantity: str
+    title: str
+    uncertainty: str
+
+    def metadata(self, group: str, has_draws: bool, hdi_prob: float) -> dict[str, Any]:
+        """Label each reported quantity, including the fixed observed side.
+
+        Parameters
+        ----------
+        group : str
+            Prior or posterior draw group.
+        has_draws : bool
+            Whether the export includes HDI columns.
+        hdi_prob : float
+            Mass of the pointwise highest-density intervals.
+        """
+        return dict(
+            **response_metadata(
+                response_type=self.response,
+                group=group,
+                quantity=self.quantity,
+                has_draws=has_draws,
+                ci_kind="hdi",
+                ci_prob=hdi_prob,
+            ),
+            effect_quantity=f"observed minus {self.quantity}",
+        )
+
+
+_EXPECTED = GapView(
+    "expectation",
+    "expected baseline",
+    "Gap from expected baseline",
+    "conditional expectation (excludes observation noise)",
+)
+_PREDICTED = GapView(
+    "prediction",
+    "predictive outcome",
+    "Gap from possible untreated outcome",
+    "predictive outcome (includes observation noise)",
+)
+_SIMULATED = GapView(
+    "simulated_observation",
+    "simulated observation",
+    "Gap from simulated observation",
+    "simulated observations (legacy state-space paths, including observation noise where modelled)",
+)
+_CONDITIONAL = GapView(
+    "expectation",
+    "conditional response mean",
+    "Gap from conditional response mean",
+    "conditional response mean (may retain state innovations, excludes observation noise)",
+)
+_POINT = GapView("point", "point prediction", "Gap from point prediction", "")
+
+
+def gap_view(response_type: str | None, *, stored: str = "expectation") -> GapView:
+    """Resolve labels from declared provenance, never from equality of samples.
+
+    Parameters
+    ----------
+    response_type : str or None
+        Requested view. Omit the selector to preserve the stored response.
+    stored : str
+        Response declared by the adapter for the stored draws.
+    """
+    if response_type is not None:
+        if check_response_type(response_type) == "prediction":
+            return _PREDICTED
+        if stored == "simulated_observation":
+            raise ValueError(
+                "StateSpaceTimeSeries does not expose a separate expected response. "
+                "Omit response_type to view the stored simulated observations."
+            )
+    return {
+        "simulated_observation": _SIMULATED,
+        "conditional": _CONDITIONAL,
+        "expectation": _EXPECTED,
+        "point": _POINT,
+    }[stored]
 
 
 def check_response_type(response_type: str) -> ResponseType:
@@ -85,6 +208,7 @@ def annotation_text(
     response_type: str,
     group: Literal["prior", "posterior"] = "posterior",
     target: str = "outcome",
+    gap: GapView | None = None,
     ci_prob: float,
     ci_kind: str,
     kind: str,
@@ -96,6 +220,8 @@ def annotation_text(
 
     Parameters
     ----------
+    gap : GapView, optional
+        Provenance of a historical counterfactual comparison.
     target : str
         Predictive quantity named in the note: outcome or difference.
     group : {"prior", "posterior"}
@@ -125,7 +251,16 @@ def annotation_text(
         show_response_annotation is None and (not has_draws or kind != "ribbon")
     ):
         return None
-    if not has_draws:
+    if gap is not None and has_draws:
+        note = "Mean lines"
+        if kind == "ribbon":
+            note += f" and pointwise {ci_prob * 100:g}% {ci_kind.upper()}s"
+        note += f" · {group} {gap.uncertainty}."
+        if group == "posterior":
+            note += f" Gap = observed − {gap.quantity}. Totals sum each path."
+        else:
+            note += " Prior plausibility check."
+    elif not has_draws:
         note = "Point prediction (no observation-noise interval)."
     else:
         checked = check_response_type(response_type)
@@ -155,6 +290,7 @@ def finish_response_plot(
     response_type: str,
     group: Literal["prior", "posterior"] = "posterior",
     target: str = "outcome",
+    gap: GapView | None = None,
     ci_prob: float,
     ci_kind: str,
     kind: str,
@@ -169,6 +305,8 @@ def finish_response_plot(
         Figure to annotate.
     axes : Any
         Axes returned with the figure, unchanged.
+    gap : GapView, optional
+        Provenance of a historical counterfactual comparison.
     target : str
         Predictive quantity named in the note: outcome or difference.
     group : {"prior", "posterior"}
@@ -196,12 +334,14 @@ def finish_response_plot(
         response_type=response_type,
         group=group,
         target=target,
+        gap=gap,
         ci_prob=ci_prob,
         ci_kind=ci_kind,
         kind=kind,
         has_draws=has_draws,
         show_response_annotation=show_response_annotation,
-        width_inches=fig.get_figwidth() * 0.98,
+        # Leave room for renderer-specific font hinting beyond TextToPath metrics.
+        width_inches=fig.get_figwidth() * 0.94,
     )
     if note is None:
         return fig, axes

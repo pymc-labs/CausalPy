@@ -80,7 +80,8 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
     group_variable_name : str
         Name of the data column for the group variable.
     post_treatment_variable_name : str, optional
-        Name of the data column indicating post-treatment period.
+        Name of the data column indicating the post-treatment period.
+        Must be coded 0/1 or boolean; ``1`` and ``True`` are the post period.
         Defaults to "post_treatment".
     model : PyMCModel or RegressorMixin, optional
         A PyMC model for difference in differences. Defaults to
@@ -221,12 +222,12 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
 
         # predicted outcome for counterfactual. This is given by removing the influence
         # of the interaction term between the group and the post_treatment variable
+        treated = self.data.query(f"{self.group_variable_name} == 1")
+        # 1 and True are the post period for a dummy-coded column. Do not
+        # select with query("... == True"): that expression also matches the
+        # numeric code 1, so any other coding would store the wrong period.
         x_pred_counterfactual = (
-            self.data
-            # just the treated group
-            .query(f"{self.group_variable_name} == 1")
-            # just the treatment period(s)
-            .query(f"{self.post_treatment_variable_name} == True")
+            treated.loc[treated[self.post_treatment_variable_name].eq(1)]
             # drop the outcome variable
             .drop(self.outcome_variable_name, axis=1)
             # We may have multiple units per time point, we only want one time point
@@ -292,6 +293,24 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                 f"""The grouping variable {self.group_variable_name} should be dummy
                 coded. Consisting of 0's and 1's only."""
             )
+        self._validate_post_treatment_coding()
+
+    def _validate_post_treatment_coding(self) -> None:
+        """Require the post-treatment column to be 0/1 or boolean.
+
+        ``1`` and ``True`` are the post period. Any other coding, including
+        ``"pre"`` / ``"post"``, is rejected before prediction so the stored
+        counterfactual cannot be the wrong period.
+        """
+        column = self.post_treatment_variable_name
+        series = self.data[column]
+        if _is_variable_dummy_coded(series):
+            return
+        observed = sorted(repr(level) for level in set(series))
+        raise DataException(
+            f"The post-treatment variable '{column}' must be coded 0/1 or "
+            f"boolean. Observed levels: {observed}."
+        )
 
     def _validate_formula_interaction_terms(self) -> None:
         """
@@ -630,7 +649,7 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                 plot_hdi_kwargs={"color": "C0"},
                 label="Control group",
             )
-            handles = [(h_line, h_patch)]
+            handles = [tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)]
             labels = ["Control group"]
 
             # Plot model fit to treatment group
@@ -643,7 +662,9 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                 plot_hdi_kwargs={"color": "C1"},
                 label="Treatment group",
             )
-            handles.append((h_line, h_patch))
+            handles.append(
+                tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)
+            )
             labels.append("Treatment group")
 
             # Plot counterfactual - post-test for treatment group IF no treatment
@@ -674,7 +695,9 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                     plot_hdi_kwargs={"color": "C2"},
                     label="Counterfactual",
                 )
-                handles.append((h_line, h_patch))
+                handles.append(
+                    tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)
+                )
                 labels.append("Counterfactual")
         else:
             # Plot raw data
@@ -716,52 +739,66 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                 label="counterfactual",
             )
 
-        # arrow to label the causal impact: drawn between the counterfactual
-        # and the post-period treatment-group expectation (posterior means for
-        # containers with draws; the point estimates coincide for singletons)
-        y_pred_treatment_scalar = _as_scalar(
-            expectation_bundle.scenario_treated.prediction.isel(obs_ind=1).mean().data
-        )
-        y_pred_counterfactual_scalar = _as_scalar(
-            expectation_bundle.scenario_counterfactual.prediction.mean().data
-        )
-        if with_uncertainty:
-            # Note that we force to be float to avoid a type error using np.ptp
-            # with boolean values
-            time_values = np.array(
-                x_pred_treatment[self.time_variable_name].values
-            ).astype(float)
-            arrow_x = np.max(time_values) + 0.1 * np.ptp(time_values)
-            arrow_style = "<-"
-        else:
-            arrow_x = 1.05
-            arrow_style = "<->"
-        ax.annotate(
-            "",
-            xy=(arrow_x, y_pred_counterfactual_scalar),
-            xycoords="data",
-            xytext=(arrow_x, y_pred_treatment_scalar),
-            textcoords="data",
-            arrowprops={"arrowstyle": arrow_style, "color": "green", "lw": 3},
-        )
-        ax.annotate(
-            "causal\nimpact",
-            xy=(
-                arrow_x,
-                float(np.mean([y_pred_counterfactual_scalar, y_pred_treatment_scalar])),
-            ),
-            xycoords="data",
-            xytext=(5, 0),
-            textcoords="offset points",
-            color="green",
-            va="center",
-        )
+        # The labeled arrow is the interaction contrast only for one post
+        # period. Match the treated prediction at that post time: obs_ind
+        # follows time order, so a fixed index is not the post row. With
+        # more than one post period, omit the arrow. causal_impact stays
+        # the coefficient. Use the stored expectations for the arrow.
+        if len(x_pred_counterfactual) == 1:
+            post_time = x_pred_counterfactual[self.time_variable_name].iloc[0]
+            treated_at_post = x_pred_treatment[self.time_variable_name].eq(post_time)
+            post_position = int(np.flatnonzero(treated_at_post.to_numpy())[0])
+            y_pred_treatment_scalar = _as_scalar(
+                expectation_bundle.scenario_treated.prediction.isel(
+                    obs_ind=post_position
+                )
+                .mean()
+                .data
+            )
+            y_pred_counterfactual_scalar = _as_scalar(
+                expectation_bundle.scenario_counterfactual.prediction.mean().data
+            )
+            if with_uncertainty:
+                # Note that we force to be float to avoid a type error using np.ptp
+                # with boolean values
+                time_values = np.array(
+                    x_pred_treatment[self.time_variable_name].values
+                ).astype(float)
+                arrow_x = np.max(time_values) + 0.1 * np.ptp(time_values)
+                arrow_style = "<-"
+            else:
+                arrow_x = 1.05
+                arrow_style = "<->"
+            ax.annotate(
+                "",
+                xy=(arrow_x, y_pred_counterfactual_scalar),
+                xycoords="data",
+                xytext=(arrow_x, y_pred_treatment_scalar),
+                textcoords="data",
+                arrowprops={"arrowstyle": arrow_style, "color": "green", "lw": 3},
+            )
+            ax.annotate(
+                "expected\ncontrast"
+                if response_type == "prediction"
+                else "causal\nimpact",
+                xy=(
+                    arrow_x,
+                    float(
+                        np.mean([y_pred_counterfactual_scalar, y_pred_treatment_scalar])
+                    ),
+                ),
+                xycoords="data",
+                xytext=(5, 0),
+                textcoords="offset points",
+                color="green",
+                va="center",
+            )
 
         # formatting
         if with_uncertainty:
             ax.set(
                 xticks=x_pred_treatment[self.time_variable_name].values,
-                title=self._causal_impact_summary_stat(round_to),
+                title=f"{self._causal_impact_summary_stat(round_to)} (group-by-post coefficient)",
             )
             ax.legend(
                 handles=(h_tuple for h_tuple in handles),
@@ -774,7 +811,7 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                 xlim=[-0.05, 1.1],
                 xticks=[0, 1],
                 xticklabels=["pre", "post"],
-                title=f"Causal impact = {round_num(causal_impact_value, round_to)}",
+                title=f"Group-by-post coefficient = {round_num(causal_impact_value, round_to)}",
             )
             ax.legend(fontsize=LEGEND_FONT_SIZE)
         return finish_response_plot(
@@ -881,8 +918,13 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes
+
+        Raises
+        ------
+        ValueError
+            If the OLS design matrix is rank deficient or the fit has no residual degrees of freedom.
         """
         bundle = self._require_bundle(group)
         if self._model_backend.is_bayesian:

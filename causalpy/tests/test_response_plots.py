@@ -209,7 +209,7 @@ def test_its_predictive_export_and_render_share_aligned_draw_trajectories(monkey
 
     monkeypatch.setattr(module, "plot_posterior_over_x", capture)
     fig, axes = experiment.plot(response_type="prediction", ci_prob=0.5, show=False)
-    assert "Predictive difference" in axes[1].get_title()
+    assert axes[1].get_title() == "Gap from possible untreated outcome"
     assert any(
         np.array_equal(draws.values, selected.impact_post.values) for draws in plotted
     )
@@ -479,8 +479,7 @@ def test_equal_poisson_samples_do_not_disable_observation_noise():
 
 @pytest.mark.parametrize("ci_kind", ["hdi", "eti"])
 def test_singleton_marker_renders_requested_interval_endpoints(ci_kind):
-    from causalpy.experiments.interrupted_time_series import InterruptedTimeSeries
-    from causalpy.plot_utils import _interval_bound_values
+    from causalpy.plot_utils import _draw_singleton_hdi_marker, _interval_bound_values
 
     draws = xr.DataArray(
         np.array([0, 0, 0, 0, 2, 3, 5, 9]).reshape(1, 8, 1),
@@ -488,7 +487,7 @@ def test_singleton_marker_renders_requested_interval_endpoints(ci_kind):
     )
     expected = _interval_bound_values([0], draws, ci_prob=0.5, ci_kind=ci_kind)
     fig, ax = plt.subplots()
-    errorbar = InterruptedTimeSeries._draw_singleton_hdi_marker(
+    errorbar = _draw_singleton_hdi_marker(
         ax, [0], draws, color="C0", hdi_prob=0.5, ci_kind=ci_kind
     )
     segment = errorbar.lines[2][0].get_segments()[0]
@@ -741,8 +740,11 @@ def test_difference_artist_labels_survive_legend_regeneration(
 ):
     experiment = outcome_experiment
     figure, axes = experiment.plot(response_type=response_type, show=False)
-    expected = (
-        "Predictive difference" if response_type == "prediction" else "Causal impact"
+    expected = "Observed gap"
+    assert axes[1].get_title() == (
+        "Gap from possible untreated outcome"
+        if response_type == "prediction"
+        else "Gap from expected baseline"
     )
     for axis in axes[:2]:
         _handles, labels = axis.get_legend_handles_labels()
@@ -751,4 +753,124 @@ def test_difference_artist_labels_survive_legend_regeneration(
         assert expected in [text.get_text() for text in axis.get_legend().get_texts()]
         if response_type == "prediction":
             assert all("causal" not in label.lower() for label in labels)
+    plt.close(figure)
+
+
+@pytest.mark.parametrize("outcome_experiment", ["its", "synthetic"], indirect=True)
+def test_gap_export_identifies_target_and_interval(outcome_experiment):
+    experiment = outcome_experiment
+    for group in ("prior", "posterior"):
+        for selection, quantity in (
+            ("expectation", "expected baseline"),
+            ("prediction", "predictive outcome"),
+        ):
+            frame = experiment.get_plot_data(
+                group=group, response_type=selection, hdi_prob=0.5
+            )
+            assert frame.attrs["quantity"] == quantity
+            assert frame.attrs["effect_quantity"] == f"observed minus {quantity}"
+            assert frame.attrs["response_type"] == selection
+            assert frame.attrs["group"] == group
+            assert frame.attrs["interval_kind"] == "hdi"
+            assert frame.attrs["interval_probability"] == 0.5
+
+
+@pytest.mark.parametrize("outcome_experiment", ["its", "synthetic"], indirect=True)
+def test_gap_views_render_non_ribbon_legends(outcome_experiment):
+    for kind in ("histogram", "spaghetti"):
+        figure, axes = outcome_experiment.plot(
+            response_type="prediction",
+            kind=kind,
+            show_response_annotation=True,
+            show=False,
+        )
+        figure.canvas.draw()
+        assert "predictive outcome" in figure.texts[0].get_text()
+        assert "%" not in figure.texts[0].get_text()
+        assert "Observed gap" in [
+            label.get_text() for label in axes[0].get_legend().get_texts()
+        ]
+        plt.close(figure)
+
+
+@pytest.mark.parametrize("dimension", ["obs_ind", "treated_units"])
+def test_its_rejects_misaligned_predictive_coordinates(monkeypatch, dimension):
+    data = pd.DataFrame({"t": range(8), "y": np.arange(8) + 2.0})
+    experiment = cp.InterruptedTimeSeries(
+        data, 4, formula="y ~ 1 + t", model=LinearRegression()
+    ).fit()
+
+    def misaligned(X, out_of_sample=False, **kwargs):
+        draws = experiment._model_backend.predict(X)
+        if not out_of_sample:
+            return draws
+        if dimension == "obs_ind":
+            return draws.isel(obs_ind=slice(None, None, -1))
+        return draws.assign_coords(treated_units=["wrong"])
+
+    monkeypatch.setattr(experiment._model_backend, "predict_response", misaligned)
+    for method in (experiment.get_plot_data, experiment.plot):
+        with pytest.raises(ValueError, match=dimension):
+            method(response_type="prediction")
+
+
+def test_single_post_synthetic_control_intervals_match_export(monkeypatch):
+    data = pd.DataFrame(
+        {"a": range(8), "b": np.arange(8) + 2, "treated": np.arange(8) + 1.0}
+    )
+    experiment = cp.SyntheticControl(
+        data,
+        7,
+        control_units=["a", "b"],
+        treated_units=["treated"],
+        model=LinearRegression(),
+    ).fit()
+
+    def noisy(X, **kwargs):
+        mean = experiment._model_backend.predict(X).isel(draw=0, drop=True)
+        noise = xr.DataArray(
+            np.arange(-4, 5, dtype=float), dims="draw", coords={"draw": range(9)}
+        )
+        return (mean + noise).transpose("chain", "draw", "obs_ind", "treated_units")
+
+    monkeypatch.setattr(experiment._model_backend, "predict_response", noisy)
+    frame = experiment.get_plot_data(response_type="prediction", hdi_prob=0.5)
+    figure, axes = experiment.plot(response_type="prediction", ci_prob=0.5, show=False)
+    figure.canvas.draw()
+    for axis, prefix in zip(axes, ("pred", "impact", "impact"), strict=True):
+        segment = axis.containers[0].lines[2][0].get_segments()[0]
+        bounds = frame.iloc[-1][[f"{prefix}_hdi_lower_50", f"{prefix}_hdi_upper_50"]]
+        assert bounds.iloc[0] < bounds.iloc[1]
+        np.testing.assert_allclose(segment[:, 1], bounds)
+    assert "Observed gap" not in [
+        label.get_text() for label in axes[0].get_legend().get_texts()
+    ]
+    plt.close(figure)
+
+
+@pytest.mark.parametrize("method", ["its", "synthetic"])
+def test_prior_singleton_post_interval_is_visible(method, mock_pymc_sample):
+    data = pd.DataFrame(
+        {"a": range(8), "b": np.arange(8) + 2, "treated": np.arange(8) + 1.0}
+    )
+    if method == "its":
+        experiment = cp.InterruptedTimeSeries(
+            data, 7, formula="treated ~ 1 + a", model=cp.pymc_models.LinearRegression()
+        )
+    else:
+        experiment = cp.SyntheticControl(
+            data,
+            7,
+            control_units=["a", "b"],
+            treated_units=["treated"],
+            model=cp.pymc_models.WeightedSumFitter(),
+        )
+    experiment.sample_prior_predictive()
+    figure, axes = experiment.plot(group="prior", ci_kind="eti", show=False)
+    figure.canvas.draw()
+    assert len(axes) == 1
+    assert len(axes[0].containers) == 1
+    interval = axes[0].containers[0].lines[2][0].get_segments()[0]
+    expected = np.quantile(experiment.prior_result.predictions_post, [0.03, 0.97])
+    np.testing.assert_allclose(interval[:, 1], expected)
     plt.close(figure)

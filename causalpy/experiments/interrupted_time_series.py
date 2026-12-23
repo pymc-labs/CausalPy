@@ -33,6 +33,7 @@ from causalpy.date_utils import (
 from causalpy.experiments._response_type import (
     check_response_type,
     finish_response_plot,
+    gap_view,
     quantity_for,
 )
 from causalpy.experiments._results import CausalResult
@@ -40,7 +41,7 @@ from causalpy.experiments.model_adapter import build_coords
 from causalpy.formula_utils import build_design_matrices, build_formula_matrices
 from causalpy.input_data import DataFrameLike, to_pandas_with_time_index
 from causalpy.plot_utils import (
-    _interval_bound_values,
+    _draw_singleton_hdi_marker,
     _PosteriorPlotStyle,
     format_r2_score,
     get_hdi_to_df,
@@ -94,9 +95,9 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
         DatetimeIndex or numeric (integer/float), with unique values in
         monotonically increasing order. Dataframes from other libraries have no
         index, so those callers must pass ``time_column``.
-    treatment_time : Union[int, float, pd.Timestamp]
+    treatment_time : Union[int, float, pandas.Timestamp]
         The time when treatment occurred, should be in reference to the data index.
-        Must match the index type (DatetimeIndex requires pd.Timestamp).
+        Must match the index type (DatetimeIndex requires :class:`pandas.Timestamp`).
         **INCLUSIVE**: Observations at exactly ``treatment_time`` are included in the
         post-intervention period (uses ``>=`` comparison).
     formula : str
@@ -108,7 +109,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
         ``pymc_forecast`` forecasting model can serve as the counterfactual
         backend (requires the optional ``pymc-forecast`` dependency); see
         :mod:`causalpy.pymc_forecast_models` for when to prefer it.
-    treatment_end_time : Union[int, float, pd.Timestamp], optional
+    treatment_end_time : Union[int, float, pandas.Timestamp], optional
         The time when treatment ended, enabling three-period analysis. Must be
         greater than ``treatment_time`` and within the data range. If None (default),
         the analysis assumes a permanent intervention (two-period design).
@@ -133,7 +134,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
 
     **Estimate extraction**
 
-    The model is fitted to pre-intervention observations and predicts the untreated trajectory after the intervention. Pointwise impact is the observed post-intervention outcome minus that one-sided counterfactual prediction, and cumulative impact is its running sum. Bayesian backends subtract the posterior conditional expectation ``mu`` rather than noisy posterior-predictive draws ``y_hat``; OLS subtracts its point prediction.
+    The model is fitted to pre-intervention observations and predicts the untreated trajectory after the intervention. Pointwise impact is the observed post-intervention outcome minus that one-sided counterfactual prediction, and cumulative impact is its running sum. Regression models store gaps from the conditional expected response ``mu``. Native state space stores simulated observations under both ``mu`` and ``y_hat``. Optional forecast models can condition their mean on a sampled state path, retaining process innovations. OLS subtracts its point prediction.
 
     This fit-predict-subtract procedure is a reduced-form estimator. From a Bayesian structural perspective, the same impact can be viewed as the response to an intervention shock in a state-space model of the outcome series; see the knowledgebase page on structural causal models for the reduced-form versus structural distinction.
 
@@ -348,11 +349,11 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
 
         Parameters
         ----------
-        data : pd.DataFrame
+        data : pandas.DataFrame
             The experiment data.
-        treatment_time : int, float, or pd.Timestamp
+        treatment_time : int, float, or pandas.Timestamp
             Start of the treatment period.
-        treatment_end_time : int, float, pd.Timestamp, or None, default None
+        treatment_end_time : int, float, pandas.Timestamp, or None, default None
             Optional end of the treatment period for three-period designs.
         """
         if not data.index.is_unique or not data.index.is_monotonic_increasing:
@@ -580,8 +581,8 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
     ) -> CausalResult:
         """Return ``bundle`` or a draw-only copy using posterior predictive draws.
 
-        The stored result is not mutated. ``"expectation"`` is the stored
-        conditional mean. ``"prediction"`` re-predicts ``y_hat`` on the same
+        The stored result is not mutated. The stored path may be a legacy
+        simulation. ``"prediction"`` re-predicts ``y_hat`` on the same
         design matrices and rebuilds impact as observed minus that draw.
         """
         if check_response_type(response_type) == "expectation":
@@ -597,6 +598,17 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
             group=group,
             out_of_sample=True,
         )
+        # Plot lines use positional time coordinates. Do not let xarray reorder
+        # only the subtraction, leaving the prediction on a different date.
+        for design, prediction in (
+            (self.pre_design, pre_pred),
+            (self.post_design, post_pred),
+        ):
+            for dim in ("obs_ind", "treated_units"):
+                if not design["y"][dim].equals(prediction[dim]):
+                    raise ValueError(
+                        f"Predictive {dim} coordinates must match the observations in order."
+                    )
         impact_pre = (self.pre_design["y"] - pre_pred).squeeze("treated_units")
         impact_post = (self.post_design["y"] - post_pred).squeeze("treated_units")
         return replace(
@@ -617,7 +629,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
         kind: Literal["ribbon", "histogram", "spaghetti"] = "ribbon",
         ci_kind: Literal["hdi", "eti"] = "hdi",
         num_samples: int = 50,
-        response_type: Literal["expectation", "prediction"] = "expectation",
+        response_type: Literal["expectation", "prediction"] | None = None,
         show_response_annotation: bool | None = None,
         figsize: tuple[float, float] = (7, 8),
         show: bool = True,
@@ -656,7 +668,10 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
         num_samples : int, optional
             Number of posterior draws when ``kind="spaghetti"``. Defaults
             to 50. Ignored for other kinds.
-        response_type : {"expectation", "prediction"}, default "expectation"
+        response_type : {"expectation", "prediction"} or None, default None
+            Omit for the stored response. Native state-space fits store
+            simulated observations and reject both explicit requests.
+            Forecast-model means can condition on sampled innovations.
             Which quantity the uncertainty bands represent.
             ``"expectation"`` uses the conditional mean ``mu`` and excludes
             observation noise. ``"prediction"`` uses predictive
@@ -704,54 +719,6 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
             figsize=figsize,
         )
 
-    @staticmethod
-    def _draw_singleton_hdi_marker(
-        ax: plt.Axes,
-        x: Any,
-        Y: xr.DataArray,
-        color: str,
-        hdi_prob: float = HDI_PROB,
-        ci_kind: Literal["hdi", "eti"] = "hdi",
-    ) -> Any:
-        """Overlay a median dot + selected interval errorbar for a single post-period datum.
-
-        When ``plot_posterior_over_x`` is called with ``kind="ribbon"`` and
-        HDI intervals, ``arviz.plot_hdi`` renders a degenerate zero-area polygon
-        when the post-period contains a single observation, so neither the median
-        line nor the HDI ribbon is visible. Drawing an explicit point and errorbar
-        makes both the central tendency and the uncertainty plain to read in that
-        edge case. Returns the matplotlib ``ErrorbarContainer`` so callers can use
-        it as a legend handle.
-        """
-        Y_plot = Y
-        if "treated_units" in Y_plot.dims:
-            Y_plot = Y_plot.isel(treated_units=0)
-        if "obs_ind" in Y_plot.dims and Y_plot.sizes["obs_ind"] != 1:
-            msg = (
-                "Singleton HDI marker requires exactly one obs_ind; "
-                f"got size {Y_plot.sizes['obs_ind']}"
-            )
-            raise ValueError(msg)
-        median = float(np.asarray(Y_plot.median(("chain", "draw")).values).item())
-        if "obs_ind" not in Y_plot.dims:
-            Y_plot = Y_plot.expand_dims(obs_ind=[0])
-        lower, upper = _interval_bound_values(
-            x, Y_plot, ci_prob=hdi_prob, ci_kind=ci_kind
-        )
-        midpoint = (lower + upper) / 2
-        half_width = (upper - lower) / 2
-        ax.plot(x, [median], "o", color=color, zorder=3)
-        return ax.errorbar(
-            x,
-            midpoint,
-            yerr=half_width,
-            fmt="none",
-            color=color,
-            ecolor=color,
-            capsize=4,
-            zorder=3,
-        )
-
     def _plot(
         self,
         *,
@@ -761,7 +728,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
         kind: Literal["ribbon", "histogram", "spaghetti"] = "ribbon",
         ci_kind: Literal["hdi", "eti"] = "hdi",
         num_samples: int = 50,
-        response_type: Literal["expectation", "prediction"] = "expectation",
+        response_type: Literal["expectation", "prediction"] | None = None,
         show_response_annotation: bool | None = None,
         figsize: tuple[float, float] = (7, 8),
         **kwargs: Any,
@@ -790,9 +757,11 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
         figsize : tuple of (float, float), optional
             Width and height of the figure in inches. Defaults to ``(7, 8)``.
         """
+        stored = self._require_bundle(group)
+        gap = gap_view(response_type, stored=self._model_backend.stored_response)
         bundle = self._bundle_for_response(
-            self._require_bundle(group),
-            response_type=response_type,
+            stored,
+            response_type="expectation" if response_type is None else response_type,
             group=group,
         )
         style: _PosteriorPlotStyle = {
@@ -810,7 +779,8 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 fig,
                 ax,
                 group=group,
-                response_type=response_type,
+                response_type=gap.response,
+                gap=gap,
                 ci_prob=ci_prob,
                 ci_kind=ci_kind,
                 kind=kind,
@@ -818,8 +788,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 has_draws=has_draws,
             )
 
-        predictive = response_type == "prediction"
-        impact_label = "Predictive difference" if predictive else "Causal impact"
+        impact_label = "Observed gap"
         counterfactual_label = "Counterfactual"
         pre_pred_all = bundle.predictions_pre
         post_pred_all = bundle.predictions_post
@@ -844,7 +813,9 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 **style,
                 plot_hdi_kwargs={"color": "C0"},
             )
-            handles.append((h_line, h_patch))
+            handles.append(
+                tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)
+            )
             labels.append("Pre-intervention period")
 
             (h,) = ax[0].plot(
@@ -870,7 +841,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 # errorbar so the counterfactual is still visible. Use the
                 # errorbar artist itself as the legend handle so the legend
                 # matches what is actually drawn.
-                errbar = self._draw_singleton_hdi_marker(
+                errbar = _draw_singleton_hdi_marker(
                     ax[0],
                     self.datapost.index,
                     post_pred,
@@ -880,7 +851,9 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 )
                 handles.append(errbar)
             else:
-                handles.append((h_line, h_patch))
+                handles.append(
+                    tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)
+                )
             labels.append(counterfactual_label)
 
             ax[0].plot(self.datapost.index, post_y, "k.", zorder=3)
@@ -941,7 +914,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 plot_hdi_kwargs={"color": "C1"},
             )
             if single_post_obs and kind == "ribbon":
-                self._draw_singleton_hdi_marker(
+                _draw_singleton_hdi_marker(
                     ax[1],
                     self.datapost.index,
                     bundle.impact_post,
@@ -967,10 +940,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
             alpha=0.25,
             label=impact_label,
         )
-        ax[1].set(
-            title="Predictive difference" if predictive else "Causal Impact",
-            ylabel="Difference" if predictive else "",
-        )
+        ax[1].set_title(gap.title)
 
         # BOTTOM PLOT -----------------------------------------------
         if with_uncertainty:
@@ -982,7 +952,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 plot_hdi_kwargs={"color": "C1"},
             )
             if single_post_obs and kind == "ribbon":
-                self._draw_singleton_hdi_marker(
+                _draw_singleton_hdi_marker(
                     ax[2],
                     self.datapost.index,
                     bundle.impact_post_cumulative,
@@ -997,12 +967,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 c="k",
             )
         ax[2].axhline(y=0, c="k")
-        ax[2].set(
-            title="Cum. predictive difference"
-            if predictive
-            else "Cumulative Causal Impact",
-            ylabel="Cum.\ndifference" if predictive else "",
-        )
+        ax[2].set_title("Cumulative gap since intervention")
 
         # Intervention lines. Use a thin dashed black style and a zorder just
         # below the data so the treatment marker reads as a neutral
@@ -1052,7 +1017,8 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
             fig,
             ax,
             group=group,
-            response_type=response_type,
+            response_type=gap.response,
+            gap=gap,
             ci_prob=ci_prob,
             ci_kind=ci_kind,
             kind=kind,
@@ -1095,6 +1061,15 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
             **style,
             plot_hdi_kwargs={"color": "C1"},
         )
+        if len(self.datapost.index) == 1 and style["kind"] == "ribbon":
+            _draw_singleton_hdi_marker(
+                ax,
+                self.datapost.index,
+                post_pred,
+                color="C1",
+                hdi_prob=style["ci_prob"],
+                ci_kind=style["ci_kind"],
+            )
         ax.plot(self.datapost.index, post_y, "k.", zorder=3)
         ax.axvline(x=self.treatment_time, ls="--", lw=1.5, color="k", zorder=1.5)
         if self.treatment_end_time is not None:
@@ -1120,7 +1095,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
         *,
         group: Literal["prior", "posterior"] = "posterior",
         hdi_prob: float = HDI_PROB,
-        response_type: Literal["expectation", "prediction"] = "expectation",
+        response_type: Literal["expectation", "prediction"] | None = None,
     ) -> pd.DataFrame:
         """
         Recover the data of the experiment along with the prediction and causal impact information.
@@ -1139,20 +1114,26 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
             Probability mass of the highest density interval. Defaults to the
             project-wide :data:`~causalpy.constants.HDI_PROB` (currently 0.94).
             Ignored when the prediction container has no draws.
-        response_type : {"expectation", "prediction"}, default "expectation"
+        response_type : {"expectation", "prediction"} or None, default None
+            Omit for the stored response. Native state-space fits store
+            simulated observations and reject both explicit requests.
+            Forecast-model means can condition on sampled innovations.
             Which quantity the returned prediction and impact columns use.
-            ``"prediction"`` rebuilds them from posterior predictive draws,
+            ``"prediction"`` rebuilds them from predictive draws,
             which include observation noise. Stored results stay on ``mu``.
 
         Returns
         -------
-        pd.DataFrame
+        :class:`pandas.DataFrame`
             Observed data with ``prediction`` and ``impact`` columns plus HDI
-            bounds when draws are available. Not cached on the experiment.
+            bounds when draws are available. ``DataFrame.attrs`` identifies
+            the group, response, gap and pointwise interval. Not cached on the experiment.
         """
+        stored = self._require_bundle(group)
+        gap = gap_view(response_type, stored=self._model_backend.stored_response)
         bundle = self._bundle_for_response(
-            self._require_bundle(group),
-            response_type=response_type,
+            stored,
+            response_type="expectation" if response_type is None else response_type,
             group=group,
         )
         with_uncertainty = has_posterior_draws(bundle.predictions_pre)
@@ -1193,7 +1174,9 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 post_data.index
             )
 
-        return pd.concat([pre_data, post_data])
+        frame = pd.concat([pre_data, post_data])
+        frame.attrs.update(gap.metadata(group, with_uncertainty, hdi_prob))
+        return frame
 
     def analyze_persistence(
         self,
@@ -1432,7 +1415,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes.
             The .text attribute contains a detailed multi-paragraph narrative report.
         """

@@ -34,7 +34,7 @@ from causalpy.custom_exceptions import (
     PriorPredictiveNotSupportedException,
 )
 from causalpy.pymc_forecast_models import PyMCForecastModel
-from causalpy.pymc_models import PyMCModel
+from causalpy.pymc_models import PyMCModel, StateSpaceTimeSeries
 from causalpy.skl_models import create_causalpy_compatible_class
 from causalpy.utils import _design_fingerprint, round_num
 
@@ -318,6 +318,11 @@ class ModelAdapter(ABC):
         return self.kind == "sklearn"
 
     @property
+    def stored_response(self) -> str:
+        """Identify the stored response separately from predictive capabilities."""
+        return "point" if self.is_ols else "expectation"
+
+    @property
     def supports_observation_noise(self) -> bool:
         """Whether observation-level predictive outcomes are available."""
         return False
@@ -403,7 +408,7 @@ class ModelAdapter(ABC):
 
         Returns
         -------
-        xr.DataArray
+        :class:`xarray.DataArray`
             Expected outcomes with dimensions ``("chain", "draw", "obs_ind",
             "treated_units")``.
         """
@@ -558,7 +563,7 @@ class ModelAdapter(ABC):
 
         Returns
         -------
-        pd.Series
+        :class:`pandas.Series`
             Per-treated-unit :math:`R^2` values and optional posterior
             standard deviations.
         """
@@ -639,6 +644,13 @@ class PyMCModelAdapter(ModelAdapter):
         """Whether prior draws are available."""
         idata = self._model.idata
         return idata is not None and "prior" in idata.children
+
+    @property
+    def stored_response(self) -> str:
+        """The native state-space model aliases both names to observed paths."""
+        if isinstance(self._model, StateSpaceTimeSeries):
+            return "simulated_observation"
+        return "expectation"
 
     @property
     def supports_observation_noise(self) -> bool:
@@ -755,7 +767,7 @@ class PyMCModelAdapter(ModelAdapter):
 
         Returns
         -------
-        xr.DataArray
+        :class:`xarray.DataArray`
             Forward draws of ``mu`` with canonical prediction dimensions.
 
         Notes
@@ -804,7 +816,7 @@ class PyMCModelAdapter(ModelAdapter):
             raise ValueError(f"quantity must be 'mu' or 'y_hat', got {quantity!r}")
         if quantity == "y_hat" and not self.supports_observation_noise:
             raise ValueError(
-                "This model has no observation-noise draws to show; "
+                "This model has no observation-noise draws available separately. "
                 "response_type='prediction' is unsupported."
             )
         return _extract_response(
@@ -1019,7 +1031,7 @@ class SklearnModelAdapter(ModelAdapter):
 
         Returns
         -------
-        xr.DataArray
+        :class:`xarray.DataArray`
             Point predictions with canonical prediction dimensions and
             singleton ``chain``/``draw`` dimensions.
         """
@@ -1097,7 +1109,7 @@ class SklearnModelAdapter(ModelAdapter):
 
         Returns
         -------
-        pd.Series
+        :class:`pandas.Series`
             One ``unit_{i}_r2`` entry per output. Point estimates carry no
             dispersion entries.
         """
@@ -1227,6 +1239,11 @@ class PyMCForecastAdapter(ModelAdapter):
         return "pymc-forecast"
 
     @property
+    def stored_response(self) -> str:
+        """The observation mean can condition on sampled state innovations."""
+        return "conditional"
+
+    @property
     def supports_observation_noise(self) -> bool:
         """Whether the accepted forecaster provides predictive observations."""
         return True
@@ -1237,7 +1254,7 @@ class PyMCForecastAdapter(ModelAdapter):
         return self._model.idata
 
     def sampling_diagnostics(self) -> _SamplingDiagnostics:
-        """Use the complete fit result rather than the predictive subsample."""
+        """Use the complete fit result, including sampler statistics."""
         try:
             fit_idata = self._model.fit_idata
         except (RuntimeError, AttributeError) as error:
@@ -1376,7 +1393,7 @@ class PyMCForecastAdapter(ModelAdapter):
 
         Returns
         -------
-        xr.DataArray
+        :class:`xarray.DataArray`
             Posterior draws of ``mu`` with canonical prediction dimensions.
         """
         if group != "posterior":

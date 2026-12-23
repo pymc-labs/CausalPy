@@ -21,6 +21,7 @@ CausalPy welcomes contributions from interested individuals or groups. These gui
   - [Pathway overview](#pathway-overview)
   - [Levels in detail](#levels-in-detail)
   - [Decision process](#decision-process)
+  - [GitHub Actions event policy for pull_request_target](#github-actions-event-policy-for-pull_request_target)
   - [Role expectations checklist](#role-expectations-checklist)
   - [Appendix: Quick rubric for promotion](#appendix-quick-rubric-for-promotion)
 
@@ -91,13 +92,20 @@ For more instructions see the [Pull request checklist](#pull-request-checklist).
 This is the policy enforced by [`.github/workflows/first-pr-assignment.yml`](./.github/workflows/first-pr-assignment.yml). It applies when the pull request API reports `author_association` as `FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`, or `NONE`: no commit of theirs has been merged to this repository yet. A member token sees the first two values for a new author. The workflow token sees `NONE` for those authors, and it still sees `MEMBER`, `OWNER`, `COLLABORATOR`, or `CONTRIBUTOR` for everyone else. The check uses the value that token gets. It is an automation hook, not a judgment of the person or the change.
 
 - Anyone may open an issue.
-- A first pull request is in good standing only when its author is an assignee of an issue in this repository that the pull request fixes. Being the issue author, or having commented, is not an assignment. Comment on the issue you want to work on, and wait for a maintainer to assign you. GitHub allows assigning anyone who has commented on the issue.
+- A first pull request is in good standing only when its author is an assignee of an issue in this repository that the pull request fixes. Being the issue author, or having commented, is not an assignment. Comment on the issue you want to work on, and wait for a maintainer to assign you. Pick an issue that is free: see [Which issues are free](#which-issues-are-free). GitHub allows assigning anyone who has commented on the issue.
 - "Fixes" means a GitHub closing reference, not a bare `#123`. Use a closing keyword in the pull request description or in a commit message: `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves`, or `resolved`, followed by an issue reference such as `Fixes #123`. A keyword in the title alone does not count. A bare `#123` does not count. An issue in another repository does not count.
 - The check passes if any closing issue in this repository lists the pull request author as an assignee. The login comparison is case-insensitive.
 - The check does not apply to organization members, collaborators, owners, existing contributors, or bots. After one merged pull request, GitHub records the author as `CONTRIBUTOR` and this automatic check stops. That is a known limit. Later unsolicited pull requests are still not the desired path: comment on the issue and wait for an assignment.
 - The check does not close the pull request. A real fix can arrive without the assignment. The pull request is labeled `spam?`. That label is a triage flag, not a rejection and not a claim that the author or the change is spam. A maintainer may still review it, and removes the label by hand. The workflow does not remove the label when an assignment is added later.
 
 The rule exists to keep maintainer time for work that was asked for, rather than a flood of unsolicited pull requests. An issue comment of "do not start" is cheap. A pull request runs CI, and closing it has a social cost. We want that decision recorded before the pull request exists.
+
+### Which issues are free
+
+An issue is taken when it has an assignee, or when an open pull request that closes it is listed under Development in the issue's sidebar. [This search](https://github.com/pymc-labs/CausalPy/issues?q=is%3Aissue%20is%3Aopen%20no%3Aassignee%20-linked%3Apr) lists open issues with neither. Two workflows keep this visible, and both decide only from GitHub's own fields (`author_association`, assignees, and closing references):
+
+- [`.github/workflows/assign-pr-author.yml`](./.github/workflows/assign-pr-author.yml): when an organization member, owner, or collaborator opens a pull request that closes an issue with no assignee, the workflow assigns them to that issue. It never assigns anyone else, so it does not change the first-pull-request rule above.
+- [`.github/workflows/issue-claim-reply.yml`](./.github/workflows/issue-claim-reply.yml): when someone who is not a maintainer asks to take an issue that is taken, the workflow replies once to that person, says why the issue is taken, and links to the free issues.
 
 ## Local development steps
 
@@ -327,7 +335,7 @@ When adding a new example notebook to the documentation gallery:
   uv run make typecheck
   ```
 
-  Modules that already fail are listed as `[[tool.mypy.overrides]]` entries in `pyproject.toml`, each disabling only the error codes that module currently produces. New code should not need a new entry. Removing an existing one is a welcome contribution.
+  The whole package type-checks clean, with no per-module `[[tool.mypy.overrides]]` entries in `pyproject.toml`. New code should not need one. The remaining exceptions are line-level `type: ignore` comments.
 
 ## Building the documentation locally
 
@@ -372,7 +380,7 @@ uv run make uml
 
 Releases are cut by a repo admin. The version lives in one place: `causalpy/version.py` (`__version__`). setuptools reads it dynamically (`attr = "causalpy.version.__version__"`), so `pyproject.toml` has no static version. Do not add one. The `causalpy` entry in `uv.lock` has no version field. Do not hand-add one.
 
-The bump targets refuse a pre-release or any version that is not `MAJOR.MINOR.PATCH`, including the current `1.0.0rc1`. Fix: set a release version in `causalpy/version.py` first. Do not guess a bump off a pre-release. Choosing that first release version is a separate change. These targets do not do it.
+The bump targets require a stable `MAJOR.MINOR.PATCH` version. To prepare a release candidate or the first stable release after a candidate, choose the exact version in a version-bump pull request. Use `MAJOR.MINOR.PATCHrcN` for candidates, such as `1.0.0rc2`. Run `uv lock` and include `uv.lock` only if it changes.
 
 From a clean `main` that matches `origin/main`:
 
@@ -384,13 +392,15 @@ make release-major   # 1.2.3 -> 2.0.0
 
 Each target computes the next version, creates a branch, and commits the bump there. It does not commit on `main`, push `main`, or create a tag. It runs `uv lock` and includes `uv.lock` in the commit only when that command changes the lock. It then pushes the branch and opens a pull request against `main`. The pull request names the old and new version. It also says what to do after merge. The command leaves you on the bump branch.
 
-After that pull request merges, check out the merged bump commit so local `main` matches `origin/main`, and run:
+After the version-bump pull request merges, check out the merged bump commit so local `main` matches `origin/main`, and run:
 
 ```bash
 make release-publish
 ```
 
 That tags only the merged bump with the bare version (`1.2.3`, not `v1.2.3`) and pushes only that tag with your git credentials, not `GITHUB_TOKEN`. It does not commit. It refuses if `main` is not the merged bump, if the tag already exists, or if the tag would not equal the package version. The refusal names the fix.
+
+Release candidates use the same publication path as stable versions. GitHub marks candidate releases as prereleases and excludes them from Latest. Install a particular candidate from PyPI with a pinned version such as `pip install "causalpy==1.0.0rc2"`.
 
 The tag push creates the GitHub Release with generated notes and starts the PyPI jobs in `.github/workflows/release.yml`. Those jobs listen for the tag push itself. A release created with `GITHUB_TOKEN` cannot trigger another workflow, and Actions "Run workflow" does not publish. Existing pull request and `main` push build checks stay. Test PyPI runs, then the real upload waits for approval in the `release` environment. Tag protection and that environment review stay. Non-admins cannot publish.
 
@@ -580,6 +590,16 @@ Contributions are welcome from the community. This section describes how contrib
 #### A note on Admin access
 
 Admin access is reserved for project leads and is not part of the contributor pathway. Admins handle repository settings, secrets, and GitHub Actions configuration.
+
+### GitHub Actions event policy for pull_request_target
+
+Since 2 December 2026 GitHub blocks the `pull_request_target` event by default in public repositories that have no Actions event policy ([GitHub docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)). A blocked run ends as `startup_failure` with no jobs, and `gh run view` blames the workflow file even though the file is fine. The pull request automation in `assign-pr-author.yml`, `first-pr-assignment.yml`, `pr-issue-label-sync.yml`, `pr-issue-mention.yml`, and `welcome.yml` needs this event, because it labels, comments on, and assigns pull requests from forks, and the read-only `pull_request` token cannot do that. None of these workflows checks out or runs pull request code.
+
+The policy that allows them is kept in [`.github/actions-policies/pull-request-target.json`](./.github/actions-policies/pull-request-target.json). GitHub does not read this file: an admin applies it under Settings > Actions > Policies, or with `gh api -X POST -H "X-GitHub-Api-Version: 2026-03-10" repos/pymc-labs/CausalPy/actions/policies --input .github/actions-policies/pull-request-target.json`. To change an existing policy, send `PUT repos/pymc-labs/CausalPy/actions/policies/<policy id>` with the fields to change; leaving out `workflow_path` keeps the current targeting ([REST docs](https://docs.github.com/en/rest/actions/policies)).
+
+An event policy is an allowlist for the workflows it targets. GitHub's docs say policies layer like rulesets and that organization and repository policies add to the restrictions set above them ([GitHub docs](https://docs.github.com/en/actions/how-tos/administer/control-workflow-execution#preparing-to-add-protections)). They do not say outright that every applicable policy must allow a run; that is our reading, and it is why a repository policy cannot loosen an organization one. Keep the policy scoped to these files by path, and list every event they use: `welcome.yml` also runs on `issues`. A policy that targets every workflow and allows only `pull_request_target` would block the `pull_request` and `push` runs of CI.
+
+`causalpy/tests/test_actions_event_policy.py` checks that the JSON file targets exactly the workflows that use `pull_request_target` and allows every event they use. When a workflow starts or stops using the event, or adds another event, update the JSON file in the same pull request, and have an admin apply the change after it merges.
 
 ### Role expectations checklist
 
