@@ -99,7 +99,7 @@ Renamed or deleted how-to pages must keep a **permanent** entry in `rediraffe_re
 ## Code quality checks
 
 - **Before committing**: Use `uv run prek run` during iterative edits and run `uv run prek run --all-files` before committing to ensure all checks pass (linting, formatting)
-- **Type checking**: `mypy` is intentionally **not** in `prek` — it only says anything useful when the project dependencies are importable, and a hook environment does not have them (issue #1127). Run `uv run make typecheck` (or `$CONDA_EXE run -n CausalPy make typecheck` on the conda fallback); CI runs the same target from the test job. Scope and the per-module allowlist live in `[tool.mypy]` in `pyproject.toml`.
+- **Type checking**: `mypy` is intentionally **not** in `prek` — it only says anything useful when the project dependencies are importable, and a hook environment does not have them (issue #1127). Run `uv run make typecheck` (or `$CONDA_EXE run -n CausalPy make typecheck` on the conda fallback); CI runs the same target from the test job. Scope and settings live in `[tool.mypy]` in `pyproject.toml`.
 - **Patch coverage (milestones, not every commit)**: `uv run make test-patch-cov` is intentionally **not** in `prek` — it runs the full test suite (~90s+) and requires the project environment. Run it at meaningful checkpoints when Python source or tests under `causalpy/` changed, not on every small commit:
   - A PR is ready for review, or you are about to push for CI
   - You finished a large or multi-file task touching production code

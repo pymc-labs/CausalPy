@@ -60,7 +60,7 @@ check_lint: ## Check code formatting and linting without making changes
 	ruff check .
 	ruff format --diff --check .
 
-typecheck: ## Run mypy over causalpy (scope and per-module allowlist in pyproject.toml)
+typecheck: ## Run mypy over causalpy (scope and settings in pyproject.toml)
 	mypy
 
 check-notebook-calls: ## Check notebook calls for unknown, missing, and excess arguments
