@@ -368,14 +368,31 @@ def test_label_spec_matches_policy(script_module) -> None:
 
 
 @pytest.fixture(scope="module")
-def welcome_step():
+def welcome_workflow():
     path = REPO_ROOT / ".github" / "workflows" / "welcome.yml"
-    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
+def welcome_step(welcome_workflow):
     return next(
         step
-        for step in workflow["jobs"]["welcome"]["steps"]
-        if step["name"] == "Welcome first-time issue and PR authors"
+        for step in welcome_workflow["jobs"]["welcome"]["steps"]
+        if step["name"] == "Welcome and label first-time authors"
     )
+
+
+def test_welcome_runs_with_write_permissions_on_fork_prs(welcome_workflow) -> None:
+    triggers = welcome_workflow.get("on", welcome_workflow.get(True))
+    assert triggers == {
+        "issues": {"types": ["opened"]},
+        "pull_request_target": {"types": ["opened"]},
+    }
+    assert welcome_workflow["permissions"] == {}
+    assert welcome_workflow["jobs"]["welcome"]["permissions"] == {
+        "issues": "write",
+        "pull-requests": "write",
+    }
 
 
 def test_welcome_comment_agrees_with_policy(welcome_step) -> None:
@@ -388,32 +405,90 @@ def test_welcome_comment_agrees_with_policy(welcome_step) -> None:
 
 
 @pytest.mark.parametrize(
-    ("event", "earlier_item", "already_welcomed", "message"),
+    ("event", "scenario", "actions"),
     [
-        ("issue", None, False, "ISSUE_MESSAGE"),
-        ("pull_request", None, False, "PR_MESSAGE"),
-        ("issue", {"number": 1292, "state": "closed", "pull_request": {}}, False, None),
-        ("pull_request", {"number": 1292, "state": "closed"}, False, None),
-        ("issue", None, True, None),
+        pytest.param("issue", {}, ["comment"], id="first-issue"),
+        pytest.param(
+            "pull_request", {"fork": True}, ["comment", "label"], id="first-fork-pr"
+        ),
+        pytest.param(
+            "pull_request",
+            {"association": "FIRST_TIMER"},
+            ["comment", "label"],
+            id="first-pr",
+        ),
+        pytest.param(
+            "issue",
+            {
+                "prior": {
+                    "number": 1292,
+                    "state": "closed",
+                    "pull_request": {"merged_at": "2026-12-22"},
+                }
+            },
+            [],
+            id="issue-after-merged-pr",
+        ),
+        pytest.param(
+            "pull_request",
+            {
+                "association": "FIRST_TIME_CONTRIBUTOR",
+                "prior": {"number": 1292, "state": "open"},
+            },
+            [],
+            id="pr-after-open-issue",
+        ),
+        pytest.param(
+            "pull_request",
+            {
+                "prior": {
+                    "number": 1292,
+                    "state": "closed",
+                    "pull_request": {"merged_at": None},
+                }
+            },
+            [],
+            id="pr-after-unmerged-pr",
+        ),
+        pytest.param(
+            "issue",
+            {"prior": {"number": 1292, "state": "closed"}},
+            [],
+            id="repeat-issue",
+        ),
+        pytest.param("pull_request", {"author_type": "Bot"}, [], id="bot-pr"),
+        pytest.param(
+            "issue", {"association": "CONTRIBUTOR"}, [], id="prior-code-contributor"
+        ),
+        pytest.param("issue", {"welcomed": True}, [], id="rerun-issue"),
+        pytest.param("pull_request", {"welcomed": True}, ["label"], id="retry-label"),
+        pytest.param(
+            "pull_request", {"error": "history unavailable"}, [], id="history-api-error"
+        ),
     ],
-    ids=["first-issue", "first-pr", "prior-pr", "prior-issue", "rerun"],
 )
-def test_welcome_comment_requires_first_repository_interaction(
-    welcome_step, event, earlier_item, already_welcomed, message
+def test_welcome_uses_one_decision_for_comments_and_labels(
+    welcome_step, event, scenario, actions
 ) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is needed to run the workflow script")
 
-    item = {"number": 1560, "user": {"login": "reporter"}}
+    item = {
+        "number": 1560,
+        "user": {"login": "reporter", "type": scenario.get("author_type", "User")},
+        "author_association": scenario.get("association", "NONE"),
+    }
+    if event == "pull_request":
+        item["head"] = {"repo": {"fork": scenario.get("fork", False)}}
     repo = {"owner": OWNER, "repo": REPO}
     marker = "<!-- causalpy-welcome -->"
     history = [[item, {"number": 1561}]]
-    if earlier_item is not None:
-        history.append([earlier_item])
+    if "prior" in scenario:
+        history.append([scenario["prior"]])
     comments = (
         [{"user": {"login": "github-actions[bot]"}, "body": marker}]
-        if already_welcomed
+        if scenario.get("welcomed")
         else []
     )
     result = subprocess.run(
@@ -424,7 +499,7 @@ def test_welcome_comment_requires_first_repository_interaction(
             """
             import assert from "node:assert/strict";
 
-            const { script, env, context, history, comments } = JSON.parse(process.argv[1]);
+            const { script, env, context, history, comments, historyError } = JSON.parse(process.argv[1]);
             Object.assign(process.env, env);
             const listForRepo = Symbol("listForRepo");
             const listComments = Symbol("listComments");
@@ -439,14 +514,25 @@ def test_welcome_comment_requires_first_repository_interaction(
                 ...context.repo, creator: "reporter", state: "all", per_page: 100,
               });
               for (const data of history) yield { data };
+              if (historyError) throw new Error(historyError);
             };
             const github = {
               paginate,
-              rest: { issues: { listForRepo, listComments, createComment: post => posted.push(post) } },
+              rest: { issues: {
+                listForRepo, listComments,
+                createComment: post => posted.push(["comment", post]),
+                addLabels: post => posted.push(["label", post]),
+              } },
             };
             const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-            await new AsyncFunction("context", "github", script)(context, github);
-            console.log(JSON.stringify(posted));
+            const core = { info: () => {} };
+            let error = null;
+            try {
+              await new AsyncFunction("context", "github", "core", script)(context, github, core);
+            } catch (exception) {
+              error = exception.message;
+            }
+            console.log(JSON.stringify({ posted, error }));
             """,
             json.dumps(
                 {
@@ -455,6 +541,7 @@ def test_welcome_comment_requires_first_repository_interaction(
                     "context": {"repo": repo, "payload": {event: item}},
                     "history": history,
                     "comments": comments,
+                    "historyError": scenario.get("error"),
                 }
             ),
         ],
@@ -463,18 +550,16 @@ def test_welcome_comment_requires_first_repository_interaction(
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    expected = (
-        []
-        if message is None
-        else [
-            {
-                **repo,
-                "issue_number": 1560,
-                "body": f"{marker}\n{welcome_step['env'][message]}",
-            }
-        ]
-    )
-    assert json.loads(result.stdout) == expected
+    issue = {**repo, "issue_number": 1560}
+    message = "PR_MESSAGE" if event == "pull_request" else "ISSUE_MESSAGE"
+    expected = {
+        "comment": {**issue, "body": f"{marker}\n{welcome_step['env'][message]}"},
+        "label": {**issue, "labels": ["first-time-contributor"]},
+    }
+    assert json.loads(result.stdout) == {
+        "posted": [[action, expected[action]] for action in actions],
+        "error": scenario.get("error"),
+    }
 
 
 def test_workflow_reads_association_from_the_pull_request_api() -> None:
