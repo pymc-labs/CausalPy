@@ -335,7 +335,7 @@ When adding a new example notebook to the documentation gallery:
   uv run make typecheck
   ```
 
-  Modules that already fail are listed as `[[tool.mypy.overrides]]` entries in `pyproject.toml`, each disabling only the error codes that module currently produces. New code should not need a new entry. Removing an existing one is a welcome contribution.
+  The whole package type-checks clean, with no per-module `[[tool.mypy.overrides]]` entries in `pyproject.toml`. New code should not need one. The remaining exceptions are line-level `type: ignore` comments.
 
 ## Building the documentation locally
 
