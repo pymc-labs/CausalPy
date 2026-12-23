@@ -11,7 +11,7 @@ CausalPy focuses on Bayesian inference for quasi-experimental designs. The packa
 
 ## Alternative causal inference frameworks
 
-* [DoWhy](https://github.com/py-why/dowhy) — a framework for end-to-end causal inference built around explicit causal graphs: model the DAG, identify the estimand, estimate the effect, and refute the result. The most directly comparable project to CausalPy, taking a frequentist and machine-learning approach where CausalPy takes a Bayesian one.
+* [DoWhy](https://github.com/py-why/dowhy) — a framework for specifying a causal graph, identifying the estimand, estimating the effect, and testing the robustness of the result.
 * [EconML](https://github.com/py-why/EconML) — also from the py-why ecosystem, focusing on heterogeneous treatment effect (CATE) estimation with machine-learning methods.
 * [DoubleML](https://github.com/DoubleML/doubleml-for-py) — double/debiased machine learning for treatment effect estimation.
 
@@ -24,5 +24,5 @@ CausalPy focuses on Bayesian inference for quasi-experimental designs. The packa
 ## Specialized tools
 
 * [causalnlp](https://github.com/amaiya/causalnlp) — causal inference when treatments or covariates are text.
-* [TFCausalImpact](https://github.com/google/tfcausalimpact) — a TensorFlow Probability port of Google's [CausalImpact](https://github.com/google/CausalImpact) R package, the Bayesian structural time-series approach that inspires CausalPy's interrupted time series analyses.
+* [TFCausalImpact](https://github.com/WillianFuks/tfcausalimpact) — a TensorFlow Probability implementation of the Bayesian structural time-series approach in Google's [CausalImpact](https://github.com/google/CausalImpact) R package for estimating intervention effects.
 * [PyMC-Marketing](https://github.com/pymc-labs/pymc-marketing) — a sister PyMC Labs package for Bayesian marketing mix models and customer lifetime value, sharing the same PyMC ecosystem and workflow.
