@@ -91,10 +91,13 @@ test-patch-cov: ## Run tests and fail if patch coverage versus the base branch i
 	python -m pytest --cov-report=xml --no-cov-on-fail
 	diff-cover coverage.xml --compare-branch=$(DIFF_COVER_COMPARE_BRANCH) --fail-under=$(DIFF_COVER_FAIL_UNDER) --exclude '$(DIFF_COVER_EXCLUDE)'
 
+# Fail when any command in a pipe fails: dot exits 0 on empty input.
+uml: SHELL := bash
+uml: .SHELLFLAGS := -eo pipefail -c
 uml: ## Generate UML diagrams from code
 	pyreverse -o dot --no-signatures causalpy --output-directory docs/source/_static --ignore tests
 	unflatten -l 6 -f -c 12 docs/source/_static/classes.dot | dot -Tsvg:cairo -Gbgcolor=white -o docs/source/_static/classes.svg
-	dot -Tsvg:cairo -Gbgcolor=white docs/source/_static/packages.dot -o docs/source/_static/packages.svg
+	grep -v 'style="dashed"' docs/source/_static/packages.dot | tred | dot -Grankdir=LR -Tsvg:cairo -Gbgcolor=white -o docs/source/_static/packages.svg
 	rm docs/source/_static/classes.dot docs/source/_static/packages.dot
 
 gallery: ## Regenerate index.md and thumbnails from gallery.yaml

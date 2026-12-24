@@ -368,6 +368,8 @@ Classes
 Packages
 ![](docs/source/_static/packages.svg)
 
+The packages diagram leaves out an import when a chain of other arrows already connects the two modules, so a missing arrow does not always mean "no import". Imports that pyreverse marks as type-only are not drawn.
+
 UML diagrams can be created with the command below.
 
 ```bash
