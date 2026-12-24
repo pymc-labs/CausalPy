@@ -286,6 +286,52 @@ def _plot_interval_band(
     )
 
 
+def _draw_singleton_hdi_marker(
+    ax: plt.Axes,
+    x: Any,
+    Y: xr.DataArray,
+    color: str,
+    hdi_prob: float = HDI_PROB,
+    ci_kind: Literal["hdi", "eti"] = "hdi",
+) -> Any:
+    """Overlay a median dot + selected interval errorbar for a single post-period datum.
+
+    When ``plot_posterior_over_x`` is called with ``kind="ribbon"`` and
+    HDI intervals, ``arviz.plot_hdi`` renders a degenerate zero-area polygon
+    when the post-period contains a single observation, so neither the median
+    line nor the HDI ribbon is visible. Drawing an explicit point and errorbar
+    makes both the central tendency and the uncertainty plain to read in that
+    edge case. Returns the matplotlib ``ErrorbarContainer`` so callers can use
+    it as a legend handle.
+    """
+    Y_plot = Y
+    if "treated_units" in Y_plot.dims:
+        Y_plot = Y_plot.isel(treated_units=0)
+    if "obs_ind" in Y_plot.dims and Y_plot.sizes["obs_ind"] != 1:
+        msg = (
+            "Singleton HDI marker requires exactly one obs_ind; "
+            f"got size {Y_plot.sizes['obs_ind']}"
+        )
+        raise ValueError(msg)
+    median = float(np.asarray(Y_plot.median(("chain", "draw")).values).item())
+    if "obs_ind" not in Y_plot.dims:
+        Y_plot = Y_plot.expand_dims(obs_ind=[0])
+    lower, upper = _interval_bound_values(x, Y_plot, ci_prob=hdi_prob, ci_kind=ci_kind)
+    midpoint = (lower + upper) / 2
+    half_width = (upper - lower) / 2
+    ax.plot(x, [median], "o", color=color, zorder=3)
+    return ax.errorbar(
+        x,
+        midpoint,
+        yerr=half_width,
+        fmt="none",
+        color=color,
+        ecolor=color,
+        capsize=4,
+        zorder=3,
+    )
+
+
 def _plot_ribbon(
     x: pd.DatetimeIndex | np.ndarray | pd.Index | pd.Series | ExtensionArray,
     Y: xr.DataArray,
