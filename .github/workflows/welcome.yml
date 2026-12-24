@@ -4,9 +4,8 @@ on:
   # zizmor: ignore[dangerous-triggers]
   # pull_request_target is required so this workflow can comment and label on
   # PRs from forks (the read-only pull_request token cannot write). Safe here:
-  # we never check out or execute PR contents, only call SHA-pinned actions,
-  # and the only user-controlled value (github.actor) is hoisted to env and
-  # used in a Markdown body, never in a shell or expression context.
+  # we never check out or execute PR contents. SHA-pinned actions use event
+  # values as data for API calls and Markdown, never as script source.
   pull_request_target:
     types: [opened]
   issues:
@@ -17,6 +16,8 @@ permissions: {}
 jobs:
   welcome:
     runs-on: ubuntu-latest
+    concurrency:
+      group: welcome-${{ github.event.issue.number || github.event.pull_request.number }}
     # Skip automated accounts (pre-commit-ci, dependabot, etc.) — see contributors.yml BOT_PATTERN.
     if: >-
       !contains(github.actor, '[bot]') &&
@@ -25,14 +26,12 @@ jobs:
     permissions:
       issues: write
       pull-requests: write
-    env:
-      ACTOR: ${{ github.actor }}
     steps:
-      - uses: actions/first-interaction@1c4688942c71f71d4f5502a26ea67c331730fa4d # v3.1.0
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          issue_message: |
-            👋 **Welcome to CausalPy, @${{ env.ACTOR }}!**
+      - name: Welcome and label first-time authors
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ISSUE_MESSAGE: |
+            👋 **Welcome to CausalPy, @${{ github.actor }}!**
 
             Thank you for opening your first issue! We appreciate you taking the time to post this.
 
@@ -43,8 +42,8 @@ jobs:
 
             A maintainer will take a look soon. Thanks for being part of the CausalPy community! 🎉
 
-          pr_message: |
-            👋 **Welcome to CausalPy, @${{ env.ACTOR }}!**
+          PR_MESSAGE: |
+            👋 **Welcome to CausalPy, @${{ github.actor }}!**
 
             Thank you for opening a pull request.
 
@@ -54,18 +53,40 @@ jobs:
             - ✅ Make sure all CI checks pass (tests, linting, type checking)
             - 📝 Run `prek run --all-files` locally before pushing
             - 📖 Check our [Contributing Guide](https://github.com/pymc-labs/CausalPy/blob/main/CONTRIBUTING.md) for more details
-
-      # Add label for first-time contributors on PRs
-      # FIRST_TIMER: never contributed to any GitHub repo
-      # FIRST_TIME_CONTRIBUTOR: contributed elsewhere but not to this repo
-      - name: Add first-time-contributor label
-        if: github.event_name == 'pull_request_target' && (github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR' || github.event.pull_request.author_association == 'FIRST_TIMER')
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            await github.rest.issues.addLabels({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              labels: ['first-time-contributor']
+            const pullRequest = context.payload.pull_request;
+            const item = pullRequest ?? context.payload.issue;
+            // A positive CONTRIBUTOR association at open time also catches prior direct commits.
+            if (item.user.type === 'Bot' || item.author_association === 'CONTRIBUTOR') return;
+
+            const history = github.paginate.iterator(github.rest.issues.listForRepo, {
+              ...context.repo,
+              creator: item.user.login,
+              state: 'all',
+              per_page: 100,
             });
+            // The issues endpoint includes PRs. Compare numbers so later items do not affect reruns.
+            for await (const { data } of history) {
+              const previous = data.find(entry => entry.number < item.number);
+              if (previous) {
+                core.info(`Skipping welcome because the author previously opened #${previous.number}`);
+                return;
+              }
+            }
+
+            const marker = '<!-- causalpy-welcome -->';
+            const issue = { ...context.repo, issue_number: item.number };
+            const comments = await github.paginate(github.rest.issues.listComments, issue);
+            const alreadyWelcomed = comments.some(comment =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(marker)
+            );
+            if (!alreadyWelcomed) {
+              const message = pullRequest ? process.env.PR_MESSAGE : process.env.ISSUE_MESSAGE;
+              await github.rest.issues.createComment({ ...issue, body: marker + '\n' + message });
+            }
+
+            // A missing author association is common for external authors. Use the history decision.
+            if (pullRequest) {
+              await github.rest.issues.addLabels({ ...issue, labels: ['first-time-contributor'] });
+            }
