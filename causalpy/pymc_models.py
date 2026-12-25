@@ -530,6 +530,15 @@ class PyMCModel(pm.Model):
         """Progressbar setting for posterior-predictive sampling."""
         return False
 
+    def _ppc_freeze_vars(self) -> list[str] | None:
+        """Sampled variables whose draws predictive sampling must keep.
+
+        ``None`` leaves the choice to PyMC. The data-scaled default ``y_hat`` prior stores its rate as ``pm.Data``, and PyMC warns that ``y_hat_sigma`` was implicitly frozen because it cannot tell whether that rate changed. The rate is set once, when the graph is built, so keeping the draws is correct.
+        """
+        if "y_hat_sigma_rate" in self.named_vars:
+            return ["y_hat_sigma"]
+        return None
+
     def sample_posterior(self, **kwargs: Any) -> xr.DataTree:
         """Sample the posterior phase: NUTS plus posterior predictive draws.
 
@@ -561,6 +570,7 @@ class PyMCModel(pm.Model):
             predictive = pm.sample_posterior_predictive(
                 self.idata,
                 var_names=self._ppc_var_names(),
+                freeze_vars=self._ppc_freeze_vars(),
                 progressbar=self._ppc_progressbar(),
                 random_seed=random_seed,
                 extend_inferencedata=False,
@@ -717,6 +727,7 @@ class PyMCModel(pm.Model):
             pp = pm.sample_posterior_predictive(
                 conditioning_draws,
                 var_names=["y_hat", "mu"],
+                freeze_vars=self._ppc_freeze_vars(),
                 progressbar=False,
                 random_seed=random_seed,
             )
