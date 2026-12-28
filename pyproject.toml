@@ -87,7 +87,7 @@ dev = [
     "ty==1.5.0",
     "vulture==2.16",
     # Pinned: a type checker that floats turns an untouched branch red whenever upstream ships new checks. Bump deliberately, with ``make typecheck`` re-run (issue #1127). TOML cannot share the value, so the same pin appears in the ``lint`` extra below and the two must be bumped together.
-    "mypy==2.4.1",
+    "mypy==2.5.0",
     "twine",
     "codespell",
     "nbformat",
@@ -124,7 +124,7 @@ docs = [
     "sphinxext-rediraffe",
 ]
 # The mypy pin here must match the one in the ``dev`` extra above; TOML cannot share the value, so bump both together.
-lint = ["prek", "ruff", "mypy==2.4.1"]
+lint = ["prek", "ruff", "mypy==2.5.0"]
 test = [
     "vulture==2.16",
     "pytest",
