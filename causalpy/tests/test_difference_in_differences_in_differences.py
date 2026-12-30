@@ -604,6 +604,100 @@ def test_class_is_a_tier_one_export_without_reordering_neighbors() -> None:
     assert not issubclass(DifferenceInDifferencesInDifferences, BaseExperiment)
 
 
+@pytest.mark.correctness
+def test_seeded_posterior_contrast_is_reproducible_and_non_degenerate() -> None:
+    """Identical data on disjoint units should give independent draws from the same posterior."""
+    panel = sales_frame(tiers=["none"])
+    rng = np.random.default_rng(42)
+    panel = pd.concat(
+        [
+            panel.assign(
+                unit=panel.unit + str(i), y=panel.y + rng.normal(size=len(panel))
+            )
+            for i in range(12)
+        ],
+        ignore_index=True,
+    )
+    data = pd.concat(
+        [panel, panel.assign(unit=panel.unit + "b", tier="lite")], ignore_index=True
+    )
+    settings = {
+        "random_seed": 17,
+        "chains": 1,
+        "tune": 300,
+        "draws": 1000,
+        "progressbar": False,
+        "compute_convergence_checks": False,
+    }
+    model = BayesianLinearRegression(sample_kwargs=settings.copy())
+
+    def fit():
+        return DifferenceInDifferencesInDifferences(
+            data,
+            FORMULA,
+            "t",
+            "group",
+            level_variable_name="tier",
+            reference_level="none",
+            model=model,
+        ).fit()
+
+    first, repeat = fit(), fit()
+    assert model.sample_kwargs == settings
+    assert model.prior_sample_kwargs["random_seed"] == 17
+    for level, experiment in first.experiments.items():
+        np.testing.assert_array_equal(
+            experiment.result.causal_impact,
+            repeat.experiments[level].result.causal_impact,
+        )
+    a, b = [
+        np.asarray(first.experiments[level].result.causal_impact).ravel()
+        for level in ("lite", "none")
+    ]
+    assert not np.array_equal(a, b)
+    contrast = first.contrast_draws()["lite - none"].to_numpy()
+    np.testing.assert_array_equal(contrast, a - b)
+    assert contrast.var() > 0
+    # Allow Monte Carlo error in the sample covariance of independent chains.
+    assert contrast.var() == pytest.approx(a.var() + b.var(), rel=0.2)
+
+
+def test_level_seeds_respect_both_roots_and_leave_generator_untouched() -> None:
+    """Changing the prior seed alone leaves the posterior streams intact."""
+    rng = np.random.default_rng(0)
+
+    def level_seeds(posterior_seed, prior_seed):
+        template = BayesianLinearRegression(
+            sample_kwargs={"random_seed": posterior_seed, "chains": 2},
+            prior_sample_kwargs={"random_seed": prior_seed, "draws": 20},
+        )
+        models = DifferenceInDifferencesInDifferences(
+            sales_frame(),
+            FORMULA,
+            "t",
+            "group",
+            level_variable_name="tier",
+            reference_level="none",
+            model=template,
+        )._level_models()
+        assert template.sample_kwargs == {"random_seed": posterior_seed, "chains": 2}
+        assert template.prior_sample_kwargs == {"random_seed": prior_seed, "draws": 20}
+        return (
+            [model.sample_kwargs["random_seed"] for model in models.values()],
+            [model.prior_sample_kwargs["random_seed"] for model in models.values()],
+        )
+
+    posterior, prior = level_seeds(rng, 23)
+    assert len(set(posterior)) == len(set(prior)) == 3
+    assert level_seeds(rng, 23) == (posterior, prior)
+    other_posterior, other_prior = level_seeds(rng, 42)
+    assert other_posterior == posterior
+    assert other_prior != prior
+    assert level_seeds(17, 23)[0] != posterior
+    assert rng.bit_generator.seed_seq.n_children_spawned == 0
+    assert rng.random() == np.random.default_rng(0).random()
+
+
 def test_each_level_receives_a_fresh_pymc_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

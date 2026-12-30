@@ -28,6 +28,7 @@ from matplotlib.axes import Axes
 from numpy.random import default_rng
 from numpy.typing import ArrayLike
 from patsy import PatsyError
+from pymc.util import get_random_generator
 from sklearn.base import RegressorMixin
 
 from causalpy._arviz_compat import hdi_bounds
@@ -256,7 +257,10 @@ class DifferenceInDifferencesInDifferences:
     model : PyMCModel or RegressorMixin, optional
         Template copied once per level. ``None`` uses the ordinary
         difference-in-differences default, a PyMC ``LinearRegression``.
-        The template itself is not fit.
+        The template itself is not fit. For seeded PyMC models, each
+        analyzed level gets a child seed in order of first appearance in
+        the data. Repeating the fit with the same data and seeds reproduces
+        the level draws.
     level_variable_name : str
         Name of the pretreatment third-dimension column. Every analyzed level
         must contain treated and control observations in both windows.
@@ -296,8 +300,12 @@ class DifferenceInDifferencesInDifferences:
     period and analyzed level of a drawn unit together, and refits both sides
     on that replicate. The reported estimate stays the full-sample fitted
     difference; bootstrap draws supply the interval and are not required to be
-    centered on it. Posterior draws are aligned by chain-then-draw position
-    only when no assignment unit appears in more than one analyzed level.
+    centered on it.
+
+    Pairing independent posterior draws by chain-then-draw position assumes
+    the joint posterior factorizes across levels. Disjoint assignment units
+    are necessary here, but common shocks can still induce dependence.
+    Independent random streams do not account for that dependence.
     When a unit does span levels, independent posterior draws are not a valid
     interval: fit a point-estimate model and pass ``n_bootstrap``. Mismatched
     draw counts raise :class:`~causalpy.custom_exceptions.DataException`
@@ -552,8 +560,8 @@ class DifferenceInDifferencesInDifferences:
         self._reject_independent_posterior_for_shared_units()
         self._validate_bootstrap(n_bootstrap, random_seed)
         experiments = {
-            level: self._fit_level(self._rows_for_level(level))
-            for level in self._level_order
+            level: self._fit_level(self._rows_for_level(level), model)
+            for level, model in self._level_models().items()
         }
         if n_bootstrap is None:
             effect_draws = {
@@ -639,7 +647,24 @@ class DifferenceInDifferencesInDifferences:
                 "already form the contrast; omit n_bootstrap."
             )
 
-    def _fit_level(self, frame: pd.DataFrame) -> DifferenceInDifferences:
+    def _level_models(self) -> dict[Hashable, PyMCModel | RegressorMixin | None]:
+        """Split each configured PyMC seed across levels without advancing the template RNG."""
+        models = {level: _clone_model(self.model) for level in self._level_order}
+        if isinstance(self.model, PyMCModel):
+            for name in ("sample_kwargs", "prior_sample_kwargs"):
+                seed = getattr(self.model, name).get("random_seed")
+                if seed is None:
+                    continue
+                children = get_random_generator(seed).spawn(len(models))
+                for model, child in zip(models.values(), children, strict=True):
+                    settings = dict(getattr(model, name))
+                    settings["random_seed"] = int(child.integers(2**63))
+                    setattr(model, name, settings)
+        return models
+
+    def _fit_level(
+        self, frame: pd.DataFrame, model: PyMCModel | RegressorMixin | None
+    ) -> DifferenceInDifferences:
         """Fit one ordinary difference in differences on a copied model."""
         experiment = DifferenceInDifferences(
             frame,
@@ -647,7 +672,7 @@ class DifferenceInDifferencesInDifferences:
             time_variable_name=self.time_variable_name,
             group_variable_name=self.group_variable_name,
             post_treatment_variable_name=self.post_treatment_variable_name,
-            model=_clone_model(self.model),
+            model=model,
         )
         return experiment.fit()
 
@@ -674,10 +699,8 @@ class DifferenceInDifferencesInDifferences:
             )
             for level in self._level_order:
                 subset = resampled.loc[resampled[self.level_variable_name] == level]
-                vector = _draw_vector(
-                    self._fit_level(subset).result.causal_impact,
-                    level=level,
-                )
+                fit = self._fit_level(subset, _clone_model(self.model))
+                vector = _draw_vector(fit.result.causal_impact, level=level)
                 if vector.size != 1:
                     raise ValueError(
                         "n_bootstrap is for a point-estimate model. Posterior "
