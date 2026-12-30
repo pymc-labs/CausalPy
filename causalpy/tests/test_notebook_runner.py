@@ -13,6 +13,7 @@
 #   limitations under the License.
 """Tests for resource-safe documentation notebook selection."""
 
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -147,7 +148,8 @@ def test_workflow_shards_are_exhaustive_and_non_overlapping(
     )
     notebook_job = workflow["jobs"]["notebooks"]
     strategy = notebook_job["strategy"]
-    matrix = strategy["matrix"]["include"]
+    shards = strategy["matrix"]["shard"]
+    assert strategy["matrix"] == {"shard": [1, 2, 3, 4]}
     run_step = next(
         step for step in notebook_job["steps"] if step.get("name") == "Run notebooks"
     )
@@ -155,81 +157,65 @@ def test_workflow_shards_are_exhaustive_and_non_overlapping(
     assert workflow["concurrency"]["cancel-in-progress"] is True
     assert strategy["fail-fast"] is False
     assert "max-parallel" not in strategy
-    assert {shard["collection"] for shard in matrix} == PRODUCTION_NOTEBOOK_COLLECTIONS
     assert run_step["env"] == {
-        "NOTEBOOK_COLLECTION": "${{ matrix.collection }}",
-        "NOTEBOOK_PATTERN": "${{ matrix.pattern }}",
-        "NOTEBOOK_EXCLUDE_ONE": "${{ matrix.exclude_one }}",
-        "NOTEBOOK_EXCLUDE_TWO": "${{ matrix.exclude_two }}",
+        "SHARD": "${{ matrix.shard }}",
+        "SHARD_COUNT": "${{ strategy.job-total }}",
     }
-    for expected_fragment in (
-        'args=(--collection "$NOTEBOOK_COLLECTION")',
-        'args+=(--pattern "$NOTEBOOK_PATTERN")',
-        'args+=(--exclude-pattern "$NOTEBOOK_EXCLUDE_ONE")',
-        'args+=(--exclude-pattern "$NOTEBOOK_EXCLUDE_TWO")',
-        'python scripts/run_notebooks/runner.py "${args[@]}"',
-    ):
-        assert expected_fragment in run_step["run"]
-    assert matrix == [
-        {
-            "name": "gallery-pymc",
-            "collection": "gallery",
-            "pattern": "*-pymc.ipynb",
-            "exclude_one": "",
-            "exclude_two": "",
-        },
-        {
-            "name": "gallery-sklearn",
-            "collection": "gallery",
-            "pattern": "*-sklearn.ipynb",
-            "exclude_one": "",
-            "exclude_two": "",
-        },
-        {
-            "name": "gallery-other",
-            "collection": "gallery",
-            "pattern": "",
-            "exclude_one": "*-pymc.ipynb",
-            "exclude_two": "*-sklearn.ipynb",
-        },
-        {
-            "name": "knowledgebase",
-            "collection": "knowledgebase",
-            "pattern": "",
-            "exclude_one": "",
-            "exclude_two": "",
-        },
+    command = shlex.split(run_step["run"])
+    assert command[:5] == [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "scripts/run_notebooks/runner.py",
     ]
+    assert set(notebook_collections) == PRODUCTION_NOTEBOOK_COLLECTIONS
 
-    shards: list[list[Path]] = []
-    original_get_notebooks = runner.get_notebooks
-
-    def record_selection(*args, **kwargs) -> list[Path]:
-        selected = original_get_notebooks(*args, **kwargs)
-        shards.append(selected)
-        return selected
-
-    monkeypatch.setattr(runner, "get_notebooks", record_selection)
-    for shard in matrix:
-        argv = ["--collection", shard["collection"], "--list"]
-        if shard["pattern"]:
-            argv.extend(["--pattern", shard["pattern"]])
-        for exclude_pattern in (shard["exclude_one"], shard["exclude_two"]):
-            if exclude_pattern:
-                argv.extend(["--exclude-pattern", exclude_pattern])
-        assert runner.main(argv) == 0
-    selected = [notebook for shard in shards for notebook in shard]
+    # The same filename can occur in both collections. Neither file has
+    # timing data, and each should join exactly one shard automatically.
+    (notebook_collections["gallery"] / "concepts.ipynb").touch()
     expected = [
         notebook_collections["gallery"] / "alpha-pymc.ipynb",
         notebook_collections["gallery"] / "beta-sklearn.ipynb",
+        notebook_collections["gallery"] / "concepts.ipynb",
         notebook_collections["gallery"] / "other.ipynb",
         notebook_collections["gallery"] / "pymc-introduction.ipynb",
         notebook_collections["gallery"] / "sklearn-overview.ipynb",
         notebook_collections["knowledgebase"] / "concepts.ipynb",
     ]
+    executed: list[Path] = []
 
-    assert len(selected) == len(set(selected))
-    assert sorted(selected) == sorted(expected)
+    def record_execution(path: Path, *, full: bool) -> None:
+        assert full is False
+        executed.append(path)
+
+    monkeypatch.setattr(runner, "run_notebook", record_execution)
+    for index in shards:
+        variables = {"$SHARD": str(index), "$SHARD_COUNT": str(len(shards))}
+        assert runner.main([variables.get(arg, arg) for arg in command[5:]]) == 0
+    assert sorted(executed) == sorted(expected)
+
+
+def test_shards_balance_long_notebooks_and_break_ties_deterministically(
+    notebook_collections: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notebooks = runner.get_notebooks(collections=list(notebook_collections))
+    *others, second, longest = notebooks
+    monkeypatch.setattr(
+        runner,
+        "SLOW_NOTEBOOK_SECONDS",
+        {longest.name: 240, second.name: 150, "deleted.ipynb": 500},
+    )
+    # All four shorter notebooks fit beside the second-longest one.
+    assert runner.select_shard(notebooks, 1, 2) == [longest]
+    assert runner.select_shard(notebooks[::-1], 2, 2) == [second, *others]
+
+
+@pytest.mark.parametrize("index, count", [(0, 4), (5, 4), (1, 0)])
+def test_invalid_shard_is_rejected(index: int, count: int) -> None:
+    with pytest.raises(ValueError, match="shard index"):
+        runner.select_shard([Path("example.ipynb")], index, count)
 
 
 def test_explicit_notebooks_reject_other_selectors(

@@ -37,27 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: gallery-pymc
-            collection: gallery
-            pattern: "*-pymc.ipynb"
-            exclude_one: ""
-            exclude_two: ""
-          - name: gallery-sklearn
-            collection: gallery
-            pattern: "*-sklearn.ipynb"
-            exclude_one: ""
-            exclude_two: ""
-          - name: gallery-other
-            collection: gallery
-            pattern: ""
-            exclude_one: "*-pymc.ipynb"
-            exclude_two: "*-sklearn.ipynb"
-          - name: knowledgebase
-            collection: knowledgebase
-            pattern: ""
-            exclude_one: ""
-            exclude_two: ""
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,19 +59,9 @@ jobs:
 
       - name: Run notebooks
         env:
-          NOTEBOOK_COLLECTION: ${{ matrix.collection }}
-          NOTEBOOK_PATTERN: ${{ matrix.pattern }}
-          NOTEBOOK_EXCLUDE_ONE: ${{ matrix.exclude_one }}
-          NOTEBOOK_EXCLUDE_TWO: ${{ matrix.exclude_two }}
-        run: |
-          args=(--collection "$NOTEBOOK_COLLECTION")
-          if [[ -n "$NOTEBOOK_PATTERN" ]]; then
-            args+=(--pattern "$NOTEBOOK_PATTERN")
-          fi
-          if [[ -n "$NOTEBOOK_EXCLUDE_ONE" ]]; then
-            args+=(--exclude-pattern "$NOTEBOOK_EXCLUDE_ONE")
-          fi
-          if [[ -n "$NOTEBOOK_EXCLUDE_TWO" ]]; then
-            args+=(--exclude-pattern "$NOTEBOOK_EXCLUDE_TWO")
-          fi
-          uv run --no-sync python scripts/run_notebooks/runner.py "${args[@]}"
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ strategy.job-total }}
+        run: >-
+          uv run --no-sync python scripts/run_notebooks/runner.py
+          --collection gallery --collection knowledgebase
+          --shard "$SHARD" "$SHARD_COUNT"
