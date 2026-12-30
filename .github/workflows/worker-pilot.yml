@@ -4,25 +4,128 @@ on:
   push:
     branches: [ci/1585-worker-pilot]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
-  resources:
+  pair:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        pair: [1, 2, 3, 4, 5]
+    env:
+      PAIR: ${{ matrix.pair }}
+      NUMBA_CPU_NAME: generic
     steps:
-      - name: Inspect available CPU and memory
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Prepare the locked environment and measurement script
         run: |
           lscpu
-          taskset -pc $$
-          cat /proc/self/cgroup
-          group="/sys/fs/cgroup$(awk -F: '$1=="0" {print $3}' /proc/self/cgroup)"
-          while [[ "$group" != /sys/fs/cgroup && "$group" != / ]]; do
-            echo "$group"
-            for file in cpu.max memory.max memory.current; do
-              if [[ -r "$group/$file" ]]; then echo "$file $(cat "$group/$file")"; fi
-            done
-            group=$(dirname "$group")
-          done
-          grep -E '^Mem(Total|Available):' /proc/meminfo
-          free -h
+          uv sync --locked --extra test --extra dev --python 3.12 --group pandas3
+          cat > "$RUNNER_TEMP/measure.py" <<'PY'
+          import json, os, resource, shutil, signal, subprocess, sys, time
+          from collections import Counter
+          from pathlib import Path
+          import coverage
+
+          slot = int(sys.argv[1])
+          mode = "auto" if (int(os.environ["PAIR"]) + slot) % 2 == 0 else "4"
+          root = Path(os.environ["RUNNER_TEMP"]) / "results"
+          dest = root / mode
+          dest.mkdir(parents=True)
+          group = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[1].lstrip("/")
+          assert len(os.sched_getaffinity(0)) >= 4
+          while group != Path("/sys/fs/cgroup"):
+              assert group.is_relative_to("/sys/fs/cgroup")
+              for name in ("cpu.max", "memory.max"):
+                  if (group / name).exists():
+                      limit = (group / name).read_text().split()
+                      print(group, name, limit)
+                      if limit[0] != "max":
+                          assert name == "cpu.max" and int(limit[0]) >= 4 * int(limit[1])
+              group = group.parent
+
+          def mem():
+              return int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) / 2**20
+
+          initial = low = mem()
+          print("WORKERS", mode, "available GiB", initial, flush=True)
+          assert initial >= 13
+          cache = Path.home() / ".pytensor"
+          if cache.exists():
+              shutil.move(cache, dest.parent.parent / ("previous-" + mode))
+          assert not cache.exists()
+          timings = dest / "ordinary.json"
+          cmd = [sys.executable, "-m", "pytest", "-p", "pytest_timings", "-p", "ci_metrics",
+                 "--timings-file", str(timings), "-n", mode, "--dist", "worksteal",
+                 "--durations=20", "--cov-report=", "--cov-fail-under=0", "--no-cov-on-fail"]
+          start = time.monotonic()
+          with (dest / "pytest.log").open("w") as log:
+              proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                      env=dict(os.environ, PYTHONPATH="scripts"))
+              while proc.poll() is None:
+                  low = min(low, mem())
+                  if low < 1:
+                      os.killpg(proc.pid, signal.SIGTERM)
+                      raise RuntimeError("Less than 1 GiB available")
+                  time.sleep(0.5)
+          elapsed = time.monotonic() - start
+          usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+          print("ELAPSED", elapsed, "CPU", usage.ru_utime + usage.ru_stime, "MIN_AVAILABLE_GIB", low)
+          print("\n".join((dest / "pytest.log").read_text().splitlines()[-25:]))
+          assert proc.returncode == 0
+          report = json.loads(timings.read_text())
+          print("OBSERVED", report["xdist_workers"], "OUTCOMES", Counter(t["outcome"] for t in report["tests"].values()))
+          assert report["xdist_workers"] == (2 if mode == "auto" else 4)
+          assert len(report["tests"]) == 3446
+          for path in sorted(dest.glob("ordinary.*.json")):
+              print(path.name, path.read_text().strip())
+          data = coverage.CoverageData()
+          data.read()
+          assert data.has_arcs()
+          arcs = {}
+          for filename in data.measured_files():
+              path = Path(filename).resolve().relative_to(Path.cwd())
+              if path.parts[:1] == ("causalpy",) and "tests" not in path.parts:
+                  arcs[str(path)] = sorted(data.arcs(filename) or [])
+          assert arcs and any(arcs.values())
+          print("PRODUCTION", len(arcs), sum(map(len, arcs.values())))
+          (dest / "arcs.json").write_text(json.dumps(arcs, sort_keys=True))
+          Path(".coverage").rename(dest / "coverage-data")
+          print("NUMBA_OBJECTS", len(list((cache / "numba").glob("*.nbc"))))
+          subprocess.run([sys.executable, "scripts/validate_numba_cache.py"], check=True)
+          PY
+      - name: First cold suite
+        run: uv run --no-sync python -u "$RUNNER_TEMP/measure.py" 1
+      - name: Second cold suite
+        run: uv run --no-sync python -u "$RUNNER_TEMP/measure.py" 2
+      - name: Compare outcomes and production branches
+        run: |
+          uv run --no-sync python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "results"
+          def outcomes(mode):
+              report = json.loads((root / mode / "ordinary.json").read_text())
+              return {k: v["outcome"] for k, v in report["tests"].items()}
+          assert outcomes("auto") == outcomes("4")
+          a, b = [json.loads((root / mode / "arcs.json").read_text()) for mode in ("auto", "4")]
+          for path in sorted(set(a) | set(b)):
+              if a.get(path) != b.get(path):
+                  print(path, set(map(tuple, a.get(path, []))) ^ set(map(tuple, b.get(path, []))))
+          assert a == b
+          PY
+      - name: Preserve diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: worker-pair-${{ matrix.pair }}
+          path: ${{ runner.temp }}/results
+          retention-days: 7
