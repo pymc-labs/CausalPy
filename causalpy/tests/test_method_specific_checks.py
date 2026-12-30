@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import warnings
+from math import comb
 from unittest.mock import patch
 
 import matplotlib.pyplot as plt
@@ -322,7 +323,8 @@ class TestMcCraryDensityTest:
         assert local.passed is False
         assert local.table.loc[0, "n_below"] == 1
         assert local.table.loc[0, "n_above"] == 100
-        assert local.table.loc[0, "p_value"] == 0.0
+        # Two-sided: 2 * P(at most 1 of 101 below) = 2 * (1 + 101) / 2**101.
+        assert local.table.loc[0, "p_value"] == pytest.approx(102 / 2**100, abs=0)
         assert "below: 1, above: 100" in local.text
 
         # One bin on each side covers the whole support, which is balanced.
@@ -357,14 +359,14 @@ class TestMcCraryDensityTest:
         assert coarse.table.loc[0, "n_above"] == 34
 
     def test_empty_adjacent_bin_is_not_a_pass(self):
-        """An empty bin beside a positive bin is a density jump, not balance."""
+        """An empty bin with too few observations has no verdict, not a pass."""
         issue = np.concatenate(
             [np.full(100, -5.0), np.array([-0.1]), np.full(100, 0.1), np.array([5.0])]
         )
         narrow = self._running_result(issue, n_bins=50)
         assert narrow.table.loc[0, "n_below"] == 1
         assert narrow.table.loc[0, "n_above"] == 0
-        assert narrow.passed is False
+        assert narrow.passed is None
         assert "no evidence of manipulation" not in narrow.text
 
         one_sided = np.concatenate(
@@ -373,8 +375,77 @@ class TestMcCraryDensityTest:
         fine = self._running_result(one_sided, n_bins=5)
         assert fine.table.loc[0, "n_below"] == 0
         assert int(fine.table.loc[0, "n_above"]) == 4
-        assert fine.passed is False
+        assert fine.passed is None
         assert "no evidence of manipulation" not in fine.text
+
+    @pytest.mark.parametrize(
+        "below, above, alpha, passed, p_value",
+        [
+            (1, 0, 0.05, None, 1.0),
+            (3, 0, 0.05, None, 0.25),
+            (2, 3, 0.05, None, 1.0),
+            # Five observations cannot reach alpha=0.05, six can.
+            (0, 5, 0.05, None, 0.0625),
+            (0, 6, 0.05, False, 0.03125),
+            (6, 0, 0.05, False, 0.03125),
+            (3, 3, 0.05, True, 1.0),
+            # The same counts change verdict with alpha.
+            (0, 6, 0.01, None, 0.03125),
+            (0, 7, 0.01, None, 0.015625),
+            (0, 8, 0.01, False, 0.0078125),
+            (0, 5, 0.1, False, 0.0625),
+            # The smallest reachable p-value equals alpha.
+            (3, 0, 0.25, False, 0.25),
+            # |z| is above 1.96 but the exact p-value is above 0.05.
+            (9, 2, 0.05, True, 0.0654296875),
+            # Adjacent bins of the built-in ``rd`` data with ``n_bins=20``.
+            (10, 3, 0.05, True, 0.09228515625),
+        ],
+    )
+    def test_exact_verdict_near_the_boundary(
+        self, below, above, alpha, passed, p_value
+    ):
+        x = np.concatenate([np.full(below, -0.1), np.full(above, 0.1)])
+        result = self._running_result(x, n_bins=1, alpha=alpha)
+
+        assert result.passed is passed
+        row = result.table.loc[0]
+        assert (row["n_below"], row["n_above"]) == (below, above)
+        z = (below - above) / np.sqrt(below + above)
+        for values in (row, result.metadata):
+            assert values["p_value"] == pytest.approx(p_value)
+            assert values["z_statistic"] == pytest.approx(z)
+
+        assert f"p={p_value:.3f}" in result.text
+        assert f"below: {below}, above: {above}" in result.text
+        verdict = {
+            None: "too few observations",
+            True: "no evidence of manipulation",
+            False: "possible manipulation detected",
+        }
+        for outcome, phrase in verdict.items():
+            assert (phrase in result.text) is (outcome is passed)
+
+    @pytest.mark.parametrize("alpha", [0.01, 0.05])
+    @pytest.mark.parametrize("n", [1, 5, 6, 7, 8, 13, 30])
+    def test_false_alarm_probability_is_at_most_alpha(self, n, alpha):
+        """Sum the exact null probability of every split that fails."""
+        verdicts = [
+            self._running_result(
+                np.concatenate([np.full(k, -0.1), np.full(n - k, 0.1)]),
+                n_bins=1,
+                alpha=alpha,
+            ).passed
+            for k in range(n + 1)
+        ]
+        false_alarm = sum(
+            comb(n, k) / 2**n for k, passed in enumerate(verdicts) if passed is False
+        )
+        assert false_alarm <= alpha
+        # Either some split can fail, or the sample is too small for any verdict.
+        assert (None in verdicts) is (false_alarm == 0)
+        if None in verdicts:
+            assert set(verdicts) == {None}
 
     def test_nonfinite_values_do_not_replace_adjacent_bins(self):
         """A non-finite running value must not widen the histogram to every point."""
@@ -413,10 +484,11 @@ class TestMcCraryDensityTest:
                 assert edge == np.nextafter(minimum, np.inf)
             assert _adjacent_bin_counts(sample, threshold, 1) == expected
             result = self._running_result(sample, n_bins=1, threshold=threshold)
-            assert result.passed is True
+            # Dropping the left side would leave 0 vs 50, which fails. One
+            # observation on each side is too few for a verdict.
+            assert result.passed is (True if sum(expected) == 100 else None)
             assert result.table.loc[0, "n_below"] == expected[0]
             assert result.table.loc[0, "n_above"] == expected[1]
-            assert "no evidence of manipulation" in result.text
 
         # Integer sample at threshold 0 does not hit the ulp miss and still passes.
         integers = np.concatenate([np.full(100, -1), np.full(102, 1)])
