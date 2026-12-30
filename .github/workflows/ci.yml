@@ -100,297 +100,6 @@ jobs:
       - name: Check uv.lock is in sync with pyproject.toml
         run: uv lock --check
 
-  test:
-    # Keep the pandas 3 legs named `test (<python>)`: main's ruleset requires the
-    # `test (3.14)` status check by name (issue #1216).
-    name: test (${{ matrix.python-version }}${{ matrix.pandas-version != '3.x' && format(', pandas {0}', matrix.pandas-version) || '' }})
-    runs-on: ubuntu-latest
-    # Guard (issue #1117): a wedged run fails as `failure` in minutes instead of
-    # being `cancelled` at GitHub's 6h ceiling. The main suite runs under
-    # pytest-xdist (~15 min expected); 40 min leaves headroom for cold caches.
-    timeout-minutes: 40
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        # Exercise the declared pandas floor separately from the pandas 3 line.
-        # pandas-group selects one of the two conflicting `[dependency-groups]`
-        # in pyproject.toml (`pandas2` / `pandas3`) so a single uv.lock can
-        # hold both resolutions.
-        include:
-          - python-version: "3.12"
-            pandas-version: "3.x"
-            pandas-group: "pandas3"
-          - python-version: "3.14"
-            pandas-version: "3.x"
-            pandas-group: "pandas3"
-          - python-version: "3.12"
-            pandas-version: "2.3"
-            pandas-group: "pandas2"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # Security: do not set to true — prevents credential leakage (GitHub Advanced Security).
-          persist-credentials: false
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Install Python ${{ matrix.python-version }}
-        run: uv python install ${{ matrix.python-version }}
-      - name: Sync dependencies
-        # --locked fails instead of silently re-resolving if uv.lock drifts
-        # from pyproject.toml. Pandas major version comes from the matrix leg's
-        # conflicting dependency group (see pyproject.toml `[tool.uv] conflicts`).
-        # `dev` is included alongside `test` because the Type check step below
-        # needs mypy, which lives in `dev` (and `lint`), not `test`.
-        run: >-
-          uv sync --locked --extra test --extra dev --python ${{ matrix.python-version }}
-          --group ${{ matrix.pandas-group }}
-      - name: Fingerprint the resolved PyTensor cache runtimes
-        id: pytensor-c-cache-fingerprint
-        run: |
-          uv run --no-sync python - <<'PY'
-          import hashlib
-          import json
-          import os
-          import platform
-          import shutil
-          import subprocess
-          import sys
-          from importlib.metadata import distributions
-          from pathlib import Path
-
-          import numpy as np
-          import pandas as pd
-          import pymc
-          import pytensor
-          from pytensor.link.c.cmodule import GCC_compiler
-
-          cxx = pytensor.config.cxx
-          if not cxx:
-              raise RuntimeError("PyTensor C cache requires a configured C++ compiler")
-          compiler = Path(shutil.which(cxx) or cxx).resolve(strict=True)
-          compiler_version = subprocess.run(
-              [compiler, "--version"],
-              check=True,
-              capture_output=True,
-              text=True,
-          ).stdout
-          with compiler.open("rb") as source:
-              compiler_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
-          # uv-resolved package listing (replaces `micromamba list --json`):
-          # every distribution importable in the synced venv, name + version.
-          packages = [
-              {"name": dist.metadata["Name"], "version": dist.version}
-              for dist in distributions()
-              if dist.metadata.get("Name")
-          ]
-          runtime = {
-              "compiler": {
-                  "path": str(compiler),
-                  "sha256": compiler_sha256,
-                  "version": compiler_version,
-              },
-              "environment_flags": {
-                  name: os.environ.get(name, "")
-                  for name in ("CPPFLAGS", "CXXFLAGS", "LDFLAGS")
-              },
-              "packages": sorted(
-                  (
-                      {"name": package["name"], "version": package["version"]}
-                      for package in packages
-                  ),
-                  key=lambda package: (package["name"], package["version"]),
-              ),
-              "platform": {
-                  "machine": platform.machine(),
-                  "platform": platform.platform(),
-                  "python_cache_tag": sys.implementation.cache_tag,
-                  "python_version": sys.version,
-              },
-              "pytensor": {
-                  "blas_ldflags": pytensor.config.blas__ldflags,
-                  "cxx": cxx,
-                  "cxxflags": pytensor.config.gcc__cxxflags,
-                  "effective_compile_args": GCC_compiler.compile_args(),
-                  "gcc_version": pytensor.config.gcc_version_str,
-                  "config_hash": pytensor.config.get_config_hash(),
-                  "version": pytensor.__version__,
-              },
-              "versions": {
-                  "numpy": np.__version__,
-                  "pandas": pd.__version__,
-                  "pymc": pymc.__version__,
-              },
-          }
-          canonical = json.dumps(runtime, sort_keys=True, separators=(",", ":"))
-          print(json.dumps(runtime, indent=2, sort_keys=True))
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-              output.write(
-                  f"digest={hashlib.sha256(canonical.encode()).hexdigest()}\n"
-              )
-              # The ordinary suite runs Numba with a portable target. Keep
-              # host-specific GCC flags in the separate C fingerprint above.
-              numba_runtime = {
-                  "packages": runtime["packages"],
-                  "python": sys.version,
-                  "abi": sys.implementation.cache_tag,
-                  "libc": platform.libc_ver(),
-                  "pytensor": pytensor.config.get_config_hash(),
-                  "blas": pytensor.config.blas__ldflags,
-              }
-              encoded = json.dumps(numba_runtime, sort_keys=True).encode()
-              output.write(f"numba={hashlib.sha256(encoded).hexdigest()}\n")
-          PY
-      - name: Show environment
-        run: |
-          uv pip list
-          uv run --no-sync python -c "import pymc, pytensor; print('pymc', pymc.__version__); print('blas_ldflags=', pytensor.config.blas__ldflags)"
-      - name: Check the resolved pandas matches the matrix leg
-        # Guards against a stale lock or a solver backtrack quietly giving this
-        # leg the wrong pandas, which would make the 2.3 leg meaningless.
-        env:
-          EXPECTED_PANDAS: ${{ matrix.pandas-version }}
-        run: |
-          uv run --no-sync python - <<'PY'
-          import os
-          import pandas as pd
-
-          expected = os.environ["EXPECTED_PANDAS"]
-          expected_major, _, expected_minor = expected.partition(".")
-          major, minor = pd.__version__.split(".")[:2]
-          print(f"resolved pandas {pd.__version__}, matrix leg {expected}")
-          assert major == expected_major, (
-              f"expected pandas {expected}, got {pd.__version__}"
-          )
-          if expected_minor != "x":
-              assert minor == expected_minor, (
-                  f"expected pandas {expected}, got {pd.__version__}"
-              )
-          PY
-      - name: Type check
-        # Runs here rather than in prek because mypy only says anything useful when the real dependencies are importable, and the pre-commit env has none of them (issue #1127). Scope and settings live in [tool.mypy] in pyproject.toml.
-        run: uv run --no-sync make typecheck
-      - name: Check notebook calls
-        if: matrix.python-version == '3.12' && matrix.pandas-version == '3.x'
-        run: uv run --no-sync make check-notebook-calls
-      - name: Run doctests
-        # Doctests listed in causalpy/tests/doctest_sampling.py NIGHTLY_DOCTESTS get the `nightly` marker and are deselected here by the default addopts; the nightly workflow runs them.
-        # -p causalpy.tests.doctest_sampling loads the plugin that mocks
-        # pm.sample for doctests (an autouse fixture in causalpy/tests/conftest.py
-        # cannot reach doctests collected from causalpy/*.py) and that fails the
-        # leg fast if a doctest ever reaches the real MCMC sampler. The old
-        # --config-file=causalpy/tests/conftest.py pointed pytest's rootdir at
-        # causalpy/tests (a .py file carries no ini config), so it is dropped.
-        run: PYTHONPATH=scripts uv run --no-sync pytest -p pytest_timings -p ci_metrics --timings-file="$RUNNER_TEMP/timings/doctests.json" --doctest-modules -p causalpy.tests.doctest_sampling --ignore=causalpy/tests/ causalpy/ --no-cov
-      - name: Run extra tests
-        run: PYTHONPATH=scripts uv run --no-sync pytest -p pytest_timings -p ci_metrics --timings-file="$RUNNER_TEMP/timings/extra.json" docs/source/.codespell/test_notebook_to_markdown.py --no-cov
-      - name: Run statistical correctness tests
-        # CI restores a warm C cache only after these exact reproducibility tests; the manual migration baseline keeps a cold compiledir per capture for its exact raw-draw gate. Correctness tests also marked `nightly` (too heavy for PRs) run in .github/workflows/nightly.yml instead.
-        env:
-          PYTENSOR_FLAGS: base_compiledir=${{ runner.temp }}/pytensor-correctness
-        run: |
-          uv run --no-sync python -c "import pytensor; print('base_compiledir=', pytensor.config.base_compiledir); print('compiledir=', pytensor.config.compiledir)"
-          PYTHONPATH=scripts uv run --no-sync pytest -p pytest_timings -p ci_metrics --timings-file="$RUNNER_TEMP/timings/correctness.json" -o addopts='' -m "correctness and not nightly" --cov=causalpy --cov-report= --cov-fail-under=0 --no-cov-on-fail
-      - name: Restore the PyTensor C-module cache
-        id: pytensor-cmodules-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.pytensor/compiledir_*
-          key: >-
-            pytensor-cmodules-v2-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python-version }}-pandas${{ matrix.pandas-version }}-lock${{ hashFiles('uv.lock') }}-src${{ hashFiles('causalpy/**/*.py', 'pyproject.toml') }}-runtime${{ steps.pytensor-c-cache-fingerprint.outputs.digest }}
-      - name: Discard a non-exact PyTensor C-module cache restore
-        if: steps.pytensor-cmodules-cache.outputs.cache-hit != 'true'
-        run: rm -rf ~/.pytensor/compiledir_*
-      # PyTensor's Numba cache is a sibling of compiledir_*. Start with an
-      # empty directory so native objects from doctests never enter it.
-      - name: Prepare the ordinary suite's Numba cache
-        run: rm -rf ~/.pytensor/numba
-      # PyTensor's Numba locator has a constant source stamp. Invalidate
-      # even on test-only Python edits until changed-source reuse is proven.
-      - name: Look up the portable Numba snapshot
-        id: numba-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.pytensor/numba
-          key: >-
-            pytensor-numba-generic-v2-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python-version }}-${{ matrix.pandas-group }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'causalpy/**/*.py') }}-${{ steps.pytensor-c-cache-fingerprint.outputs.numba }}
-          # A push is the cold control and may publish a missing snapshot.
-          lookup-only: ${{ github.event_name == 'push' }}
-      - name: Discard non-exact or incomplete Numba snapshots
-        env:
-          EXACT_HIT: ${{ github.event_name == 'pull_request' && steps.numba-cache.outputs.cache-hit == 'true' }}
-        run: |
-          set -o pipefail
-          if [[ "$EXACT_HIT" != true ]] || ! (
-            cd ~/.pytensor/numba && sha256sum *.nbi *.nbc | cmp -s - manifest.sha256
-          ); then
-            rm -rf ~/.pytensor/numba
-          fi
-      - name: Run tests
-        env:
-          NUMBA_CPU_NAME: generic
-        # The default addopts deselect `nightly` and `correctness` tests. Correctness runs in the step above; `nightly` tests run in .github/workflows/nightly.yml. The suite runs in parallel with pytest-xdist (one worker per runner core); the serial run took ~25 min and hit the job timeout.
-        run: |
-          shopt -s nullglob
-          before=(~/.pytensor/numba/*.nbc)
-          PYTHONPATH=scripts uv run --no-sync pytest -p pytest_timings -p ci_metrics --timings-file="$RUNNER_TEMP/timings/ordinary.json" -n auto --dist worksteal --durations=20 --cov-append --cov-report=xml --no-cov-on-fail
-          after=(~/.pytensor/numba/*.nbc)
-          echo "PyTensor Numba objects: ${#before[@]} before pytest, ${#after[@]} after" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Save the PyTensor C-module cache
-        if: steps.pytensor-cmodules-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.pytensor/compiledir_*
-          key: >-
-            pytensor-cmodules-v2-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python-version }}-pandas${{ matrix.pandas-version }}-lock${{ hashFiles('uv.lock') }}-src${{ hashFiles('causalpy/**/*.py', 'pyproject.toml') }}-runtime${{ steps.pytensor-c-cache-fingerprint.outputs.digest }}
-      - name: Check codespell for notebooks
-        run: |
-          uv run --no-sync python ./docs/source/.codespell/notebook_to_markdown.py --tempdir tmp_markdown
-          uv run --no-sync codespell
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }} # use token for more robust uploads
-          name: py${{ matrix.python-version }}-pandas${{ matrix.pandas-version }}
-          fail_ci_if_error: false
-      - name: Validate the locally built Numba snapshot
-        id: validate-numba
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.numba-cache.outputs.cache-hit != 'true'
-        run: |
-          if uv run --no-sync python scripts/validate_numba_cache.py; then
-            (cd ~/.pytensor/numba && sha256sum *.nbi *.nbc > manifest.sha256)
-            echo "valid=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Skipping incomplete or incompatible Numba cache"
-          fi
-      - name: Publish the portable Numba snapshot
-        if: steps.validate-numba.outputs.valid == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.pytensor/numba
-          key: ${{ steps.numba-cache.outputs.cache-primary-key }}
-
-      - name: Upload test timings
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: timings-py${{ matrix.python-version }}-${{ matrix.pandas-group }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/timings/*.json
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Save serial comparison data
-        continue-on-error: true
-        if: matrix.python-version == '3.12' && matrix.pandas-group == 'pandas3'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: serial-data
-          path: .coverage
-          include-hidden-files: true
-          retention-days: 1
-
   ordinary:
     runs-on: ubuntu-latest
     # Guard (issue #1117): a wedged run fails as `failure` in minutes instead of
@@ -410,6 +119,12 @@ jobs:
           - python-version: "3.12"
             pandas-version: "3.x"
             pandas-group: "pandas3"
+          - python-version: "3.14"
+            pandas-version: "3.x"
+            pandas-group: "pandas3"
+          - python-version: "3.12"
+            pandas-version: "2.3"
+            pandas-group: "pandas2"
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -604,6 +319,13 @@ jobs:
           mv .coverage "$RUNNER_TEMP/ordinary/coverage-data"
           after=(~/.pytensor/numba/*.nbc)
           echo "PyTensor Numba objects: ${#before[@]} before pytest, ${#after[@]} after" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Save the PyTensor C-module cache
+        if: steps.pytensor-cmodules-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pytensor/compiledir_*
+          key: >-
+            pytensor-cmodules-v2-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python-version }}-pandas${{ matrix.pandas-version }}-lock${{ hashFiles('uv.lock') }}-src${{ hashFiles('causalpy/**/*.py', 'pyproject.toml') }}-runtime${{ steps.pytensor-c-cache-fingerprint.outputs.digest }}
       - name: Check codespell for notebooks
         run: |
           uv run --no-sync python ./docs/source/.codespell/notebook_to_markdown.py --tempdir tmp_markdown
@@ -701,10 +423,12 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-  pilot:
-    name: Parallel pilot
+  test:
+    # Keep the pandas 3 legs named `test (<python>)`: main's ruleset requires the
+    # `test (3.14)` status check by name (issue #1216).
+    name: test (${{ matrix.python-version }}${{ matrix.pandas-version != '3.x' && format(', pandas {0}', matrix.pandas-version) || '' }})
     needs: [ordinary, correctness]
-    # GitHub treats a skipped required job as passing. Reject every non-success explicitly.
+    # The required check must fail if either matrix fails, is cancelled or skips work. Each environment also needs its own two complete reports.
     if: always()
     timeout-minutes: 15
     runs-on: ubuntu-latest
@@ -712,9 +436,6 @@ jobs:
       contents: read
     strategy: *environments
     steps:
-      - name: Require both suites
-        if: needs.ordinary.result != 'success' || needs.correctness.result != 'success'
-        run: exit 1
       - *checkout
       - *uv
       - *python
@@ -734,83 +455,44 @@ jobs:
           uv run --no-sync python scripts/combine_ci_coverage.py
           uv run --no-sync coverage report
           uv run --no-sync coverage xml
-
-      - name: Save parallel comparison data
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
-          name: parallel-data
-          path: .coverage
-          include-hidden-files: true
-          retention-days: 1
-      - name: Prove a missing report fails
-        run: |
-          rm coverage-inputs/correctness/coverage-data
-          if uv run --no-sync python scripts/combine_ci_coverage.py; then
-            echo "::error::Missing correctness coverage passed"
-            exit 1
-          fi
-
-  compare:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    needs: [test, pilot]
-    steps:
-      - *checkout
-      - *uv
-      - name: Install locked tools
-        run: uv sync --locked --extra test --extra dev --python 3.12 --group pandas3
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: serial-data
-          path: serial
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: parallel-data
-          path: parallel
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: timings-*py3.12-pandas3-${{ github.run_attempt }}
-          path: measurements
-      - name: Compare node outcomes and production arcs
-        run: |
-          uv run --no-sync python - <<'PYTHON'
-          import json
-          from pathlib import Path
-          from coverage import CoverageData
-
-          def arcs(arm):
-              data = CoverageData(basename=f"{arm}/.coverage")
-              data.read()
-              assert data.has_arcs()
-              return {f: set(data.arcs(f)) for f in data.measured_files() if "/tests/" not in f}
-          left, right = arcs('serial'), arcs('parallel')
-          assert left and right
-          print(len(left), 'production files, arcs by arm', sum(map(len, left.values())), sum(map(len, right.values())))
-          for f in sorted(left.keys() | right.keys()):
-              if left.get(f) != right.get(f):
-                  print(f, 'arc differences', left.get(f, set()) ^ right.get(f, set()))
-          for phase in ('ordinary', 'correctness', 'doctests', 'extra'):
-              paths = sorted(Path('measurements').glob(f'*/{phase}.json'))
-              assert len(paths) == 2, paths
-              actual = [{k: v['outcome'] for k, v in json.loads(p.read_text())['tests'].items()} for p in paths]
-              print(phase, len(actual[0]), len(actual[1]))
-              assert actual[0] and actual[0] == actual[1], phase
-          assert left == right
-          PYTHON
-
-  broken-suite:
-    name: Negative control (intentional failure)
-    runs-on: ubuntu-latest
-    steps:
-      - run: exit 1
-
-  reject-broken:
-    name: Verify a failed dependency makes the gate red
-    needs: [broken-suite, correctness]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
+          token: ${{ secrets.CODECOV_TOKEN }} # use token for more robust uploads
+          name: py${{ matrix.python-version }}-pandas${{ matrix.pandas-version }}
+          fail_ci_if_error: false
+      # Report complete environments even if another leg failed. Never publish a cache for a failed matrix.
       - name: Require both suites
-        if: needs.broken-suite.result != 'success' || needs.correctness.result != 'success'
-        run: exit 1
+        if: always() && (needs.ordinary.result != 'success' || needs.correctness.result != 'success')
+        run: |
+          echo "::error::Both ordinary and correctness matrices must pass. Check the upstream jobs."
+          exit 1
+      # Only a trusted main push supplies a validated snapshot. Never publish from a PR.
+      - name: Fetch the optional main snapshot
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: fetch-numba
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          # A cache hit has no snapshot to transfer. An unmatched pattern is a no-op.
+          pattern: numba-py${{ matrix.python-version }}-${{ matrix.pandas-group }}
+          merge-multiple: true
+          path: ~/.pytensor/numba
+      - name: Verify the transferred snapshot
+        if: steps.fetch-numba.outcome == 'success'
+        id: snapshot
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          [[ -f ~/.pytensor/numba/cache-key ]] || exit 0
+          cd ~/.pytensor/numba
+          sha256sum *.nbi *.nbc | cmp -s - manifest.sha256
+          key=$(cat cache-key)
+          rm cache-key
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Publish the portable Numba snapshot
+        if: steps.snapshot.outputs.key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pytensor/numba
+          key: ${{ steps.snapshot.outputs.key }}
