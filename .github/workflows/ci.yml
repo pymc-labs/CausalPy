@@ -293,7 +293,7 @@ jobs:
         run: rm -rf ~/.pytensor/compiledir_*
       - name: Run tests
         # The default addopts deselect `nightly` and `correctness` tests. Correctness runs in the step above; `nightly` tests run in .github/workflows/nightly.yml. The suite runs in parallel with pytest-xdist (one worker per runner core); the serial run took ~25 min and hit the job timeout.
-        run: uv run --no-sync pytest -n auto --dist worksteal --cov-append --cov-report=xml --no-cov-on-fail
+        run: uv run --no-sync pytest -n auto --dist worksteal --durations=20 --cov-append --cov-report=xml --no-cov-on-fail
       - name: Save the PyTensor C-module cache
         if: steps.pytensor-cmodules-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
