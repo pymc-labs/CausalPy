@@ -13,6 +13,8 @@ import os
 import sys
 from pathlib import Path
 
+import yaml
+
 from causalpy.version import __version__
 
 sys.path.insert(0, os.path.abspath("../"))
@@ -182,6 +184,21 @@ source_suffix = {
 }
 templates_path = ["_templates"]
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store", ".codespell"]
+# Keep unpublished examples out of direct URLs, search and the sitemap as well as the gallery.
+gallery = yaml.safe_load(
+    (Path(__file__).parent / "notebooks/gallery.yaml").read_text(encoding="utf-8")
+)
+for stem in gallery.get("unpublished", []):
+    exclude_patterns.extend(
+        [f"notebooks/{stem}.ipynb", f"notebooks/{stem}.md", f"thumbnails/{stem}.png"]
+    )
+# Ignore planner stubs left by an earlier autosummary build.
+exclude_patterns.extend(
+    [
+        "api/generated/causalpy.design.*rst",
+        "api/generated/causalpy.historical_validation.*rst",
+    ]
+)
 master_doc = "index"
 
 # Suppress warnings for notebooks linked from gallery (not in toctree)
