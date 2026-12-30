@@ -20,6 +20,8 @@ selection.
 """
 
 import dataclasses
+import importlib.util
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -1067,18 +1069,50 @@ def test_profile_measures_two_runs_without_changing_the_request(monkeypatch):
     assert profile.warm_score_seconds == 0.2
     assert profile.n_inference_fits == 2
     assert profile.status == "historical-descriptive"
-    assert profile.peak_rss_bytes >= 0
+    if sys.platform == "win32":
+        assert profile.peak_rss_bytes is None
+    else:
+        assert profile.peak_rss_bytes > 0
     assert "not a" in profile.note
     assert "recommendation" in profile.note
 
 
 def test_rss_high_water_mark_uses_platform_units(monkeypatch):
-    monkeypatch.setattr(
-        duration.resource,
-        "getrusage",
-        lambda who: SimpleNamespace(ru_maxrss=2048),
+    fake_resource = SimpleNamespace(
+        RUSAGE_SELF=0, getrusage=lambda who: SimpleNamespace(ru_maxrss=2048)
     )
+    monkeypatch.setitem(sys.modules, "resource", fake_resource)
     monkeypatch.setattr(duration.sys, "platform", "darwin")
     assert duration._rss_bytes() == 2048
     monkeypatch.setattr(duration.sys, "platform", "linux")
     assert duration._rss_bytes() == 2048 * 1024
+
+
+def test_missing_resource_module_leaves_only_peak_rss_unset(monkeypatch):
+    """Without ``resource`` the module still loads and profiles (issue #1566)."""
+    monkeypatch.setitem(sys.modules, "resource", None)
+    # Load a second copy, because the import at the top of this file already ran.
+    spec = importlib.util.spec_from_file_location(
+        "duration_without_resource", duration.__file__
+    )
+    fresh = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, fresh)
+    spec.loader.exec_module(fresh)
+
+    comparison = SimpleNamespace(
+        fit_seconds=0.1,
+        score_seconds=0.2,
+        sample_kwargs={"draws": 8, "chains": 1},
+        n_inference_fits=2,
+        status="historical-descriptive",
+    )
+    monkeypatch.setattr(fresh, "_compare_durations", lambda *a, **k: comparison)
+    profile = fresh._profile_durations(
+        _planner(), (2,), selection_origins=(2, 4), target_lift=0.0
+    )
+    unset = [
+        field.name
+        for field in dataclasses.fields(profile)
+        if getattr(profile, field.name) is None
+    ]
+    assert unset == ["peak_rss_bytes"]

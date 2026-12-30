@@ -1063,8 +1063,9 @@ class SyntheticControlPlanner:
         -------
         DurationProfile
             Cold and warm seconds, the fit-versus-score split, and the
-            process peak RSS. The peak includes the PyTensor cache. It is
-            not a launch recommendation.
+            process peak RSS. The peak includes the PyTensor cache, and is
+            ``None`` where Python has no ``resource`` module, such as on
+            Windows. It is not a launch recommendation.
         """
         from causalpy.duration import _profile_durations
 

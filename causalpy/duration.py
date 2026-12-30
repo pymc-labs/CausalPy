@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import hashlib
 import platform
-import resource
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -682,6 +681,8 @@ class DurationProfile:
     ``resource.getrusage``, not a per-call delta. On macOS that value is
     already bytes; elsewhere it is converted from kilobytes. PyTensor's
     compiled cache is included in the process peak and is not subtracted.
+    ``peak_rss_bytes`` is ``None`` where Python has no ``resource`` module,
+    such as on Windows.
 
     Attributes
     ----------
@@ -697,7 +698,7 @@ class DurationProfile:
     warm_fit_seconds: float
     cold_score_seconds: float
     warm_score_seconds: float
-    peak_rss_bytes: int
+    peak_rss_bytes: int | None
     platform: str
     python_version: str
     numpy_version: str
@@ -1568,7 +1569,11 @@ def _compare_durations(
     return _evaluate(planner, prepared, window_seed=window_seed)
 
 
-def _rss_bytes() -> int:
+def _rss_bytes() -> int | None:
+    try:
+        import resource
+    except ImportError:  # Unix-only module, so missing on Windows.
+        return None
     rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     if sys.platform == "darwin":
         return rss
@@ -1636,8 +1641,9 @@ def _profile_durations(
         status=warm.status,
         note=(
             "peak_rss_bytes is the process high-water mark, including the "
-            "PyTensor cache. It is not a per-call allocation and not a "
-            "recommendation to launch."
+            "PyTensor cache, or None where the platform does not report it. "
+            "It is not a per-call allocation and not a recommendation to "
+            "launch."
         ),
     )
 
