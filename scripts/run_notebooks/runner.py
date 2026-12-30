@@ -331,6 +331,37 @@ def get_notebooks(
     return sorted(set(notebooks))
 
 
+# Rounded median seconds from the six PR runs in #1585. Only the outliers
+# need estimates. Files absent from this table still run, including new ones.
+SLOW_NOTEBOOK_SECONDS = {
+    "structural_causal_models.ipynb": 248,
+    "interrupted-time-series-covid.ipynb": 151,
+    "inverse-propensity-latent.ipynb": 147,
+    "interrupted-time-series-placebo-in-time-analysis.ipynb": 145,
+    "inverse-propensity-pymc.ipynb": 49,
+    "up-down-control-geolift-pymc.ipynb": 39,
+}
+DEFAULT_NOTEBOOK_SECONDS = 12
+
+
+def select_shard(notebooks: list[Path], index: int, count: int) -> list[Path]:
+    """Assign the longest notebooks first and return one 1-based shard."""
+    if not 1 <= index <= count:
+        raise ValueError("Expected 1 <= shard index <= shard count.")
+
+    def seconds(path: Path) -> int:
+        return SLOW_NOTEBOOK_SECONDS.get(path.name, DEFAULT_NOTEBOOK_SECONDS)
+
+    loads = [0] * count
+    selected = []
+    for path in sorted(notebooks, key=lambda path: (-seconds(path), path)):
+        lightest = loads.index(min(loads))
+        loads[lightest] += seconds(path)
+        if lightest == index - 1:
+            selected.append(path)
+    return selected
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run CausalPy notebooks.")
     parser.add_argument(
@@ -363,6 +394,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--shard",
+        type=int,
+        nargs=2,
+        metavar=("INDEX", "COUNT"),
+        help="Run one duration-balanced shard of the selected notebooks (1-based).",
+    )
+    parser.add_argument(
         "--full",
         action="store_true",
         default=False,
@@ -390,6 +428,9 @@ def main(argv: list[str] | None = None) -> int:
         notebook_paths=args.notebook_paths,
         full=args.full,
     )
+
+    if args.shard:
+        notebooks = select_shard(notebooks, *args.shard)
 
     LOGGER.info(f"Found {len(notebooks)} notebooks to run")
     for nb in notebooks:
