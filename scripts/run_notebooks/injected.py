@@ -36,13 +36,26 @@ def mock_sample(*args, **kwargs):
     n_draws = max(MIN_DRAWS, requested_draws or MIN_DRAWS)
     total_draws = n_draws * MOCK_CHAINS
 
+    # The structural causal models example builds many short-lived graphs
+    # for model comparison. Skip JIT compilation of just the mock prior.
+    # Switching backends can change the random stream, so retain the default
+    # for seeded calls and for notebooks without a full likelihood request.
+    log_likelihood = idata_kwargs.get("log_likelihood")
+    compile_kwargs = (
+        {"mode": FALLBACK_COMPILE_MODE}
+        if random_seed is None and log_likelihood is True
+        else None
+    )
     try:
         idata = pm.sample_prior_predictive(
             model=model,
             random_seed=random_seed,
             draws=total_draws,
+            compile_kwargs=compile_kwargs,
         )
     except ZeroDivisionError:
+        if compile_kwargs is not None:
+            raise
         idata = pm.sample_prior_predictive(
             model=model,
             random_seed=random_seed,
@@ -60,7 +73,6 @@ def mock_sample(*args, **kwargs):
         dim="chain",
     ).assign_coords(chain=np.arange(MOCK_CHAINS))
 
-    log_likelihood = idata_kwargs.get("log_likelihood")
     if log_likelihood:
         var_names = None if log_likelihood is True else log_likelihood
         idata = pm.compute_log_likelihood(
