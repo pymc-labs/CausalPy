@@ -98,7 +98,7 @@ docs = [
     "maketables",
     "daft-pgm",
     "pymc-bart",
-    "linkify-it-py",
+    "linkify-it-py<3",  # markdown-it-py 4 calls LinkifyIt.pretest, removed in 3.0.
     "myst-nb<=1.4.0",
     "pylint>=4.1.1",
     "sphinx",
