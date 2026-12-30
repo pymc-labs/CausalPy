@@ -20,6 +20,7 @@ in BayesianBasisExpansionTimeSeries and StateSpaceTimeSeries.
 
 import numpy as np
 import pandas as pd
+import pytensor
 import pytest
 import xarray as xr
 
@@ -359,11 +360,18 @@ class TestStateSpaceTimeSeriesCoverage:
                 sample_kwargs={"draws": 10, "tune": 10, "progressbar": False},
             )
 
+    @pytest.fixture
+    def mock_state_space_sampling(self, mock_pymc_sample):
+        """Run the full fit with prior draws and an interpreted Kalman smoother."""
+        # These short structure checks spend more time compiling than sampling.
+        # FAST_COMPILE avoids Numba, and cxx="" avoids C compilation in nested graphs.
+        with pytensor.config.change_flags(mode="FAST_COMPILE", cxx=""):
+            yield
+
     def test_backwards_compatibility_coords_datetime_index(
-        self, sample_data, mock_pymc_sample
+        self, sample_data, mock_state_space_sampling
     ):
         """Test backwards compatibility with coords['datetime_index']."""
-        # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
         y_da = sample_data
         dates = pd.DatetimeIndex(y_da.coords["obs_ind"].values)
 
@@ -380,12 +388,19 @@ class TestStateSpaceTimeSeriesCoverage:
         model = cp.pymc_models.StateSpaceTimeSeries(
             level_order=1,
             seasonal_length=7,
-            sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
+            sample_kwargs={
+                "draws": 10,
+                "tune": 10,
+                "chains": 1,
+                "random_seed": 42,
+                "progressbar": False,
+            },
         )
 
-        # Should not raise - uses backwards compatibility path
         idata = model.fit(y=y_old_api, coords=coords)
-        assert idata is not None
+        np.testing.assert_array_equal(
+            idata["posterior_predictive"]["y_hat"].coords["obs_ind"].values, dates
+        )
 
     def test_coords_datetime_index_not_datetimeindex(
         self, sample_data, mock_pymc_sample
@@ -806,7 +821,7 @@ class TestStateSpaceTimeSeriesCoverage:
 
     @pytest.mark.parametrize("vs_hyperparams", [None, {"expected_model_size": 1}])
     def test_vs_spike_and_slab_structure(
-        self, sample_data, mock_pymc_sample, vs_hyperparams
+        self, sample_data, mock_state_space_sampling, vs_hyperparams
     ):
         """Spike-and-slab on covariates: selection variables in the
         posterior and a well-formed inclusion-probability table.
@@ -830,6 +845,7 @@ class TestStateSpaceTimeSeriesCoverage:
                 "draws": 10,
                 "tune": 10,
                 "chains": 1,
+                "random_seed": 42,
                 "progressbar": False,
             },
             vs_prior_type="spike_and_slab",
@@ -848,8 +864,14 @@ class TestStateSpaceTimeSeriesCoverage:
         assert isinstance(incl, pd.DataFrame)
         assert list(incl.columns) == ["prob", "selected", "gamma_mean"]
         assert list(incl.index) == ["x1", "x2", "x3", "x4"]
+        gamma = model.idata.posterior["gamma_beta_exog"]
+        np.testing.assert_array_equal(gamma.coords["state_exog"], incl.index)
+        probabilities = (gamma > 0.5).mean(("chain", "draw"))
+        np.testing.assert_allclose(incl["prob"], probabilities)
+        np.testing.assert_array_equal(incl["selected"], probabilities > 0.5)
+        np.testing.assert_allclose(incl["gamma_mean"], gamma.mean(("chain", "draw")))
 
-    def test_vs_horseshoe_structure(self, sample_data, mock_pymc_sample):
+    def test_vs_horseshoe_structure(self, sample_data, mock_state_space_sampling):
         """Horseshoe on covariates: shrinkage factor table is well formed.
 
         Structure-only by design: this test requests mocked sampling.
@@ -857,7 +879,7 @@ class TestStateSpaceTimeSeriesCoverage:
         y_da = sample_data
         n = len(y_da)
         X = xr.DataArray(
-            np.random.randn(n, 2),
+            np.random.default_rng(42).normal(size=(n, 2)),
             dims=["obs_ind", "coeffs"],
             coords={"obs_ind": y_da.coords["obs_ind"], "coeffs": ["x1", "x2"]},
         )
@@ -868,6 +890,7 @@ class TestStateSpaceTimeSeriesCoverage:
                 "draws": 10,
                 "tune": 10,
                 "chains": 1,
+                "random_seed": 42,
                 "progressbar": False,
             },
             vs_prior_type="horseshoe",
@@ -883,7 +906,7 @@ class TestStateSpaceTimeSeriesCoverage:
         with pytest.raises(ValueError, match="spike_and_slab"):
             model.get_inclusion_probabilities()
 
-    def test_vs_normal_structure(self, sample_data, mock_pymc_sample):
+    def test_vs_normal_structure(self, sample_data, mock_state_space_sampling):
         """Normal "selection" prior: a plain Normal on beta_exog, no selection.
 
         Structure-only by design: this test requests mocked sampling. The factory builds neither the spike-and-slab indicators nor the horseshoe scales for this option, so both diagnostics must refuse.
@@ -902,6 +925,7 @@ class TestStateSpaceTimeSeriesCoverage:
                 "draws": 10,
                 "tune": 10,
                 "chains": 1,
+                "random_seed": 42,
                 "progressbar": False,
             },
             vs_prior_type="normal",
