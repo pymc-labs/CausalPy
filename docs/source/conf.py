@@ -275,3 +275,28 @@ autodoc_typehints = "description"
 
 # Don't show class signature with the class' name.
 autodoc_class_signature = "separated"
+
+
+def _mark_planner_preview(app, what, name, obj, options, lines):
+    """Keep the notice below the signature targeted by direct API links."""
+    if what not in {"class", "method", "function"} or name.endswith(
+        (".__init__", ".__new__")
+    ):
+        return
+    if not name.startswith(("causalpy.design.", "causalpy.historical_validation.")):
+        return
+    if name == "causalpy.design.SyntheticControlPlanner":
+        return  # The class docstring already includes the notice for Python help.
+    # Leave the first paragraph intact for autosummary tables.
+    end = lines.index("") if "" in lines else len(lines)
+    lines[end:end] = [
+        "",
+        ".. warning::",
+        "   **Experimental preview.** The synthetic control planner API and results may change. Historical replay alone cannot establish statistical power or justify a launch decision. Established synthetic control analysis remains supported.",
+        "",
+    ]
+
+
+def setup(app):
+    """Add the planner notice to its generated reference pages."""
+    app.connect("autodoc-process-docstring", _mark_planner_preview)

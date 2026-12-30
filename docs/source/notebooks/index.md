@@ -60,14 +60,14 @@ The synthetic control method is a statistical method used to evaluate the effect
 :link-type: doc
 :::
 
-:::{grid-item-card} Plan a synthetic-control test
+:::{grid-item-card} Plan a synthetic-control test (experimental preview)
 :class-card: sd-card-h-100
 :img-top: ../_static/thumbnails/synthetic-control-design-pymc.png
 :link: synthetic-control-design-pymc
 :link-type: doc
 :::
 
-:::{grid-item-card} Compare synthetic-control durations
+:::{grid-item-card} Compare synthetic-control durations (experimental preview)
 :class-card: sd-card-h-100
 :img-top: ../_static/thumbnails/synthetic-control-duration-pymc.png
 :link: synthetic-control-duration-pymc
