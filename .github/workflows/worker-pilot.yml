@@ -1,0 +1,21 @@
+name: Worker pilot for 1585
+
+on:
+  push:
+    branches: [ci/1585-worker-pilot]
+
+permissions: {}
+
+jobs:
+  resources:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Inspect available CPU and memory
+        run: |
+          lscpu
+          taskset -pc $$
+          cat /proc/self/cgroup
+          cat /sys/fs/cgroup/{cpu.max,memory.max,memory.current}
+          grep -E '^Mem(Total|Available):' /proc/meminfo
+          free -h
