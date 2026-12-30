@@ -22,7 +22,12 @@ jobs:
     name: Remind if the body has no issue relation
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # A maintainer can update a bot-authored PR, making github.actor human.
     if: >-
+      github.event.pull_request.user.type != 'Bot' &&
+      !contains(github.event.pull_request.user.login, '[bot]') &&
+      !contains(github.event.pull_request.user.login, 'dependabot') &&
+      !contains(github.event.pull_request.user.login, 'renovate') &&
       !contains(github.actor, '[bot]') &&
       !contains(github.actor, 'dependabot') &&
       !contains(github.actor, 'renovate')
