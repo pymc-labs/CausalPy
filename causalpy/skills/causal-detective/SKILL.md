@@ -52,6 +52,6 @@ Return:
 
 ## References
 
-- [Counterfactual analysis](reference/counterfactual_analysis.md)
-- [Threat catalog](reference/threat_catalog.md)
-- [Falsification tests](reference/falsification_tests.md)
+- [Counterfactual analysis](references/counterfactual_analysis.md)
+- [Threat catalog](references/threat_catalog.md)
+- [Falsification tests](references/falsification_tests.md)

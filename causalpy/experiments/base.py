@@ -148,9 +148,9 @@ class BaseExperiment[ResultT: ResultBundle](ABC):
 
         Parameters
         ----------
-        X_raw : np.ndarray
+        X_raw : numpy.ndarray
             Predictor matrix, shape ``(n_obs, n_coeffs)``.
-        y_raw : np.ndarray
+        y_raw : numpy.ndarray
             Outcome matrix, shape ``(n_obs, n_units)``.
         obs_ind : array-like
             Observation index coordinates.
@@ -792,7 +792,7 @@ class BaseExperiment[ResultT: ResultBundle](ABC):
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with ``.table`` (DataFrame) and ``.text`` (str) attributes.
         """
         raise NotImplementedError("effect_summary method not yet implemented")

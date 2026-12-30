@@ -248,9 +248,9 @@ def compute_assurance_rates(
 
     Parameters
     ----------
-    null_samples : np.ndarray
+    null_samples : numpy.ndarray
         One-dimensional finite draws from the identified placebo null.
-    fold_sds : np.ndarray
+    fold_sds : numpy.ndarray
         One-dimensional finite, strictly positive per-fold posterior SDs.
     rope_half_width : float
         Nonnegative half-width of the practical-equivalence ROPE.
@@ -650,7 +650,7 @@ def operating_characteristics(
     ----------
     pit_result : CheckResult
         Completed PlaceboInTime result with an identified learned null.
-    effect_sizes : list of float or np.ndarray, optional
+    effect_sizes : list of float or numpy.ndarray, optional
         Finite one-dimensional effect grid. The default is a nonnegative
         regular grid based on the learned-null spread and ROPE.
     rope_half_width : float, optional

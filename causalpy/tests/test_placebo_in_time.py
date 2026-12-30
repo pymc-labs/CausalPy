@@ -1521,6 +1521,82 @@ def test_pipeline_run_seeds_default_model_template(monkeypatch):
     assert [model.sample_kwargs["random_seed"] for model in fitted_models] == [73, 74]
 
 
+def _three_period_placebo_frame() -> pd.DataFrame:
+    """Numeric ITS frame whose default folds end before the original treatment end."""
+    index = np.arange(80)
+    return pd.DataFrame(
+        {"y": index.astype(float) + 1.0, "t": index.astype(float)},
+        index=index,
+    )
+
+
+def _run_placebo_from_config(data: pd.DataFrame, **config: object) -> CheckResult:
+    """Fit one ITS and run the default placebo factory on that recorded config."""
+    model = cp.pymc_models.LinearRegression(
+        sample_kwargs={
+            "chains": 1,
+            "draws": 20,
+            "tune": 20,
+            "progressbar": False,
+            "random_seed": 1,
+        }
+    )
+    experiment = InterruptedTimeSeries(
+        data,
+        formula="y ~ 1 + t",
+        model=model,
+        **config,
+    ).fit()
+    context = PipelineContext(data=data)
+    context.experiment = experiment
+    context.experiment_config = {
+        "method": InterruptedTimeSeries,
+        "formula": "y ~ 1 + t",
+        "model": model,
+        **config,
+    }
+    return PlaceboInTime(
+        n_folds=2,
+        intervention_length=10,
+        sample_kwargs=model.sample_kwargs,
+    ).run(experiment, context)
+
+
+def test_three_period_its_placebo_folds_complete():
+    """A replayed treatment end must not skip every truncated placebo fold.
+
+    Default fold length is ``treatment_end_time - treatment_time``, and fold
+    data is ``index < plan.end``. Replaying the original absolute end (60)
+    puts it past pseudo starts 30 and 40, so both folds used to fail before
+    any null comparison.
+    """
+    result = _run_placebo_from_config(
+        _three_period_placebo_frame(),
+        treatment_time=50,
+        treatment_end_time=60,
+    )
+
+    assert result.metadata["n_folds_completed"] == 2
+    assert result.metadata["skipped_folds"] == []
+    assert "no folds completed" not in result.text.lower()
+    for fold in result.metadata["fold_results"]:
+        assert fold.experiment.treatment_end_time is None
+        assert fold.pseudo_treatment_time in (30, 40)
+
+
+def test_two_period_its_placebo_folds_still_complete():
+    """Dropping an absent treatment end must not change two-period folds."""
+    result = _run_placebo_from_config(
+        _three_period_placebo_frame(),
+        treatment_time=50,
+    )
+
+    assert result.metadata["n_folds_completed"] == 2
+    assert result.metadata["skipped_folds"] == []
+    for fold in result.metadata["fold_results"]:
+        assert fold.experiment.treatment_end_time is None
+
+
 @pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.correctness

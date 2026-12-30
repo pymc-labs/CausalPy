@@ -19,6 +19,7 @@ Use this reference for discovery when the user's question does not mention "caus
 - Regression discontinuity, regression kink
 - Instrumental variable (IV), inverse propensity weighting (IPW)
 - Pre/post nonequivalent groups (PrePostNEGD)
+- Phased rollouts, staged or graded interventions, stepped price or dose changes, ramp-ups at known dates
 
 ## When Not To Use This Skill
 

@@ -17,19 +17,25 @@ import runpy
 import sys
 from importlib import metadata
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
+import xarray as xr
 
-from causalpy.pymc_forecast_models import PyMCForecastModel, _import_pymc_forecast
+from causalpy.pymc_forecast_models import (
+    PyMCForecastModel,
+    _import_pymc_forecast,
+    _posterior_for_prediction,
+)
 
 
 @pytest.fixture
 def forecast_dependency(monkeypatch):
     package = ModuleType("pymc_forecast")
     monkeypatch.setitem(sys.modules, "pymc_forecast", package)
-    get_version = Mock(return_value="0.3.0")
+    get_version = Mock(return_value="0.4.0")
     monkeypatch.setattr(metadata, "version", get_version)
     return package, get_version
 
@@ -37,15 +43,15 @@ def forecast_dependency(monkeypatch):
 @pytest.mark.parametrize(
     ("installed_version", "supported"),
     [
-        ("0.2.0", False),
-        ("0.3.0", True),
-        ("0.3.0.post1", True),
-        ("0.3.0+local", True),
-        ("0.3.0rc1", False),
-        ("0.3.1rc1", False),
+        ("0.3.0", False),
+        ("0.4.0", True),
+        ("0.4.0.post1", True),
+        ("0.4.0+local", True),
         ("0.4.0rc1", False),
-        ("0.4.0", False),
-        ("0.30.0", False),
+        ("0.4.1rc1", False),
+        ("0.5.0rc1", False),
+        ("0.5.0", False),
+        ("0.40.0", False),
     ],
 )
 def test_forecast_version_requirement(
@@ -58,7 +64,7 @@ def test_forecast_version_requirement(
     else:
         forecaster = Mock()
         with pytest.raises(
-            ImportError, match="requires pymc-forecast>=0.3,<0.4"
+            ImportError, match="requires pymc-forecast>=0.4,<0.5"
         ) as error:
             PyMCForecastModel(Mock(), forecaster=forecaster)
         assert installed_version in str(error.value)
@@ -75,7 +81,7 @@ def test_forecast_version_metadata_errors(forecast_dependency, installed_version
         get_version.return_value = installed_version
     with pytest.raises(ImportError, match="version") as error:
         _import_pymc_forecast()
-    assert ">=0.3,<0.4" in str(error.value)
+    assert ">=0.4,<0.5" in str(error.value)
     assert "pip install" in str(error.value)
 
 
@@ -83,7 +89,7 @@ def test_missing_forecast_extra_has_actionable_install_error(monkeypatch):
     monkeypatch.setitem(sys.modules, "pymc_forecast", None)
     with pytest.raises(ImportError, match=r"pip install causalpy\[forecast\]") as error:
         _import_pymc_forecast()
-    assert "pymc-forecast[extras]>=0.3,<0.4" in str(error.value)
+    assert "pymc-forecast[extras]>=0.4,<0.5" in str(error.value)
 
 
 @pytest.mark.parametrize(
@@ -95,12 +101,12 @@ def test_forecast_integration_version_skips(
 ):
     package, _ = forecast_dependency
     module_path = str(Path(__file__).with_name(module_name))
-    for installed_version in ("0.2.0", "0.3.1rc1", "0.4.0"):
+    for installed_version in ("0.3.0", "0.4.1rc1", "0.5.0"):
         package.__version__ = installed_version
         with pytest.raises(pytest.skip.Exception):
             runpy.run_path(module_path)
 
-    package.__version__ = "0.3.0"
+    package.__version__ = "0.4.0"
     for name in ("ForecastingModel", "Forecaster", "PathfinderForecaster"):
         monkeypatch.setattr(package, name, object, raising=False)
     guard = Mock(side_effect=ImportError("guard regression"))
@@ -110,3 +116,85 @@ def test_forecast_integration_version_skips(
     except pytest.skip.Exception as err:
         pytest.fail(f"Supported dependency was skipped: {err}")
     guard.assert_not_called()
+
+
+def test_unset_num_samples_keeps_materialized_posterior():
+    """None returns the stored posterior and does not thin it."""
+    posterior = xr.Dataset(
+        {"beta": xr.DataArray(np.ones((4, 1000)), dims=("chain", "draw"))}
+    )
+
+    class _Forecaster:
+        idata = SimpleNamespace(posterior=posterior)
+
+        def draw_posterior(self, num_samples, random_seed=None):
+            raise AssertionError("materialized posterior must not be thinned")
+
+    got = _posterior_for_prediction(_Forecaster(), None, None)
+    assert got is posterior
+
+
+def test_non_dataset_posterior_group_is_converted():
+    """The PyMC DataTree posterior is converted without thinning."""
+    posterior = xr.Dataset({"beta": (("chain", "draw"), np.ones((2, 3)))})
+
+    class _Forecaster:
+        idata = xr.DataTree.from_dict({"posterior": posterior})
+
+        def draw_posterior(self, num_samples, random_seed=None):
+            raise AssertionError("materialized posterior must not be thinned")
+
+    got = _posterior_for_prediction(_Forecaster(), None, None)
+    xr.testing.assert_identical(got, posterior)
+
+
+def test_unset_num_samples_draws_from_variational_approximation():
+    """No materialized posterior draws the approximation count, not a thin of 1000."""
+
+    class _Forecaster:
+        idata = None
+
+        def __init__(self):
+            self.calls = []
+
+        def draw_posterior(self, num_samples, random_seed=None):
+            self.calls.append((num_samples, random_seed))
+            return xr.Dataset(
+                {
+                    "beta": xr.DataArray(
+                        np.ones((1, num_samples)), dims=("chain", "draw")
+                    )
+                }
+            )
+
+    forecaster = _Forecaster()
+    got = _posterior_for_prediction(forecaster, None, 2)
+    assert forecaster.calls == [(500, 2)]
+    assert got.sizes["draw"] == 500
+
+
+def test_explicit_num_samples_thins_materialized_posterior():
+    """A caller-supplied count still thins."""
+    posterior = xr.Dataset(
+        {"beta": xr.DataArray(np.ones((4, 1000)), dims=("chain", "draw"))}
+    )
+
+    class _Forecaster:
+        def __init__(self):
+            self.idata = SimpleNamespace(posterior=posterior)
+            self.calls = []
+
+        def draw_posterior(self, num_samples, random_seed=None):
+            self.calls.append((num_samples, random_seed))
+            return xr.Dataset(
+                {
+                    "beta": xr.DataArray(
+                        np.ones((1, num_samples)), dims=("chain", "draw")
+                    )
+                }
+            )
+
+    forecaster = _Forecaster()
+    got = _posterior_for_prediction(forecaster, 7, 3)
+    assert forecaster.calls == [(7, 3)]
+    assert got.sizes["draw"] == 7

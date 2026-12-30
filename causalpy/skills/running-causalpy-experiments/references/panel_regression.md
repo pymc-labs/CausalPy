@@ -67,4 +67,4 @@ result.plot()
 
 - Treat coefficients as adjusted regression estimates unless the treatment assignment story supports causal interpretation.
 - For staggered adoption and event-time effects, prefer `StaggeredDifferenceInDifferences`.
-- For heavily unbalanced panels with two-way demeaning, be cautious because the built-in demeaned transformation is a single-pass approximation.
+- Two-way `fe_method="demeaned"` returns the within residual that alternating unit and time demeaning converges to, not a single pass. A balanced panel reaches it in one sweep. An unbalanced panel, including attrition and short entry/exit spells, gets the residual orthogonal to the unit and time indicators, matching `fe_method="dummies"`.

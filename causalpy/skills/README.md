@@ -1,10 +1,8 @@
 # User-Facing Agent Skills
 
-Markdown skills in this directory teach AI coding agents how to use CausalPy for causal inference tasks. They are distributed to end users via [Decision AI Hub](https://hub.decision.ai).
+Markdown skills in this directory teach AI coding agents how to use CausalPy for causal inference tasks. Users install them with `npx skills add pymc-labs/CausalPy@<version>`; `skills.sh.json` at the repo root points the skills CLI at this directory. They also ship with the installed package under `causalpy/skills/`.
 
 These are user-facing skills only. Maintainer workflow is not packaged here. Repo-level agent skills, if any, live in `.agents/skills/` and are reserved for crucial CausalPy practice that does not belong in `AGENTS.md`.
-
-When these user-facing skills change, update the distributed Decision AI Hub copy after the PR lands, or leave an explicit follow-up task if the Hub update cannot happen in the same workflow.
 
 ## Layout
 

@@ -15,6 +15,7 @@
 Tests for reporting utilities.
 """
 
+from datetime import UTC
 from types import SimpleNamespace
 
 import numpy as np
@@ -260,6 +261,41 @@ def test_effect_summary_rope(mock_pymc_sample, its_data):
             "the result is inconclusive.",
         )
     )
+
+
+@pytest.mark.integration
+def test_effect_summary_ols_did_rejects_collinear_covariates(did_data):
+    """A sample-mean standard error cannot stand in for coefficient uncertainty."""
+    from sklearn.linear_model import LinearRegression
+
+    z = np.random.default_rng(0).normal(size=len(did_data))
+    result = cp.DifferenceInDifferences(
+        did_data.assign(z1=z, z2=2 * z),
+        formula="y ~ group * post_treatment + z1 + z2",
+        time_variable_name="t",
+        group_variable_name="group",
+        model=LinearRegression(fit_intercept=False),
+    ).fit()
+
+    with pytest.raises(ValueError, match="DiD.*rank deficient"):
+        result.effect_summary()
+
+
+@pytest.mark.integration
+def test_effect_summary_ols_did_requires_residual_degrees_of_freedom(did_data):
+    """One observation per group and period leaves no residual variance estimate."""
+    from sklearn.linear_model import LinearRegression
+
+    result = cp.DifferenceInDifferences(
+        did_data.drop_duplicates(["group", "post_treatment"]),
+        formula="y ~ group * post_treatment",
+        time_variable_name="t",
+        group_variable_name="group",
+        model=LinearRegression(fit_intercept=False),
+    ).fit()
+
+    with pytest.raises(ValueError, match="DiD.*residual degrees of freedom"):
+        result.effect_summary()
 
 
 @pytest.mark.integration
@@ -1795,6 +1831,63 @@ def test_extract_window_does_not_truncate_float_bounds():
     pd.testing.assert_index_equal(open_start, pd.Index([0, 1, 2, 3, 4, 5]))
 
 
+def test_extract_window_aligns_bounds_with_index_timezone():
+    """Aware indexes accept date strings as wall times instead of raising.
+
+    ``pd.Timestamp`` on a date string is naive, and comparing it with a
+    timezone-aware index raises ``TypeError``. The same wall times must be
+    selected. An aware bound in another zone is that instant in the index
+    zone, not its clock time. A naive index still accepts date strings.
+    """
+
+    import xarray as xr
+
+    from causalpy.reporting import _extract_window
+
+    index = pd.date_range("2020-01-01", periods=40, freq="D", tz="America/New_York")
+    impact = xr.DataArray(
+        np.arange(len(index)), dims=["obs_ind"], coords={"obs_ind": index}
+    )
+    expected = pd.date_range(
+        "2020-01-15", "2020-01-20", freq="D", tz="America/New_York"
+    )
+
+    _, string_coords = _extract_window(impact, index, ("2020-01-15", "2020-01-20"))
+    pd.testing.assert_index_equal(string_coords, expected)
+    _, naive_timestamp_coords = _extract_window(
+        impact,
+        index,
+        (pd.Timestamp("2020-01-15"), pd.Timestamp("2020-01-20")),
+    )
+    pd.testing.assert_index_equal(naive_timestamp_coords, expected)
+    # 05:00 UTC is midnight in New York in January. Treating that clock time
+    # as a New York wall time would drop 2020-01-15.
+    _, converted_coords = _extract_window(
+        impact,
+        index,
+        (
+            pd.Timestamp("2020-01-15 05:00", tz=UTC),
+            pd.Timestamp("2020-01-20 05:00", tz=UTC),
+        ),
+    )
+    pd.testing.assert_index_equal(converted_coords, expected)
+    _, slice_coords = _extract_window(impact, index, slice("2020-01-15", "2020-01-20"))
+    pd.testing.assert_index_equal(slice_coords, expected)
+    _, post_coords = _extract_window(impact, index, "post")
+    pd.testing.assert_index_equal(post_coords, index)
+
+    naive_index = pd.date_range("2020-01-01", periods=40, freq="D")
+    naive_impact = xr.DataArray(
+        np.arange(len(naive_index)), dims=["obs_ind"], coords={"obs_ind": naive_index}
+    )
+    _, naive_coords = _extract_window(
+        naive_impact, naive_index, ("2020-01-15", "2020-01-20")
+    )
+    pd.testing.assert_index_equal(
+        naive_coords, pd.date_range("2020-01-15", "2020-01-20", freq="D")
+    )
+
+
 def test_datetime_window_rejects_mixed_positional_and_label_bounds():
     """Mixed slice semantics must not silently convert integers to timestamps."""
     import xarray as xr
@@ -1949,6 +2042,139 @@ def test_effect_summary_ols_zero_se_cumulative_p_value(mock_pymc_sample, n_post)
     assert row["ci_upper"] == pytest.approx(row["mean"])
     assert row["ci_lower"] > 0
     assert row["p_value"] == 0.0
+
+
+def test_ols_single_time_point_leaves_interval_undefined():
+    """One observation keeps the point impact and does not invent a t-interval."""
+    from causalpy.reporting import (
+        _compute_statistics_ols,
+        _generate_prose_detailed_ols,
+    )
+
+    impact = np.array([25.72])
+    counterfactual = np.array([10.0])
+    stats = _compute_statistics_ols(
+        impact,
+        counterfactual,
+        alpha=0.05,
+        cumulative=True,
+        relative=True,
+    )
+
+    assert stats["avg"]["mean"] == pytest.approx(25.72)
+    assert stats["cum"]["mean"] == pytest.approx(25.72)
+    assert stats["avg"]["relative_mean"] == pytest.approx(257.2)
+    for row in (stats["avg"], stats["cum"]):
+        assert not np.isfinite(row["ci_lower"])
+        assert not np.isfinite(row["ci_upper"])
+        assert not np.isfinite(row["p_value"])
+        assert not np.isfinite(row["relative_ci_lower"])
+        assert not np.isfinite(row["relative_ci_upper"])
+
+    text = _generate_prose_detailed_ols(
+        stats,
+        pd.Index([33]),
+        observed_avg=35.72,
+        counterfactual_avg=10.0,
+        observed_cum=35.72,
+        counterfactual_cum=10.0,
+    )
+    bare = _generate_prose_detailed_ols(stats, pd.Index([33]))
+    for report in (text, bare):
+        assert "25.72" in report
+        assert "includes zero" not in report
+        assert "nan" not in report.lower()
+        assert "confidence interval" not in report.lower()
+        assert "The cross-time interval is undefined for a single time point." in report
+    assert "257.20% change" in text
+    assert "CI [" not in text
+
+
+def _ols_its(y, treatment_time):
+    from sklearn.linear_model import LinearRegression
+
+    df = pd.DataFrame({"t": np.arange(len(y)), "y": y})
+    return cp.InterruptedTimeSeries(
+        df,
+        treatment_time=treatment_time,
+        formula="y ~ 1",
+        model=LinearRegression(),
+    ).fit()
+
+
+def test_effect_summary_ols_one_point_window_reports_point_only():
+    """A one-point OLS window reports the impact and not a NaN interval."""
+    post = np.full(8, 25.0)
+    pre = np.full(8, 20.0)
+    windowed = _ols_its(np.concatenate([pre, post]), treatment_time=8)
+    window_summary = windowed.effect_summary(window=(10, 10))
+
+    ending = _ols_its(np.concatenate([pre, [35.0]]), treatment_time=8)
+    ending_summary = ending.effect_summary()
+
+    expected = {"window": 5.0, "ending": 15.0}
+    for name, summary in (("window", window_summary), ("ending", ending_summary)):
+        row = summary.table.loc["average"]
+        assert row["mean"] == pytest.approx(expected[name])
+        assert not np.isfinite(row["ci_lower"])
+        assert not np.isfinite(row["ci_upper"])
+        assert not np.isfinite(row["p_value"])
+        assert f"{expected[name]:.2f}" in summary.text
+        assert "includes zero" not in summary.text
+        assert "nan" not in summary.text.lower()
+        assert (
+            "The cross-time interval is undefined for a single time point."
+            in summary.text
+        )
+
+    no_cumulative = windowed.effect_summary(window=(10, 10), cumulative=False)
+    assert list(no_cumulative.table.index) == ["average"]
+    assert no_cumulative.table.loc["average", "mean"] == pytest.approx(5.0)
+    assert "includes zero" not in no_cumulative.text
+    assert "cumulative" not in no_cumulative.text.lower()
+
+    zero_base = _ols_its(np.concatenate([np.zeros(8), [15.0]]), treatment_time=8)
+    zero_summary = zero_base.effect_summary()
+    assert zero_summary.table.loc["average", "mean"] == pytest.approx(15.0)
+    assert "15.00" in zero_summary.text
+    assert "inf" not in zero_summary.text.lower()
+    assert "includes zero" not in zero_summary.text
+    assert (
+        "The cross-time interval is undefined for a single time point."
+        in zero_summary.text
+    )
+
+
+def test_effect_summary_ols_unavailable_interval_for_two_time_points():
+    """A rounded t quantile does not make a two-point window a singleton."""
+    experiment = _ols_its(
+        np.concatenate([np.full(8, 20.0), [24.0, 26.0]]), treatment_time=8
+    )
+
+    summary = experiment.effect_summary(alpha=1e-20)
+    average = summary.table.loc["average"]
+
+    assert average["mean"] == pytest.approx(5.0)
+    assert np.isfinite(average["p_value"])
+    assert not np.isfinite(average[["ci_lower", "ci_upper"]]).any()
+    assert "The cross-time confidence interval could not be computed." in summary.text
+    assert "single time point" not in summary.text
+    assert "includes zero" not in summary.text
+
+
+def test_ols_prose_keeps_cumulative_interval_without_observed_totals():
+    """Omitting observed totals still prints a defined cumulative interval."""
+    from causalpy.reporting import (
+        _compute_statistics_ols,
+        _generate_prose_detailed_ols,
+    )
+
+    stats = _compute_statistics_ols(np.array([1.0, 3.0]), np.array([4.0, 6.0]))
+    text = _generate_prose_detailed_ols(stats, pd.Index([0, 1]), cumulative=True)
+
+    assert "The cumulative effect over the Post-period was 4.00" in text
+    assert "CI [" in text
+    assert "nan" not in text.lower()
 
 
 def test_ols_cumulative_relative_effect_is_ratio_of_cumulative_totals(
