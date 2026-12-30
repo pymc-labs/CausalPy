@@ -310,11 +310,12 @@ jobs:
       - name: Run tests
         env:
           NUMBA_CPU_NAME: generic
-        # The default addopts deselect `nightly` and `correctness` tests. Correctness runs in a separate job; `nightly` tests run in .github/workflows/nightly.yml. The suite runs in parallel with pytest-xdist (one worker per runner core); the serial run took ~25 min and hit the job timeout.
+        # On these hosted runners, xdist auto selects two physical cores.
+        # Four workers use both hardware threads per core (see #1585).
         run: |
           shopt -s nullglob
           before=(~/.pytensor/numba/*.nbc)
-          PYTHONPATH=scripts uv run --no-sync pytest -p pytest_timings -p ci_metrics --timings-file="$RUNNER_TEMP/timings/ordinary.json" -n auto --dist worksteal --durations=20 --cov-report= --cov-fail-under=0 --no-cov-on-fail
+          PYTHONPATH=scripts uv run --no-sync pytest -p pytest_timings -p ci_metrics --timings-file="$RUNNER_TEMP/timings/ordinary.json" -n 4 --dist worksteal --durations=20 --cov-report= --cov-fail-under=0 --no-cov-on-fail
           mkdir -p "$RUNNER_TEMP/ordinary"
           mv .coverage "$RUNNER_TEMP/ordinary/coverage-data"
           after=(~/.pytensor/numba/*.nbc)
