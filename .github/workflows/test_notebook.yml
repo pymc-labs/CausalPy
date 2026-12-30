@@ -58,6 +58,7 @@ jobs:
           uv pip install -r docs/requirements.txt -e ".[test,docs]"
 
       - name: Run notebooks
+        id: run-notebooks
         env:
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ strategy.job-total }}
@@ -65,3 +66,12 @@ jobs:
           uv run --no-sync python scripts/run_notebooks/runner.py
           --collection gallery --collection knowledgebase
           --shard "$SHARD" "$SHARD_COUNT"
+          --timings-file "$RUNNER_TEMP/notebook-timings.jsonl"
+
+      - name: Upload notebook timings
+        if: always() && (steps.run-notebooks.outcome == 'success' || steps.run-notebooks.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notebook-timings-${{ github.run_attempt }}-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/notebook-timings.jsonl
+          retention-days: 7

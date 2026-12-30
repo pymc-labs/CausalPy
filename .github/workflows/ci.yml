@@ -283,16 +283,16 @@ jobs:
         # leg fast if a doctest ever reaches the real MCMC sampler. The old
         # --config-file=causalpy/tests/conftest.py pointed pytest's rootdir at
         # causalpy/tests (a .py file carries no ini config), so it is dropped.
-        run: uv run --no-sync pytest --doctest-modules -p causalpy.tests.doctest_sampling --ignore=causalpy/tests/ causalpy/ --no-cov
+        run: PYTHONPATH=scripts uv run --no-sync pytest -p pytest_timings -p ci_metrics --timings-file="$RUNNER_TEMP/timings/doctests.json" --doctest-modules -p causalpy.tests.doctest_sampling --ignore=causalpy/tests/ causalpy/ --no-cov
       - name: Run extra tests
-        run: uv run --no-sync pytest docs/source/.codespell/test_notebook_to_markdown.py --no-cov
+        run: PYTHONPATH=scripts uv run --no-sync pytest -p pytest_timings -p ci_metrics --timings-file="$RUNNER_TEMP/timings/extra.json" docs/source/.codespell/test_notebook_to_markdown.py --no-cov
       - name: Run statistical correctness tests
         # CI restores a warm C cache only after these exact reproducibility tests; the manual migration baseline keeps a cold compiledir per capture for its exact raw-draw gate. Correctness tests also marked `nightly` (too heavy for PRs) run in .github/workflows/nightly.yml instead.
         env:
           PYTENSOR_FLAGS: base_compiledir=${{ runner.temp }}/pytensor-correctness
         run: |
           uv run --no-sync python -c "import pytensor; print('base_compiledir=', pytensor.config.base_compiledir); print('compiledir=', pytensor.config.compiledir)"
-          uv run --no-sync pytest -o addopts='' -m "correctness and not nightly" --cov=causalpy --cov-report= --cov-fail-under=0 --no-cov-on-fail
+          PYTHONPATH=scripts uv run --no-sync pytest -p pytest_timings -p ci_metrics --timings-file="$RUNNER_TEMP/timings/correctness.json" -o addopts='' -m "correctness and not nightly" --cov=causalpy --cov-report= --cov-fail-under=0 --no-cov-on-fail
       - name: Restore the PyTensor C-module cache
         id: pytensor-cmodules-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -335,7 +335,7 @@ jobs:
         run: |
           shopt -s nullglob
           before=(~/.pytensor/numba/*.nbc)
-          uv run --no-sync pytest -n auto --dist worksteal --durations=20 --cov-append --cov-report=xml --no-cov-on-fail
+          PYTHONPATH=scripts uv run --no-sync pytest -p pytest_timings -p ci_metrics --timings-file="$RUNNER_TEMP/timings/ordinary.json" -n auto --dist worksteal --durations=20 --cov-append --cov-report=xml --no-cov-on-fail
           after=(~/.pytensor/numba/*.nbc)
           echo "PyTensor Numba objects: ${#before[@]} before pytest, ${#after[@]} after" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save the PyTensor C-module cache
@@ -371,3 +371,12 @@ jobs:
         with:
           path: ~/.pytensor/numba
           key: ${{ steps.numba-cache.outputs.cache-primary-key }}
+
+      - name: Upload test timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timings-py${{ matrix.python-version }}-${{ matrix.pandas-group }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/timings/*.json
+          retention-days: 7
+          if-no-files-found: warn
