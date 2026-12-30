@@ -532,6 +532,8 @@ def test_injected_mock_builds_datatree_groups() -> None:
     injected_path = REPO_ROOT / "scripts" / "run_notebooks" / "injected.py"
     script = f"""
 import runpy
+from unittest.mock import patch
+import numpy as np
 import pymc as pm
 import xarray as xr
 namespace = runpy.run_path({str(injected_path)!r})
@@ -565,6 +567,20 @@ assert result["sample_stats"]["diverging"].sizes["draw"] == 100
 assert not result["posterior"]["x"].isel(chain=0).equals(
     result["posterior"]["x"].isel(chain=1)
 )
+
+# Exercise the unseeded model-comparison path with the active model, as in
+# structural_causal_models.ipynb. Check the per-draw likelihood numerically.
+with model, patch.object(pm, "sample_prior_predictive", wraps=pm.sample_prior_predictive) as prior:
+    full = pm.sample(draws=150, idata_kwargs={{"log_likelihood": True}})
+assert prior.call_args.kwargs["compile_kwargs"] == {{"mode": "FAST_COMPILE"}}
+assert set(full["log_likelihood"].data_vars) == {{"y", "z"}}
+assert set(full["observed_data"].data_vars) == {{"y", "z"}}
+draws = full["posterior"]["x"].values
+assert draws.shape == (2, 150)
+assert full["sample_stats"]["diverging"].shape == draws.shape
+for name, value in (("y", 0.0), ("z", 1.0)):
+    expected = -0.5 * ((value - draws)**2 + np.log(2 * np.pi))
+    np.testing.assert_allclose(full["log_likelihood"][name].values[..., 0], expected)
 """
 
     result = subprocess.run(
@@ -597,6 +613,16 @@ with pm.Model() as model:
 assert [call["random_seed"] for call in calls] == [1040, 1040]
 assert calls[0].get("compile_kwargs") is None
 assert calls[1]["compile_kwargs"] == {{"mode": namespace["FALLBACK_COMPILE_MODE"]}}
+calls.clear()
+with model:
+    try:
+        pm.sample(idata_kwargs={{"log_likelihood": True}})
+    except ZeroDivisionError:
+        pass
+    else:
+        raise AssertionError("A FAST_COMPILE error must not be retried")
+assert len(calls) == 1
+assert calls[0]["compile_kwargs"] == {{"mode": "FAST_COMPILE"}}
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -618,17 +644,19 @@ calls = 0
 def failing_sample_prior_predictive(*args, **kwargs):
     global calls
     calls += 1
+    assert kwargs.get("compile_kwargs") is None
     raise ValueError("model error")
 pm.sample_prior_predictive = failing_sample_prior_predictive
 with pm.Model() as model:
     pm.Normal("x")
-    try:
-        namespace["mock_sample"](random_seed=1040, model=model)
-    except ValueError as error:
-        assert str(error) == "model error"
-    else:
-        raise AssertionError("ValueError was not propagated")
-assert calls == 1
+    for seed, request in [(1040, None), (0, True), (None, None), (None, ["y"])]:
+        try:
+            pm.sample(random_seed=seed, model=model, idata_kwargs={{"log_likelihood": request}})
+        except ValueError as error:
+            assert str(error) == "model error"
+        else:
+            raise AssertionError("ValueError was not propagated")
+assert calls == 4
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
