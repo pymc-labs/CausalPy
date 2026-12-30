@@ -29,6 +29,8 @@ This is not a new imputation of the untreated outcome, and it is not a two-way f
 
 An event time enters the contrast only when both groups identify it. If high-sugar brands have never-treated cities and low-sugar brands do not, a late event time can be identified for high sugar and unidentified for low sugar. That time gets no contrast row. It is not filled with zero, and it is not compared against a missing cell. Pre-tax event times that both groups identify can still appear; they are a check that the groups were not already diverging, not a second treatment effect.
 
+For datetime and timedelta columns, staggered DiD counts observed periods from adoption. If one group skips a date, its next observed period can refer to a different date than the other group's. The wrapper rejects mismatched dates at shared lags in the event window. Align the calendars or use a common numeric time index before fitting.
+
 The overall contrast answers a different question. Each group averages its own identified post-treatment ATTs with equal weight per event time. Suppose high-sugar effects are 0, 0, 0 and 8, while low-sugar effects are 0, 0 and 0 with no fourth observation. The overall contrast is 2, even though the contrast is zero at every shared time. Check the event times in `level_att_event_time()` before interpreting an overall difference. If you need a common horizon, choose an `event_window` that both groups identify throughout.
 
 ## Subtract the draws, not the bounds

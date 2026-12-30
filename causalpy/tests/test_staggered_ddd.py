@@ -185,6 +185,35 @@ def test_mismatched_adoption_times_raise():
         _fit_ols(data, reference_level="low")
 
 
+@pytest.mark.parametrize("start", [pd.Timestamp("2026-01-01"), pd.Timedelta(0)])
+def test_calendar_lags_must_compare_the_same_periods(start):
+    data = _stacked()
+    dates = start + pd.to_timedelta(np.arange(8), unit="D")
+    data["time"] = dates[data.time]
+    sentinel = dates[-1] + pd.Timedelta(days=1)
+    data["treatment_time"] = data.treatment_time.map({4: dates[4], np.inf: sentinel})
+
+    def without_low_period(period, event_window=None):
+        panel = data.loc[(data.sugar != "low") | (data.time != dates[period])]
+        return _fit_ols(
+            panel,
+            reference_level="low",
+            never_treated_value=sentinel,
+            event_window=event_window,
+        )
+
+    # Ending follow-up earlier preserves the shared lags. Skipping an
+    # interior day would contrast day 6 with day 7 at event time one.
+    fit = without_low_period(7)
+    np.testing.assert_array_equal(
+        fit.contrast_att_event_time().event_time, np.arange(-4, 3)
+    )
+    with pytest.raises(cp.DataException, match="calendar"):
+        without_low_period(5)
+    limited = without_low_period(5, event_window=(-1, 0))
+    np.testing.assert_array_equal(limited.contrast_att_event_time().event_time, [-1, 0])
+
+
 def test_overall_ols_points_are_not_connected():
     data = pd.concat(
         [_stacked(), _panel(effect=2.0, sugar="mid", unit_offset=200, seed=5)],
@@ -198,6 +227,19 @@ def test_overall_ols_points_are_not_connected():
     assert len(overall_lines) == 1
     assert overall_lines[0].get_linestyle() == "None"
     assert len(overall_lines[0].get_ydata()) == 2
+    plt.close(fig)
+
+
+def test_tuple_levels_are_single_labels_in_tables_and_plots():
+    data = _stacked()
+    data["sugar"] = data.sugar.map({"high": ("high", 0), "low": ("low", 1)})
+    result = _fit_ols(data, reference_level=("low", 1))
+    assert result.level_att_event_time().level.unique().tolist() == [
+        ("high", 0),
+        ("low", 1),
+    ]
+    fig, axes = result.plot()
+    assert axes[1].get_legend_handles_labels()[1] == ["('high', 0) - ('low', 1)"]
     plt.close(fig)
 
 
@@ -296,13 +338,13 @@ def test_child_streams_respect_each_seed_without_advancing_the_template():
     data = _stacked()
     rng = np.random.default_rng(17)
 
-    def seeds(prior_seed):
+    def seeds(prior_seed, posterior_seed=rng):
         model = cp.pymc_models.LinearRegression(
-            sample_kwargs={"random_seed": rng, "chains": 2},
+            sample_kwargs={"random_seed": posterior_seed, "chains": 2},
             prior_sample_kwargs={"random_seed": prior_seed, "draws": 25},
         )
         children = _bayesian_ddd(data, model).experiments
-        assert model.sample_kwargs == {"random_seed": rng, "chains": 2}
+        assert model.sample_kwargs == {"random_seed": posterior_seed, "chains": 2}
         assert model.prior_sample_kwargs == {"random_seed": prior_seed, "draws": 25}
         assert all(
             e.model.prior_sample_kwargs["draws"] == 25 for e in children.values()
@@ -315,6 +357,9 @@ def test_child_streams_respect_each_seed_without_advancing_the_template():
     posterior, prior = seeds(23)
     assert len(set(posterior)) == len(set(prior)) == 2
     assert seeds(23) == (posterior, prior)
+    other_posterior, same_prior = seeds(23, posterior_seed=19)
+    assert other_posterior != posterior
+    assert same_prior == prior
     legacy = np.random.RandomState(42)
     same_posterior, other_prior = seeds(legacy)
     assert same_posterior == posterior
@@ -449,8 +494,15 @@ def test_labeled_draw_arrays_produce_intervals():
     level_table["att_lower"] = level_table["att"] - 0.1
     level_table["att_upper"] = level_table["att"] + 0.1
     result.level_att_event_time = lambda: level_table
+    # A skewed posterior can put the mean outside its highest-density interval.
+    table.loc[0, ["att_lower", "att_upper"]] = [1.0, 2.0]
     result.contrast_att_event_time = lambda **kwargs: table
     fig, axes = result.plot()
+    line = next(line for line in axes[1].lines if line.get_label() == "high - low")
+    np.testing.assert_allclose(line.get_ydata(), [3.0, 7.0, 11.0])
+    np.testing.assert_allclose(
+        axes[1].collections[0].get_segments()[0][:, 1], [1.0, 2.0]
+    )
     assert axes[0].containers
     assert axes[2].containers
     plt.close(fig)

@@ -398,7 +398,12 @@ class StaggeredDifferenceInDifferences(
             self._calendar_period_index = None
             # Floating result before missing never-treated values: pandas 3
             # disallows dtype-changing in-place assignment.
-            event_time = (time - cohort).astype(float)
+            if pd.api.types.is_unsigned_integer_dtype(time):
+                # Subtract as Python integers before converting the lag to float.
+                # Unsigned subtraction would wrap pre-treatment lags above zero.
+                event_time = (time.astype(object) - cohort.astype(object)).astype(float)
+            else:
+                event_time = (time - cohort).astype(float)
         self.data["event_time"] = event_time.where(
             cohort != self.never_treated_value, np.nan
         )

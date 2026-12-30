@@ -69,7 +69,9 @@ class StaggeredDifferenceInDifferencesInDifferences:
     unit_variable_name : str
         Column identifying units. A unit may belong to only one level.
     time_variable_name : str
-        Column identifying time periods.
+        Column identifying time periods. Datetime and timedelta lags count
+        observed periods. Shared lags must refer to the same calendar periods
+        for each adoption cohort in a contrast.
     level_variable_name : str
         Column of predefined third-dimension levels, such as a sugar profile.
     treated_variable_name : str, optional
@@ -152,6 +154,7 @@ class StaggeredDifferenceInDifferencesInDifferences:
             )
         self.experiments = experiments
         self._validate_adoption_timing()
+        self._validate_calendar_alignment(panel)
 
     def fit(self) -> Self:
         """Fit each level's staggered DiD experiment and return this object."""
@@ -170,7 +173,7 @@ class StaggeredDifferenceInDifferencesInDifferences:
         frames = []
         for level, experiment in self.experiments.items():
             table = experiment.result.att_event_time.copy()
-            table.insert(0, "level", level)
+            table.insert(0, "level", [level] * len(table))
             frames.append(table)
         return pd.concat(frames, ignore_index=True)
 
@@ -410,6 +413,36 @@ class StaggeredDifferenceInDifferencesInDifferences:
                 f"Levels {mismatched} do not match {expected}."
             )
 
+    def _validate_calendar_alignment(self, panel: pd.DataFrame) -> None:
+        """Do not pair ordinal lags that refer to different calendar periods."""
+        time = self.time_variable_name
+        if not isinstance(pd.Index(panel[time]), pd.DatetimeIndex | pd.TimedeltaIndex):
+            return
+        calendars = {
+            level: pd.Index(rows[time].unique()).sort_values()
+            for level, rows in panel.groupby(
+                self.level_variable_name, observed=True, sort=False
+            )
+        }
+        for a, b in self._pairs:
+            left, right = calendars[a], calendars[b]
+            for cohort in self.experiments[a].cohorts:
+                # Each fit counts from its first observed period at or after adoption.
+                i, j = left.searchsorted(cohort), right.searchsorted(cohort)
+                first = max(-i, -j)
+                last = min(len(left) - i, len(right) - j) - 1
+                if self.event_window is not None:
+                    first = max(first, self.event_window[0])
+                    last = min(last, self.event_window[1])
+                if first <= last and not left[i + first : i + last + 1].equals(
+                    right[j + first : j + last + 1]
+                ):
+                    raise DataException(
+                        f"Levels {a!r} and {b!r} have different calendar periods "
+                        f"at shared event times for cohort {cohort}. Align the observation "
+                        "grids or use a common numeric time index."
+                    )
+
 
 def _fresh_model(
     model: PyMCModel | RegressorMixin | None,
@@ -522,13 +555,19 @@ def _errorbar(
     connect: bool = True,
 ) -> None:
     if {"att_lower", "att_upper"}.issubset(frame.columns):
-        yerr = np.vstack(
-            [
-                frame["att"].to_numpy() - frame["att_lower"].to_numpy(),
-                frame["att_upper"].to_numpy() - frame["att"].to_numpy(),
-            ]
+        # An HDI need not contain the posterior mean. Draw its endpoints
+        # around their midpoint and show the mean as a separate marker.
+        lower = frame["att_lower"].to_numpy()
+        upper = frame["att_upper"].to_numpy()
+        (points,) = ax.plot(x, frame["att"], "o", label=label)
+        ax.errorbar(
+            x,
+            (lower + upper) / 2,
+            yerr=(upper - lower) / 2,
+            fmt="none",
+            color=points.get_color(),
+            capsize=3,
         )
-        ax.errorbar(x, frame["att"], yerr=yerr, fmt="o", capsize=3, label=label)
         return
     ax.plot(
         x,
