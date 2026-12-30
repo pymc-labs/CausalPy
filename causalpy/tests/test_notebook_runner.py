@@ -13,6 +13,7 @@
 #   limitations under the License.
 """Tests for resource-safe documentation notebook selection."""
 
+import json
 import shlex
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output
 
 from scripts.run_notebooks import runner
 
@@ -142,6 +144,7 @@ def test_pattern_and_exclusion_filters_compose(
 def test_workflow_shards_are_exhaustive_and_non_overlapping(
     notebook_collections: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     workflow = yaml.safe_load(
         (REPO_ROOT / ".github" / "workflows" / "test_notebook.yml").read_text()
@@ -185,13 +188,20 @@ def test_workflow_shards_are_exhaustive_and_non_overlapping(
     ]
     executed: list[Path] = []
 
-    def record_execution(path: Path, *, full: bool) -> None:
+    def record_execution(
+        path: Path, *, full: bool, timing: runner.NotebookTiming
+    ) -> None:
         assert full is False
+        assert timing.notebook == path.relative_to(tmp_path).as_posix()
         executed.append(path)
 
     monkeypatch.setattr(runner, "run_notebook", record_execution)
     for index in shards:
-        variables = {"$SHARD": str(index), "$SHARD_COUNT": str(len(shards))}
+        variables = {
+            "$SHARD": str(index),
+            "$SHARD_COUNT": str(len(shards)),
+            "$RUNNER_TEMP/notebook-timings.jsonl": str(tmp_path / "timings.jsonl"),
+        }
         assert runner.main([variables.get(arg, arg) for arg in command[5:]]) == 0
     assert sorted(executed) == sorted(expected)
 
@@ -295,6 +305,7 @@ def test_collection_root_cannot_alias_another_collection(
 def test_main_list_mode_never_executes_notebooks(
     notebook_collections: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     executed: list[tuple[Path, bool]] = []
     monkeypatch.setattr(
@@ -303,8 +314,84 @@ def test_main_list_mode_never_executes_notebooks(
         lambda path, *, full=False: executed.append((path, full)),
     )
 
-    assert runner.main(["--list"]) == 0
+    report = tmp_path / "timings.jsonl"
+    assert runner.main(["--list", "--timings-file", str(report)]) == 0
     assert executed == []
+    assert not report.exists()
+
+
+def test_notebook_timings_include_failures_and_rank_code_cells(
+    notebook_collections: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    failing = notebook_collections["gallery"] / "alpha-pymc.ipynb"
+    succeeding = notebook_collections["gallery"] / "beta-sklearn.ipynb"
+    report = tmp_path / "timings.jsonl"
+    for path, metadata in (
+        (failing, {}),
+        (succeeding, {"causalpy": {"requires_real_sampling": True}}),
+    ):
+        runner.write_ipynb(new_notebook(metadata=metadata), str(path))
+    originals = [path.read_bytes() for path in (failing, succeeding)]
+
+    executed = new_notebook(
+        cells=[
+            new_markdown_cell(metadata={"papermill": {"duration": 100}}),
+            new_code_cell(),
+            *[
+                new_code_cell(
+                    source="hidden source",
+                    outputs=[new_output("stream", text="hidden output")],
+                    metadata={"papermill": {"duration": seconds}},
+                )
+                for seconds in (1, 5, 4, 2, 6, 3)
+            ],
+        ]
+    )
+    execution_error = ValueError("cell failed")
+
+    def execute_notebook(*, input_path: str, output_path: None, **kwargs):
+        assert output_path is None
+        if runner.load_notebook_node(input_path).cells:
+            raise execution_error
+        return executed
+
+    monkeypatch.setattr(runner.papermill, "execute_notebook", execute_notebook)
+    monkeypatch.setattr(runner, "perf_counter", iter([10, 12, 20, 23.25]).__next__)
+    with pytest.raises(RuntimeError, match=r"1 notebook\(s\) failed") as error:
+        runner.main(
+            [
+                "--notebook",
+                str(failing),
+                "--notebook",
+                str(succeeding),
+                "--timings-file",
+                str(report),
+            ]
+        )
+
+    assert error.value.__cause__ is execution_error
+    assert [path.read_bytes() for path in (failing, succeeding)] == originals
+    assert [json.loads(line) for line in report.read_text().splitlines()] == [
+        {
+            "notebook": "docs/source/notebooks/alpha-pymc.ipynb",
+            "sampling_mode": "mock",
+            "outcome": "failed",
+            "elapsed_seconds": 2,
+            "slow_cells": [],
+        },
+        {
+            "notebook": "docs/source/notebooks/beta-sklearn.ipynb",
+            "sampling_mode": "real",
+            "outcome": "passed",
+            "elapsed_seconds": 3.25,
+            "slow_cells": [
+                {"cell_index": index, "elapsed_seconds": seconds}
+                for index, seconds in ((6, 6), (3, 5), (4, 4), (7, 3), (5, 2))
+            ],
+        },
+    ]
 
 
 def test_full_execution_allows_long_silent_cells(
