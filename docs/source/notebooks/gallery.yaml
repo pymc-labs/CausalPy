@@ -9,6 +9,11 @@ description: >-
 intro: |
   On this page you can find a gallery of example notebooks that demonstrate the use of CausalPy.
 
+# Keep these examples in notebook CI while the planner is under scientific review.
+unpublished:
+  - synthetic-control-design-pymc
+  - synthetic-control-duration-pymc
+
 groups:
   - title: Panel data methods
     intro: |
@@ -32,10 +37,6 @@ groups:
         cards:
           - title: Synthetic control with `pymc` models
             notebook: synthetic-control-pymc
-          - title: Plan a synthetic-control test (experimental preview)
-            notebook: synthetic-control-design-pymc
-          - title: Compare synthetic-control durations (experimental preview)
-            notebook: synthetic-control-duration-pymc
           - title: The effects of Brexit
             notebook: synthetic-control-brexit-pymc
           - title: Synthetic Difference-in-Differences with `pymc` models

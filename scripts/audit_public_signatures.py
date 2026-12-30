@@ -281,7 +281,9 @@ def _documented_module_roots() -> list[str]:
         if stripped == ".. autosummary::":
             in_autosummary = True
             continue
-        if not in_autosummary:
+        if stripped.startswith("% audit-only:"):
+            stripped = stripped.removeprefix("% audit-only:").strip()
+        elif not in_autosummary:
             continue
         if stripped == "```":
             break
