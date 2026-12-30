@@ -147,7 +147,7 @@ jobs:
         run: >-
           uv sync --locked --extra test --extra dev --python ${{ matrix.python-version }}
           --group ${{ matrix.pandas-group }}
-      - name: Fingerprint the resolved PyTensor C-cache runtime
+      - name: Fingerprint the resolved PyTensor cache runtimes
         id: pytensor-c-cache-fingerprint
         run: |
           uv run --no-sync python - <<'PY'
@@ -230,6 +230,18 @@ jobs:
               output.write(
                   f"digest={hashlib.sha256(canonical.encode()).hexdigest()}\n"
               )
+              # The ordinary suite runs Numba with a portable target. Keep
+              # host-specific GCC flags in the separate C fingerprint above.
+              numba_runtime = {
+                  "packages": runtime["packages"],
+                  "python": sys.version,
+                  "abi": sys.implementation.cache_tag,
+                  "libc": platform.libc_ver(),
+                  "pytensor": pytensor.config.get_config_hash(),
+                  "blas": pytensor.config.blas__ldflags,
+              }
+              encoded = json.dumps(numba_runtime, sort_keys=True).encode()
+              output.write(f"numba={hashlib.sha256(encoded).hexdigest()}\n")
           PY
       - name: Show environment
         run: |
@@ -291,9 +303,41 @@ jobs:
       - name: Discard a non-exact PyTensor C-module cache restore
         if: steps.pytensor-cmodules-cache.outputs.cache-hit != 'true'
         run: rm -rf ~/.pytensor/compiledir_*
+      # PyTensor's Numba cache is a sibling of compiledir_*. Start with an
+      # empty directory so native objects from doctests never enter it.
+      - name: Prepare the ordinary suite's Numba cache
+        run: rm -rf ~/.pytensor/numba
+      # PyTensor's Numba locator has a constant source stamp. Invalidate
+      # even on test-only Python edits until changed-source reuse is proven.
+      - name: Look up the portable Numba snapshot
+        id: numba-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pytensor/numba
+          key: >-
+            pytensor-numba-generic-v2-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python-version }}-${{ matrix.pandas-group }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'causalpy/**/*.py') }}-${{ steps.pytensor-c-cache-fingerprint.outputs.numba }}
+          # A push is the cold control and may publish a missing snapshot.
+          lookup-only: ${{ github.event_name == 'push' }}
+      - name: Discard non-exact or incomplete Numba snapshots
+        env:
+          EXACT_HIT: ${{ github.event_name == 'pull_request' && steps.numba-cache.outputs.cache-hit == 'true' }}
+        run: |
+          set -o pipefail
+          if [[ "$EXACT_HIT" != true ]] || ! (
+            cd ~/.pytensor/numba && sha256sum *.nbi *.nbc | cmp -s - manifest.sha256
+          ); then
+            rm -rf ~/.pytensor/numba
+          fi
       - name: Run tests
+        env:
+          NUMBA_CPU_NAME: generic
         # The default addopts deselect `nightly` and `correctness` tests. Correctness runs in the step above; `nightly` tests run in .github/workflows/nightly.yml. The suite runs in parallel with pytest-xdist (one worker per runner core); the serial run took ~25 min and hit the job timeout.
-        run: uv run --no-sync pytest -n auto --dist worksteal --cov-append --cov-report=xml --no-cov-on-fail
+        run: |
+          shopt -s nullglob
+          before=(~/.pytensor/numba/*.nbc)
+          uv run --no-sync pytest -n auto --dist worksteal --durations=20 --cov-append --cov-report=xml --no-cov-on-fail
+          after=(~/.pytensor/numba/*.nbc)
+          echo "PyTensor Numba objects: ${#before[@]} before pytest, ${#after[@]} after" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save the PyTensor C-module cache
         if: steps.pytensor-cmodules-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -311,3 +355,19 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }} # use token for more robust uploads
           name: py${{ matrix.python-version }}-pandas${{ matrix.pandas-version }}
           fail_ci_if_error: false
+      - name: Validate the locally built Numba snapshot
+        id: validate-numba
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.numba-cache.outputs.cache-hit != 'true'
+        run: |
+          if uv run --no-sync python scripts/validate_numba_cache.py; then
+            (cd ~/.pytensor/numba && sha256sum *.nbi *.nbc > manifest.sha256)
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Skipping incomplete or incompatible Numba cache"
+          fi
+      - name: Publish the portable Numba snapshot
+        if: steps.validate-numba.outputs.valid == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pytensor/numba
+          key: ${{ steps.numba-cache.outputs.cache-primary-key }}
