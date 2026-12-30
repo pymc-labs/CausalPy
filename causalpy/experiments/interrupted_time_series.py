@@ -34,6 +34,7 @@ from causalpy.experiments.model_adapter import build_coords
 from causalpy.formula_utils import build_design_matrices, build_formula_matrices
 from causalpy.input_data import DataFrameLike, to_pandas_with_time_index
 from causalpy.plot_utils import (
+    _posterior_legend_handle,
     _PosteriorPlotStyle,
     format_r2_score,
     get_hdi_to_df,
@@ -757,7 +758,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 **style,
                 plot_hdi_kwargs={"color": "C0"},
             )
-            handles.append((h_line, h_patch))
+            handles.append(_posterior_legend_handle(h_line, h_patch))
             labels.append("Pre-intervention period")
 
             (h,) = ax[0].plot(
@@ -788,7 +789,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
                 )
                 handles.append(errbar)
             else:
-                handles.append((h_line, h_patch))
+                handles.append(_posterior_legend_handle(h_line, h_patch))
             labels.append(counterfactual_label)
 
             ax[0].plot(self.datapost.index, post_y, "k.", zorder=3)
@@ -988,7 +989,7 @@ class InterruptedTimeSeries(BaseExperiment[CausalResult]):
         if self.treatment_end_time is not None:
             ax.axvline(x=self.treatment_end_time, ls=":", lw=1.5, color="k", zorder=1.5)
         ax.legend(
-            handles=[tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)],
+            handles=[_posterior_legend_handle(h_line, h_patch)],
             labels=["Prior counterfactual"],
             fontsize=LEGEND_FONT_SIZE,
         )

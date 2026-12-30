@@ -33,7 +33,11 @@ from causalpy.date_utils import (
 )
 from causalpy.experiments._results import SyntheticDifferenceInDifferencesResult
 from causalpy.input_data import DataFrameLike, to_pandas_with_time_index
-from causalpy.plot_utils import _PosteriorPlotStyle, plot_posterior_over_x
+from causalpy.plot_utils import (
+    _posterior_legend_handle,
+    _PosteriorPlotStyle,
+    plot_posterior_over_x,
+)
 from causalpy.pymc_models import PyMCModel, SyntheticDifferenceInDifferencesWeightFitter
 from causalpy.reporting import EffectSummary
 
@@ -801,7 +805,7 @@ class SyntheticDifferenceInDifferences(
             **style,
             plot_hdi_kwargs={"color": "C0"},
         )
-        handles = [(h_line, h_patch)]
+        handles = [_posterior_legend_handle(h_line, h_patch)]
         labels = ["Pre-intervention fit"]
 
         # Observed outcome of the unit effect_summary() selects by default.
@@ -824,7 +828,7 @@ class SyntheticDifferenceInDifferences(
             **style,
             plot_hdi_kwargs={"color": "C1"},
         )
-        handles.append((h_line, h_patch))
+        handles.append(_posterior_legend_handle(h_line, h_patch))
         labels.append("Counterfactual")
 
         ax[0].plot(
@@ -972,7 +976,7 @@ class SyntheticDifferenceInDifferences(
         treatment_time = self._convert_treatment_time_for_axis(ax, self.treatment_time)
         ax.axvline(x=treatment_time, ls="-", lw=3, color="r")
         ax.legend(
-            handles=[tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)],
+            handles=[_posterior_legend_handle(h_line, h_patch)],
             labels=["Prior counterfactual"],
         )
         ax.set(title="Prior predictive check")

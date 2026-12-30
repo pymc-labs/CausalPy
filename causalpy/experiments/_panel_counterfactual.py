@@ -51,6 +51,7 @@ from causalpy.constants import HDI_PROB, LEGEND_FONT_SIZE
 from causalpy.date_utils import _combine_datetime_indices, format_date_axes
 from causalpy.experiments._results import CausalResult
 from causalpy.plot_utils import (
+    _posterior_legend_handle,
     _PosteriorPlotStyle,
     get_hdi_to_df,
     has_posterior_draws,
@@ -619,7 +620,7 @@ def _plot_prior_check(
     converted = _convert_treatment_time_for_axis(ax, treatment_time)
     ax.axvline(x=converted, ls="-", lw=3, color="r", zorder=1.5)
     ax.legend(
-        handles=[tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)],
+        handles=[_posterior_legend_handle(h_line, h_patch)],
         labels=["Prior counterfactual"],
         fontsize=LEGEND_FONT_SIZE,
     )
@@ -668,7 +669,7 @@ def _plot_counterfactual(
             **style,
             plot_hdi_kwargs={"color": "C0"},
         )
-        handles.append((h_line, h_patch))
+        handles.append(_posterior_legend_handle(h_line, h_patch))
         labels.append("Pre-intervention period")
 
         (h,) = ax[0].plot(pre_index, pre_treated, "k.", label="Observations")
@@ -682,7 +683,7 @@ def _plot_counterfactual(
             **style,
             plot_hdi_kwargs={"color": "C1"},
         )
-        handles.append((h_line, h_patch))
+        handles.append(_posterior_legend_handle(h_line, h_patch))
         labels.append(counterfactual_label)
         ax[0].plot(post_index, post_treated, "k.")
     else:

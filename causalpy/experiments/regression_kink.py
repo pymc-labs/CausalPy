@@ -30,6 +30,7 @@ from causalpy.experiments._results import KinkResult
 from causalpy.experiments.model_adapter import build_coords
 from causalpy.plot_utils import (
     _PosteriorPlotStyle,
+    _posterior_legend_handle,
     format_r2_score,
     plot_posterior_over_x,
 )
@@ -461,7 +462,7 @@ class RegressionKink(BaseExperiment[KinkResult]):
             **style,
             plot_hdi_kwargs={"color": "C1"},
         )
-        handles = [(h_line, h_patch)]
+        handles = [_posterior_legend_handle(h_line, h_patch)]
         labels = ["Posterior mean"]
 
         # create strings to compose title
@@ -529,7 +530,7 @@ class RegressionKink(BaseExperiment[KinkResult]):
             label="treatment threshold",
         )
         ax.legend(
-            handles=[tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)],
+            handles=[_posterior_legend_handle(h_line, h_patch)],
             labels=["Prior fit"],
             fontsize=LEGEND_FONT_SIZE,
         )

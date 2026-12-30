@@ -31,6 +31,7 @@ from causalpy.experiments.model_adapter import build_coords
 from causalpy.formula_utils import build_design_matrices, build_formula_matrices
 from causalpy.input_data import DataFrameLike, to_pandas
 from causalpy.plot_utils import (
+    _posterior_legend_handle,
     _PosteriorPlotStyle,
     plot_posterior_over_x,
     plot_scalar_posterior,
@@ -503,7 +504,7 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
             plot_hdi_kwargs={"color": "C0"},
             label="Control group",
         )
-        handles = [(h_line, h_patch)]
+        handles = [_posterior_legend_handle(h_line, h_patch)]
         labels = ["Control group"]
 
         # plot posterior predictive of treated
@@ -515,7 +516,7 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
             plot_hdi_kwargs={"color": "C1"},
             label="Treatment group",
         )
-        handles.append((h_line, h_patch))
+        handles.append(_posterior_legend_handle(h_line, h_patch))
         labels.append("Treatment group")
 
         ax[0].legend(
@@ -573,7 +574,7 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
             plot_hdi_kwargs={"color": "C0"},
             label="Control group",
         )
-        handles = [tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)]
+        handles = [_posterior_legend_handle(h_line, h_patch)]
         labels = ["Control group"]
 
         # plot prior predictive of treated
@@ -585,7 +586,7 @@ class PrePostNEGD(BaseExperiment[CoefficientResult]):
             plot_hdi_kwargs={"color": "C1"},
             label="Treatment group",
         )
-        handles.append(tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch))
+        handles.append(_posterior_legend_handle(h_line, h_patch))
         labels.append("Treatment group")
 
         ax.legend(
