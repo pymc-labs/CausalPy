@@ -143,11 +143,7 @@ def test_workflow_comments_without_failing_and_without_pr_checkout() -> None:
     assert "No closing keyword" not in workflow
 
 
-def test_workflow_skips_bot_authors_even_when_actor_is_human() -> None:
+def test_workflow_reminder_depends_only_on_pr_author_type() -> None:
     workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
     condition = workflow["jobs"]["remind"]["if"]
-    clauses = {clause.strip() for clause in condition.split("&&")}
-    assert "github.event.pull_request.user.type != 'Bot'" in clauses
-    for name in ("[bot]", "dependabot", "renovate"):
-        assert f"!contains(github.event.pull_request.user.login, '{name}')" in clauses
-        assert f"!contains(github.actor, '{name}')" in clauses
+    assert condition == "github.event.pull_request.user.type != 'Bot'"
