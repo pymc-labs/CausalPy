@@ -2,6 +2,10 @@
 
 Agent workflow for working in this repo. For codebase design and conventions, read [ARCHITECTURE.md](ARCHITECTURE.md) before core code changes. Do **not** load [CONTRIBUTING.md](CONTRIBUTING.md) by default — it is a long human-contributor guide (setup, permissions, PR etiquette). Consult it only when the task is explicitly about contributor workflow or onboarding humans.
 
+## Choosing a method
+
+Before choosing a CausalPy method, answering a causal-inference question, or writing an example or notebook, read [`causalpy/skills/choosing-causalpy-methods/SKILL.md`](causalpy/skills/choosing-causalpy-methods/SKILL.md) and follow it. This includes plain-language impact questions that never say "causal", such as "did the campaign work?" or the lift of a rollout or policy (full list in its [triggers](causalpy/skills/choosing-causalpy-methods/references/triggers.md)). Once the method is chosen, use [`causalpy/skills/running-causalpy-experiments/SKILL.md`](causalpy/skills/running-causalpy-experiments/SKILL.md). These are user-facing skills, but they apply to maintainer work on examples and docs too.
+
 ## Existing functionality and API gaps
 
 Before implementing an analysis, diagnostic, or documentation example, inspect the existing public API and relevant examples.
@@ -95,7 +99,7 @@ Renamed or deleted how-to pages must keep a **permanent** entry in `rediraffe_re
 ## Code quality checks
 
 - **Before committing**: Use `uv run prek run` during iterative edits and run `uv run prek run --all-files` before committing to ensure all checks pass (linting, formatting)
-- **Type checking**: `mypy` is intentionally **not** in `prek` — it only says anything useful when the project dependencies are importable, and a hook environment does not have them (issue #1127). Run `uv run make typecheck` (or `$CONDA_EXE run -n CausalPy make typecheck` on the conda fallback); CI runs the same target from the test job. Scope and the per-module allowlist live in `[tool.mypy]` in `pyproject.toml`.
+- **Type checking**: `mypy` is intentionally **not** in `prek` — it only says anything useful when the project dependencies are importable, and a hook environment does not have them (issue #1127). Run `uv run make typecheck` (or `$CONDA_EXE run -n CausalPy make typecheck` on the conda fallback); CI runs the same target from the test job. Scope and settings live in `[tool.mypy]` in `pyproject.toml`.
 - **Patch coverage (milestones, not every commit)**: `uv run make test-patch-cov` is intentionally **not** in `prek` — it runs the full test suite (~90s+) and requires the project environment. Run it at meaningful checkpoints when Python source or tests under `causalpy/` changed, not on every small commit:
   - A PR is ready for review, or you are about to push for CI
   - You finished a large or multi-file task touching production code
@@ -121,6 +125,6 @@ Repo-level agent skills are reserved for crucial CausalPy practice that does not
 
 `.agents/skills/` is the only tracked home for a future repo-level skill. Do not add one unless the practice is specific to this repository, changes an agent's decisions, and is a poor fit for `AGENTS.md` or `ARCHITECTURE.md`. There are currently no repo-level skills. See `.agents/skills/README.md`.
 
-User-facing skills live in `causalpy/skills/`. They teach agents how to use CausalPy for causal inference tasks. They are not maintainer workflows, they are not symlinked into developer skill-discovery paths, and they are distributed via [Decision AI Hub](https://hub.decision.ai). When they change, include a PR note or follow-up task to update the Hub copy after merge.
+User-facing skills live in `causalpy/skills/`. They teach agents how to use CausalPy for causal inference tasks. They are not maintainer workflows, and they are not symlinked into developer skill-discovery paths. `skills.sh.json` points the skills CLI (`npx skills add`) at that directory. Do not add copies or stubs of them under `.agents/skills/`: the CLI would install those in place of the real skills.
 
 Do not commit local compatibility symlinks such as `.cursor/skills`, `.claude/skills`, or `.github/skills`. Do not commit `.cursor/`; editor and agent configuration stays with the developer.

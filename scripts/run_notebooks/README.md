@@ -23,10 +23,7 @@ The notebook runner mirrors the CI setup and expects a full docs/test environmen
    uv sync --locked --extra test --extra docs
    ```
 
-   Note: CI's notebook workflow additionally installs the docs-only PyMC-Marketing
-   pin from `docs/requirements.txt` first via `uv pip install`
-   (unlocked — its pins conflict with `uv.lock`'s floors). See
-   `.github/workflows/test_notebook.yml`.
+   To match the notebook CI environment, create a fresh Python 3.12 environment with `uv venv --python 3.12`, then run `uv pip install -r docs/requirements.txt -e ".[test,docs]"` to resolve the docs-only PyMC-Marketing requirements and project extras together.
 
    Alternative (conda/micromamba environment, or plain pip):
 

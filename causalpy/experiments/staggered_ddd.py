@@ -20,12 +20,14 @@ and does not read private helpers of the child experiments.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any, Self
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 from matplotlib import pyplot as plt
+from pymc.util import get_random_generator
 from sklearn.base import RegressorMixin, clone
 
 from causalpy.constants import HDI_PROB
@@ -47,13 +49,15 @@ class StaggeredDifferenceInDifferencesInDifferences:
     only when both levels identify ``e``. A named ``reference_level`` returns
     one contrast per other level, in the direction other-minus-reference.
     ``contrasts`` returns only those ordered pairs, in the requested direction.
-    The overall post-treatment summary is contrasted the same way.
+    The overall contrast subtracts the two level-specific post-treatment
+    averages, which can cover different event times.
 
     Bayesian intervals are highest-density intervals of within-draw
     differences. They are not differences of subgroup standard errors or
-    interval endpoints. Independent draws are valid when the level fits
-    factorize, which this class requires by rejecting a unit that appears in
-    more than one level. OLS contrasts are point differences, with no interval.
+    interval endpoints. This assumes the joint posterior factorizes across
+    levels. The estimator rejects overlapping units, but even disjoint units
+    can experience shared shocks that make separate fits inappropriate.
+    OLS contrasts are point differences, with no interval.
 
     Parameters
     ----------
@@ -76,7 +80,9 @@ class StaggeredDifferenceInDifferencesInDifferences:
         Value marking never-treated units. Defaults to ``np.inf``.
     model : PyMCModel or RegressorMixin, optional
         Unfitted model template. Each level receives its own copy. Defaults
-        to the staggered DiD default model.
+        to the staggered DiD default model. Each configured PyMC seed
+        produces a separate stream per level in order of first appearance.
+        Repeat the fit with the same data order and seeds to reproduce it.
     event_window : tuple of int, optional
         Event-time window passed unchanged to every level.
     reference_event_time : int, optional
@@ -130,7 +136,7 @@ class StaggeredDifferenceInDifferencesInDifferences:
         self._validate_units(panel)
 
         experiments: dict[Any, StaggeredDifferenceInDifferences] = {}
-        for level in self.levels:
+        for level, level_model in _level_models(model, self.levels).items():
             level_data = panel.loc[panel[level_variable_name] == level].copy()
             experiments[level] = StaggeredDifferenceInDifferences(
                 level_data,
@@ -140,7 +146,7 @@ class StaggeredDifferenceInDifferencesInDifferences:
                 treated_variable_name=treated_variable_name,
                 treatment_time_variable_name=treatment_time_variable_name,
                 never_treated_value=never_treated_value,
-                model=_fresh_model(model),
+                model=level_model,
                 event_window=event_window,
                 reference_event_time=reference_event_time,
             )
@@ -220,8 +226,10 @@ class StaggeredDifferenceInDifferencesInDifferences:
     ) -> pd.DataFrame:
         """Contrast of each pair's overall post-treatment ATT.
 
-        A pair is omitted when either level has no identified post-treatment
-        event time. The difference is within-draw for Bayesian fits.
+        Each level averages its own identified post-treatment event times
+        with equal weights. If these sets differ, the result can differ from
+        the average contrast over shared event times. A pair is omitted when
+        either set is empty. Bayesian fits subtract within each draw.
 
         Parameters
         ----------
@@ -386,7 +394,7 @@ class StaggeredDifferenceInDifferencesInDifferences:
             raise DataException(
                 "A unit appears in more than one third-dimension level "
                 f"({names}). Independent level fits would ignore that "
-                "dependence. Split shared units before contrasting."
+                "dependence. Use a joint analysis for shared units."
             )
 
     def _validate_adoption_timing(self) -> None:
@@ -414,26 +422,53 @@ def _fresh_model(
     return clone(model)
 
 
+def _level_models(
+    template: PyMCModel | RegressorMixin | None, levels: list[Any]
+) -> dict[Any, PyMCModel | RegressorMixin | None]:
+    """Clone in first-appearance order without advancing the caller's RNG."""
+    models = {level: _fresh_model(template) for level in levels}
+    if isinstance(template, PyMCModel):
+        for phase, name in enumerate(("sample_kwargs", "prior_sample_kwargs")):
+            seed = getattr(template, name).get("random_seed")
+            if seed is None:
+                continue
+            # PyMC still accepts legacy RandomState for prior prediction.
+            if name == "prior_sample_kwargs" and isinstance(
+                seed, np.random.RandomState
+            ):
+                seed = deepcopy(seed).randint(2**30)
+            # The prior inherits the posterior seed by default. Split by phase
+            # first so even identical roots give distinct streams.
+            root = get_random_generator(seed).spawn(2)[phase]
+            for model, child in zip(
+                models.values(), root.spawn(len(models)), strict=True
+            ):
+                settings = dict(getattr(model, name))
+                settings["random_seed"] = int(child.integers(2**63))
+                setattr(model, name, settings)
+    return models
+
+
 def _adoption_times(experiment: StaggeredDifferenceInDifferences) -> tuple[Any, ...]:
     return tuple(experiment.cohorts)
 
 
-def _event_times(draws: Draws) -> list[int]:
+def _event_times(draws: Draws) -> list[int | float]:
     if isinstance(draws, pd.Series):
-        return [int(event_time) for event_time in draws.index]
+        return draws.index.tolist()
     if isinstance(draws, xr.DataArray):
-        return [int(event_time) for event_time in draws.coords["event_time"].values]
+        return draws.coords["event_time"].values.tolist()
     return []
 
 
-def _shared_event_times(left: Draws, right: Draws) -> list[int]:
+def _shared_event_times(left: Draws, right: Draws) -> list[int | float]:
     right_times = set(_event_times(right))
     return [
         event_time for event_time in _event_times(left) if event_time in right_times
     ]
 
 
-def _value_at(draws: Draws, event_time: int) -> xr.DataArray | float:
+def _value_at(draws: Draws, event_time: int | float) -> xr.DataArray | float:
     if isinstance(draws, pd.Series):
         return float(draws.loc[event_time])
     if isinstance(draws, xr.DataArray):
@@ -449,7 +484,9 @@ def _subtract(left: Draws, right: Draws) -> np.ndarray | float:
     return float(left) - float(right)
 
 
-def _difference_at(left: Draws, right: Draws, event_time: int) -> np.ndarray | float:
+def _difference_at(
+    left: Draws, right: Draws, event_time: int | float
+) -> np.ndarray | float:
     return _subtract(_value_at(left, event_time), _value_at(right, event_time))
 
 

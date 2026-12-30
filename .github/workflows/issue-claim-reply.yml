@@ -1,0 +1,115 @@
+name: Reply to requests for issues that are taken
+
+on:
+  # zizmor: ignore[dangerous-triggers]
+  # issue_comment runs with a write token, which this workflow needs to post
+  # its reply. Safe here: issue conversations only (the job skips pull request
+  # comments), actions/checkout is not given a ref so it checks out the default
+  # branch, and the comment body is written to a file by actions/github-script
+  # and read by the helper. It is never interpolated into a shell or an
+  # expression.
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: issue-claim-reply-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  reply:
+    name: Reply if the issue is taken
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Issues only (not pull request conversations), and never for maintainers
+    # or bots. The helper checks the role again.
+    if: >-
+      !github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      !contains(fromJSON('["MEMBER", "OWNER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+      !contains(github.actor, '[bot]') &&
+      !contains(github.actor, 'dependabot') &&
+      !contains(github.actor, 'renovate')
+    permissions:
+      # Read the default branch so the job can run the tested helper.
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Reply once if the issue is assigned or has an open pull request
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const {execFileSync} = require('child_process');
+
+            const helper = path.join(process.env.GITHUB_WORKSPACE, 'scripts', 'issue_claims.py');
+            const issue = context.payload.issue;
+            const comment = context.payload.comment;
+
+            function writeTemp(name, contents) {
+              const file = path.join(process.env.RUNNER_TEMP, name);
+              fs.writeFileSync(file, contents);
+              return file;
+            }
+
+            const linked = await github.graphql(
+              `query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  issue(number: $number) {
+                    closedByPullRequestsReferences(first: 20, includeClosedPrs: false) {
+                      nodes { number state }
+                    }
+                  }
+                }
+              }`,
+              {owner: context.repo.owner, repo: context.repo.repo, number: issue.number},
+            );
+            const pulls = linked.repository.issue.closedByPullRequestsReferences.nodes
+              .filter((node) => node.state === 'OPEN')
+              .map((node) => node.number);
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              per_page: 100,
+            });
+
+            const output = execFileSync(
+              'python3',
+              [
+                helper,
+                'claim-reply',
+                '--issue-file', writeTemp('issue.json', JSON.stringify(issue)),
+                '--pulls-file', writeTemp('pulls.json', JSON.stringify(pulls)),
+                '--comments-file', writeTemp('comments.json', JSON.stringify(comments.map((c) => c.body || ''))),
+                '--comment-file', writeTemp('comment.txt', comment.body || ''),
+              ],
+              {
+                encoding: 'utf8',
+                env: {
+                  PATH: process.env.PATH,
+                  COMMENTER: comment.user && comment.user.login ? comment.user.login : '',
+                  COMMENTER_ASSOCIATION: comment.author_association || '',
+                },
+              },
+            );
+            const decision = JSON.parse(output);
+            if (!decision.reply) {
+              core.info('No reply: not a request to take the issue, the issue is free, or a reply was already posted.');
+              return;
+            }
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body: decision.body,
+            });

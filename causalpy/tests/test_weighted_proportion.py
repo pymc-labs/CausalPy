@@ -13,6 +13,8 @@
 #   limitations under the License.
 """Regression tests for WeightedProportion root-mean-squared loss."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -79,3 +81,43 @@ def test_synthetic_control_stores_preperiod_rmse():
 
     assert result.model.mse == pytest.approx(expected)
     assert result.model.mse == pytest.approx(0.2361371152075593)
+
+
+@pytest.mark.parametrize("scale", [1e-165, 1e-6, 1e6, 1e155])
+def test_rescaling_panel_preserves_weights_and_scales_rmse(scale):
+    data = cp.load_data("sc").iloc[:70]
+    donors = data[list("abcdefg")].to_numpy()
+    outcome = data["actual"].to_numpy()
+    reference = WeightedProportion().fit(donors, outcome)
+    scaled = WeightedProportion().fit(donors * scale, outcome * scale)
+
+    np.testing.assert_allclose(scaled.coef_, reference.coef_, atol=1e-7)
+    assert scaled.mse / scale == pytest.approx(reference.mse)
+    assert scaled.coef_.sum() == pytest.approx(1)
+    assert np.all(scaled.coef_ >= 0)
+
+
+def test_small_donor_still_identifies_weights_near_an_exact_fit():
+    """A squared objective can stop early while the smaller donor's weight is wrong."""
+    donors = np.tile([[1e6, 0.0, 0.0], [0.0, 100.0, 0.0]], (20, 1))
+    weights = np.array([0.15, 0.8, 0.05])
+    model = WeightedProportion().fit(donors, donors @ weights)
+
+    np.testing.assert_allclose(model.coef_.ravel(), weights, atol=1e-6)
+
+
+def test_zero_panel_keeps_uniform_weights():
+    model = WeightedProportion().fit(np.zeros((5, 3)), np.zeros(5))
+
+    np.testing.assert_allclose(model.coef_, [[1 / 3] * 3])
+    assert model.mse == 0
+
+
+def test_solver_failure_does_not_publish_weights(monkeypatch):
+    failed = SimpleNamespace(success=False, message="Iteration limit reached")
+    monkeypatch.setattr(cp.skl_models, "minimize", lambda *args, **kwargs: failed)
+    model = WeightedProportion()
+
+    with pytest.raises(RuntimeError, match="Iteration limit reached"):
+        model.fit(*_noiseless_donors())
+    assert not hasattr(model, "coef_")

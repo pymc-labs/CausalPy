@@ -60,20 +60,6 @@ The synthetic control method is a statistical method used to evaluate the effect
 :link-type: doc
 :::
 
-:::{grid-item-card} Plan a synthetic-control test
-:class-card: sd-card-h-100
-:img-top: ../_static/thumbnails/synthetic-control-design-pymc.png
-:link: synthetic-control-design-pymc
-:link-type: doc
-:::
-
-:::{grid-item-card} Compare synthetic-control durations
-:class-card: sd-card-h-100
-:img-top: ../_static/thumbnails/synthetic-control-duration-pymc.png
-:link: synthetic-control-duration-pymc
-:link-type: doc
-:::
-
 :::{grid-item-card} The effects of Brexit
 :class-card: sd-card-h-100
 :img-top: ../_static/thumbnails/synthetic-control-brexit-pymc.png
@@ -221,6 +207,13 @@ A quasi-experimental design that uses time series methods to generate counterfac
 :class-card: sd-card-h-100
 :img-top: ../_static/thumbnails/interrupted-time-series-placebo-in-time-analysis.png
 :link: interrupted-time-series-placebo-in-time-analysis
+:link-type: doc
+:::
+
+:::{grid-item-card} Seasonality in quasi-experimental time series
+:class-card: sd-card-h-100
+:img-top: ../_static/thumbnails/seasonal-effects-pymc.png
+:link: seasonal-effects-pymc
 :link-type: doc
 :::
 ::::
@@ -471,8 +464,6 @@ panel-fixed-effects.ipynb
 :maxdepth: 1
 
 synthetic-control-pymc.ipynb
-synthetic-control-design-pymc.ipynb
-synthetic-control-duration-pymc.ipynb
 synthetic-control-brexit-pymc.ipynb
 synthetic-difference-in-differences-pymc.ipynb
 interactive-fixed-effects-pymc.ipynb
@@ -512,6 +503,7 @@ interrupted-time-series-post-intervention-analysis.ipynb
 interrupted-time-series-covid.ipynb
 interrupted-time-series-lift-test.ipynb
 interrupted-time-series-placebo-in-time-analysis.ipynb
+seasonal-effects-pymc.ipynb
 :::
 
 :::{toctree}

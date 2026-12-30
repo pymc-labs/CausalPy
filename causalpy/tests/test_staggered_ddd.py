@@ -143,6 +143,21 @@ def test_one_sided_unidentified_event_time_emits_no_contrast():
     assert contrasted == high_times & low_times
 
 
+def test_overall_keeps_each_levels_own_identified_post_periods():
+    """Only the high group has a fourth period, with a larger effect."""
+    data = _stacked()
+    data = data.loc[(data.sugar == "high") | (data.time < 7)].copy()
+    data["y"] = data.treated * (data.time == 7) * 8.0
+    data["time"] = data.time / 2
+    data["treatment_time"] = data.treatment_time / 2
+    result = _fit_ols(data, reference_level="low")
+    shared = result.contrast_att_event_time()
+    np.testing.assert_array_equal(shared.event_time, np.arange(-2, 1.5, 0.5))
+    np.testing.assert_allclose(shared.att, 0.0, atol=1e-10)
+    # The high group's post ATTs are [0, 0, 0, 8], the low group's [0, 0, 0].
+    assert result.contrast_att_overall().att.iloc[0] == pytest.approx(2.0)
+
+
 def test_reference_level_returns_other_minus_reference_only():
     data = _stacked()
     mid = _panel(effect=2.0, sugar="mid", unit_offset=200, seed=5)
@@ -216,11 +231,8 @@ def test_plot_values_match_tables():
     plt.close(fig)
 
 
-@pytest.mark.integration
-def test_bayesian_draw_means_match_base_estimates():
-    data = _stacked()
-    model = cp.pymc_models.LinearRegression(sample_kwargs=LIGHT_SAMPLE)
-    result = cp.StaggeredDifferenceInDifferencesInDifferences(
+def _bayesian_ddd(data, model):
+    return cp.StaggeredDifferenceInDifferencesInDifferences(
         data,
         formula="y ~ 1 + C(unit) + C(time)",
         unit_variable_name="unit",
@@ -229,13 +241,104 @@ def test_bayesian_draw_means_match_base_estimates():
         treatment_time_variable_name="treatment_time",
         model=model,
         reference_level="low",
-    ).fit()
+    )
+
+
+@pytest.mark.correctness
+def test_seeded_symmetric_levels_reproduce_without_cancelling_uncertainty():
+    """Disjoint copies of one panel have equal posteriors but independent samples."""
+    high = _panel(effect=2.0, sugar="high", unit_offset=0, seed=1)
+    data = pd.concat(
+        [high, high.assign(sugar="low", unit=high.unit + 100)], ignore_index=True
+    )
+    settings = {
+        "random_seed": 17,
+        "chains": 1,
+        "tune": 500,
+        "draws": 1200,
+        "progressbar": False,
+        "compute_convergence_checks": False,
+    }
+    model = cp.pymc_models.LinearRegression(sample_kwargs=settings.copy())
+    first = _bayesian_ddd(data, model).fit()
+    repeat = _bayesian_ddd(data, model).fit()
+    assert model.sample_kwargs == settings
+    assert model.prior_sample_kwargs["random_seed"] == 17
+    for level, experiment in first.experiments.items():
+        other = repeat.experiments[level]
+        assert (
+            experiment.model.sample_kwargs["random_seed"]
+            != experiment.model.prior_sample_kwargs["random_seed"]
+        )
+        xr.testing.assert_identical(
+            experiment.att_overall_draws(group="prior"),
+            other.att_overall_draws(group="prior"),
+        )
+        xr.testing.assert_identical(
+            experiment.att_event_time_draws(), other.att_event_time_draws()
+        )
+        xr.testing.assert_identical(
+            experiment.att_overall_draws(), other.att_overall_draws()
+        )
+
+    a, b = [e.att_overall_draws().values.ravel() for e in first.experiments.values()]
+    assert not np.array_equal(a, b)
+    difference = a - b
+    assert difference.var() > 0
+    # Allow Monte Carlo error in the covariance of the two sampled chains.
+    assert difference.var() == pytest.approx(a.var() + b.var(), rel=0.2)
+    row = first.contrast_att_overall().iloc[0]
+    assert row.att == pytest.approx(difference.mean())
+    assert row.att_upper > row.att_lower
+
+
+def test_child_streams_respect_each_seed_without_advancing_the_template():
+    data = _stacked()
+    rng = np.random.default_rng(17)
+
+    def seeds(prior_seed):
+        model = cp.pymc_models.LinearRegression(
+            sample_kwargs={"random_seed": rng, "chains": 2},
+            prior_sample_kwargs={"random_seed": prior_seed, "draws": 25},
+        )
+        children = _bayesian_ddd(data, model).experiments
+        assert model.sample_kwargs == {"random_seed": rng, "chains": 2}
+        assert model.prior_sample_kwargs == {"random_seed": prior_seed, "draws": 25}
+        assert all(
+            e.model.prior_sample_kwargs["draws"] == 25 for e in children.values()
+        )
+        return (
+            [e.model.sample_kwargs["random_seed"] for e in children.values()],
+            [e.model.prior_sample_kwargs["random_seed"] for e in children.values()],
+        )
+
+    posterior, prior = seeds(23)
+    assert len(set(posterior)) == len(set(prior)) == 2
+    assert seeds(23) == (posterior, prior)
+    legacy = np.random.RandomState(42)
+    same_posterior, other_prior = seeds(legacy)
+    assert same_posterior == posterior
+    assert other_prior != prior
+    assert len(set(other_prior)) == 2
+    assert legacy.random() == np.random.RandomState(42).random()
+    assert rng.bit_generator.seed_seq.n_children_spawned == 0
+    assert rng.random() == np.random.default_rng(17).random()
+
+
+@pytest.mark.integration
+def test_bayesian_draw_means_match_base_estimates():
+    data = _stacked()
+    data["time"] = data.time / 2
+    data["treatment_time"] = data.treatment_time / 2
+    model = cp.pymc_models.LinearRegression(sample_kwargs=LIGHT_SAMPLE)
+    result = _bayesian_ddd(data, model).fit()
     for experiment in result.experiments.values():
         draws = experiment.att_event_time_draws()
         assert isinstance(draws, xr.DataArray)
         assert draws.dims == ("chain", "draw", "event_time")
         identified = experiment.result.att_event_time
         identified = identified.loc[identified["identified"]]
+        np.testing.assert_array_equal(draws.event_time, np.arange(-2, 2, 0.5))
         means = draws.mean(("chain", "draw")).values
         np.testing.assert_allclose(means, identified["att"].to_numpy())
         overall = experiment.att_overall_draws()
@@ -253,6 +356,7 @@ def test_bayesian_draw_means_match_base_estimates():
         low.sel(event_time=shared).values,
     )
     table = result.contrast_att_event_time()
+    np.testing.assert_array_equal(table["event_time"], shared)
     np.testing.assert_allclose(table["att"].to_numpy(), hand.mean(axis=(0, 1)))
     assert table["att_lower"].notna().all()
     assert (table["att_upper"] >= table["att_lower"]).all()

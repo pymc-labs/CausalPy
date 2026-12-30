@@ -50,7 +50,7 @@ class SyntheticControl(BaseExperiment[CausalResult]):
         Any eager dataframe Narwhals supports. For a pandas dataframe the index
         carries the time axis. Dataframes from other libraries have no index,
         so those callers must pass ``time_column``.
-    treatment_time : int, float, or pd.Timestamp
+    treatment_time : int, float, or pandas.Timestamp
         The time when treatment occurred, in reference to the data index.
     control_units : list of str
         A list of control units to be used in the experiment.
@@ -139,6 +139,11 @@ class SyntheticControl(BaseExperiment[CausalResult]):
         pandas_data.index.name = "obs_ind"
         self.data = pandas_data
         self.input_validation(pandas_data, treatment_time)
+        overlap = sorted(set(control_units) & set(treated_units))
+        if overlap:
+            raise ValueError(
+                f"control_units and treated_units overlap: {', '.join(overlap)}."
+            )
         self.treatment_time = treatment_time
         self.control_units = control_units
         self.labels = control_units
@@ -388,11 +393,13 @@ class SyntheticControl(BaseExperiment[CausalResult]):
 
         Parameters
         ----------
-        data : pd.DataFrame
+        data : pandas.DataFrame
             The experiment data.
-        treatment_time : int, float, or pd.Timestamp
+        treatment_time : int, float, or pandas.Timestamp
             The treatment time, expected to be compatible with ``data.index``.
         """
+        if not data.index.is_unique or not data.index.is_monotonic_increasing:
+            raise ValueError("data.index must be unique and monotonically increasing.")
         validate_treatment_time_against_index(data.index, treatment_time)
 
     def _pre_treatment_correlations(self) -> dict[str, float]:
@@ -628,7 +635,7 @@ class SyntheticControl(BaseExperiment[CausalResult]):
 
         Returns
         -------
-        pd.DataFrame
+        :class:`pandas.DataFrame`
             Observed data with ``prediction`` and ``impact`` columns plus HDI
             bounds when draws are available. Not cached on the experiment.
             Observation columns follow a later write to ``self.data``.
@@ -721,7 +728,7 @@ class SyntheticControl(BaseExperiment[CausalResult]):
 
         Returns
         -------
-        EffectSummary
+        ~causalpy.reporting.EffectSummary
             Object with .table (DataFrame) and .text (str) attributes.
             The .text attribute contains a detailed multi-paragraph narrative report.
         """

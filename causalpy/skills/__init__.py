@@ -14,7 +14,6 @@
 """CausalPy agent skills for AI-assisted causal inference.
 
 User-facing skills that teach AI agents how to use CausalPy.
-Distributed via Decision AI Hub (https://hub.decision.ai).
 
 Repo-level agent skills, if any, live in ``.agents/skills/``; they are **not** included here.
 """

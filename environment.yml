@@ -20,7 +20,7 @@ dependencies:
   - jinja2
   - make
   - matplotlib>=3.5.3
-  - mypy==2.4.1
+  - mypy==2.5.0
   - narwhals>=1.13.1
   - nbconvert
   - nbformat
@@ -46,6 +46,8 @@ dependencies:
   - seaborn>=0.11.2
   - statsmodels
   - twine
+  - ty==1.5.0
+  - vulture==2.16
   - xarray>=v2022.11.0
   - pip
   - pip:

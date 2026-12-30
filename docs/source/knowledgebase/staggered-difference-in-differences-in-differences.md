@@ -7,7 +7,7 @@ myst:
 
 # One average hides who the tax hit
 
-A city-by-city sugar tax can look like a single number: sales fell by about 2 after adoption. That average is the attractive summary, and it answers the wrong question if the policy was aimed at high-sugar brands. Suppose high-sugar brands fell by 4 and low-sugar brands fell by 1. The incremental impact is 3, in sales units, not "somewhere between the two published intervals."
+A city-by-city sugar tax can look like a single number: sales rose by about 2 after adoption. That average is the attractive summary, and it answers the wrong question if the policy was aimed at high-sugar brands. Suppose high-sugar sales rose by 4 and low-sugar sales rose by 1. The high-minus-low contrast is 3 sales units.
 
 Subtracting those intervals feels careful. Each group already has a lower and upper bound, so the gap between the bounds looks like a range for the difference. It is not. Two groups can have the same standard error and still have a difference that moves from draw to draw. The worked numbers are below. The panel those numbers belong to is the {doc}`sugar-tax notebook <../notebooks/staggered-difference-in-differences-in-differences-sklearn>`.
 
@@ -29,6 +29,8 @@ This is not a new imputation of the untreated outcome, and it is not a two-way f
 
 An event time enters the contrast only when both groups identify it. If high-sugar brands have never-treated cities and low-sugar brands do not, a late event time can be identified for high sugar and unidentified for low sugar. That time gets no contrast row. It is not filled with zero, and it is not compared against a missing cell. Pre-tax event times that both groups identify can still appear; they are a check that the groups were not already diverging, not a second treatment effect.
 
+The overall contrast answers a different question. Each group averages its own identified post-treatment ATTs with equal weight per event time. Suppose high-sugar effects are 0, 0, 0 and 8, while low-sugar effects are 0, 0 and 0 with no fourth observation. The overall contrast is 2, even though the contrast is zero at every shared time. Check the event times in `level_att_event_time()` before interpreting an overall difference. If you need a common horizon, choose an `event_window` that both groups identify throughout.
+
 ## Subtract the draws, not the bounds
 
 Take three paired illustrations, not the output of an OLS fit. OLS returns a point estimate and has no posterior draws. A Bayesian fit stores one draw of each group's event-time ATT in `att_event_time_draws`, and one draw of the overall post-treatment average in `att_overall_draws`. The contrast uses the same subtraction those illustrations show.
@@ -41,10 +43,12 @@ Take three paired illustrations, not the output of an OLS fit. OLS returns a poi
 
 The differences are 2, 6, and 10. Their spread is the uncertainty of the contrast. The two sides have the same standard error, so subtracting standard errors, or subtracting the published interval endpoints, would report no uncertainty at all. `contrast_draws` does the within-draw subtraction. It does not subtract standard errors.
 
-Independent draws are valid here because the brands do not appear in both groups. A brand that sat in both groups would share shocks across the two fits, and subtracting independent draws would ignore that dependence.
+Separate Bayesian fits assume that the joint posterior factorizes across groups. The wrapper rejects a unit appearing in multiple groups. Distinct brand IDs alone cannot establish independence. For example, a city-wide demand shock can affect both groups and correlate their estimates. If the groups share uncertainty, use a joint analysis that accounts for it.
+
+When you set a PyMC seed, the wrapper gives each group a separate random stream in order of first appearance. Repeating the same ordered data and seeds reproduces the draws. Even two groups with identical numerical data should have uncertainty in their difference under the independence assumption.
 
 ## What the 3 does not license
 
-The high-minus-low gap says how much harder the tax hit high-sugar brands than low-sugar brands, in the outcome's units, under the staggered DiD assumptions inside each group. It does not say the tax was well designed, that a continuous sugar dose has a slope, or that a shock shared by both groups has been removed. A shared shock cancels in the difference only if, absent the tax, the treated-minus-untreated trend would have matched across the two sugar profiles. That is an assumption, not a result the subtraction creates.
+The high-minus-low gap says how much larger the effect was for high-sugar brands than for low-sugar brands, in the outcome's units, under the staggered DiD assumptions inside each group. It does not say the tax was well designed, that a continuous sugar dose has a slope, or that a shock shared by both groups has been removed. A shared shock cancels in the difference only if, absent the tax, the treated-minus-untreated trend would have matched across the two sugar profiles. That is an assumption, not a result the subtraction creates.
 
 The {doc}`sugar-tax notebook <../notebooks/staggered-difference-in-differences-in-differences-sklearn>` fits the two groups and prints the contrast in the simulated sales units.
