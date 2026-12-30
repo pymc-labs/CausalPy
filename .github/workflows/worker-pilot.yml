@@ -14,10 +14,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pair: [1, 2, 3, 4, 5]
+        pair: [1, 2]
+        python-version: ["3.12", "3.14"]
+        pandas-group: [pandas2, pandas3]
+        cache: [cold, warm]
+        exclude:
+          - python-version: "3.14"
+            pandas-group: pandas2
+          - python-version: "3.12"
+            pandas-group: pandas3
+            cache: cold
     env:
       PAIR: ${{ matrix.pair }}
-      NUMBA_CPU_NAME: generic
+      CACHE_MODE: ${{ matrix.cache }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,10 +34,134 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
-      - name: Prepare the locked environment and measurement script
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Sync dependencies
+        # --locked fails instead of silently re-resolving if uv.lock drifts
+        # from pyproject.toml. Pandas major version comes from the matrix leg's
+        # conflicting dependency group (see pyproject.toml `[tool.uv] conflicts`).
+        # `dev` is included alongside `test` because the Type check step
+        # needs mypy, which lives in `dev` (and `lint`), not `test`.
+        run: >-
+          uv sync --locked --extra test --extra dev --python ${{ matrix.python-version }}
+          --group ${{ matrix.pandas-group }}
+      - name: Fingerprint the resolved PyTensor cache runtimes
+        id: pytensor-c-cache-fingerprint
+        run: |
+          uv run --no-sync python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import platform
+          import shutil
+          import subprocess
+          import sys
+          from importlib.metadata import distributions
+          from pathlib import Path
+
+          import numpy as np
+          import pandas as pd
+          import pymc
+          import pytensor
+          from pytensor.link.c.cmodule import GCC_compiler
+
+          cxx = pytensor.config.cxx
+          if not cxx:
+              raise RuntimeError("PyTensor C cache requires a configured C++ compiler")
+          compiler = Path(shutil.which(cxx) or cxx).resolve(strict=True)
+          compiler_version = subprocess.run(
+              [compiler, "--version"],
+              check=True,
+              capture_output=True,
+              text=True,
+          ).stdout
+          with compiler.open("rb") as source:
+              compiler_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+          # uv-resolved package listing (replaces `micromamba list --json`):
+          # every distribution importable in the synced venv, name + version.
+          packages = [
+              {"name": dist.metadata["Name"], "version": dist.version}
+              for dist in distributions()
+              if dist.metadata.get("Name")
+          ]
+          runtime = {
+              "compiler": {
+                  "path": str(compiler),
+                  "sha256": compiler_sha256,
+                  "version": compiler_version,
+              },
+              "environment_flags": {
+                  name: os.environ.get(name, "")
+                  for name in ("CPPFLAGS", "CXXFLAGS", "LDFLAGS")
+              },
+              "packages": sorted(
+                  (
+                      {"name": package["name"], "version": package["version"]}
+                      for package in packages
+                  ),
+                  key=lambda package: (package["name"], package["version"]),
+              ),
+              "platform": {
+                  "machine": platform.machine(),
+                  "platform": platform.platform(),
+                  "python_cache_tag": sys.implementation.cache_tag,
+                  "python_version": sys.version,
+              },
+              "pytensor": {
+                  "blas_ldflags": pytensor.config.blas__ldflags,
+                  "cxx": cxx,
+                  "cxxflags": pytensor.config.gcc__cxxflags,
+                  "effective_compile_args": GCC_compiler.compile_args(),
+                  "gcc_version": pytensor.config.gcc_version_str,
+                  "config_hash": pytensor.config.get_config_hash(),
+                  "version": pytensor.__version__,
+              },
+              "versions": {
+                  "numpy": np.__version__,
+                  "pandas": pd.__version__,
+                  "pymc": pymc.__version__,
+              },
+          }
+          canonical = json.dumps(runtime, sort_keys=True, separators=(",", ":"))
+          print(json.dumps(runtime, indent=2, sort_keys=True))
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+              output.write(
+                  f"digest={hashlib.sha256(canonical.encode()).hexdigest()}\n"
+              )
+              # The ordinary suite runs Numba with a portable target. Keep
+              # host-specific GCC flags in the separate C fingerprint above.
+              numba_runtime = {
+                  "packages": runtime["packages"],
+                  "python": sys.version,
+                  "abi": sys.implementation.cache_tag,
+                  "libc": platform.libc_ver(),
+                  "pytensor": pytensor.config.get_config_hash(),
+                  "blas": pytensor.config.blas__ldflags,
+              }
+              encoded = json.dumps(numba_runtime, sort_keys=True).encode()
+              output.write(f"numba={hashlib.sha256(encoded).hexdigest()}\n")
+          PY
+      - name: Look up the portable Numba snapshot
+        id: numba-cache
+        if: matrix.cache == 'warm'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pytensor/numba
+          key: >-
+            pytensor-numba-generic-v2-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python-version }}-${{ matrix.pandas-group }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'causalpy/**/*.py') }}-${{ steps.pytensor-c-cache-fingerprint.outputs.numba }}
+      - name: Verify and freeze the exact default-branch snapshot
+        if: matrix.cache == 'warm'
+        env:
+          HIT: ${{ steps.numba-cache.outputs.cache-hit }}
+        run: |
+          set -eo pipefail
+          [[ "$HIT" == true ]]
+          cd ~/.pytensor/numba
+          sha256sum *.nbi *.nbc | cmp - manifest.sha256
+          cp -a . "$RUNNER_TEMP/snapshot"
+      - name: Prepare measurement script
         run: |
           lscpu
-          uv sync --locked --extra test --extra dev --python 3.12 --group pandas3
           cat > "$RUNNER_TEMP/measure.py" <<'PY'
           import json, os, resource, shutil, signal, subprocess, sys, time
           from collections import Counter
@@ -62,6 +195,10 @@ jobs:
           if cache.exists():
               shutil.move(cache, dest.parent.parent / ("previous-" + mode))
           assert not cache.exists()
+          if os.environ["CACHE_MODE"] == "warm":
+              shutil.copytree(root.parent / "snapshot", cache / "numba")
+          print("INITIAL_OBJECTS", len(list((cache / "numba").glob("*.nbc"))))
+          os.environ["NUMBA_CPU_NAME"] = "generic"
           timings = dest / "ordinary.json"
           cmd = [sys.executable, "-m", "pytest", "-p", "pytest_timings", "-p", "ci_metrics",
                  "--timings-file", str(timings), "-n", mode, "--dist", "worksteal",
@@ -100,11 +237,12 @@ jobs:
           (dest / "arcs.json").write_text(json.dumps(arcs, sort_keys=True))
           Path(".coverage").rename(dest / "coverage-data")
           print("NUMBA_OBJECTS", len(list((cache / "numba").glob("*.nbc"))))
-          subprocess.run([sys.executable, "scripts/validate_numba_cache.py"], check=True)
+          if os.environ["CACHE_MODE"] == "cold":
+              subprocess.run([sys.executable, "scripts/validate_numba_cache.py"], check=True)
           PY
-      - name: First cold suite
+      - name: First suite
         run: uv run --no-sync python -u "$RUNNER_TEMP/measure.py" 1
-      - name: Second cold suite
+      - name: Second suite
         run: uv run --no-sync python -u "$RUNNER_TEMP/measure.py" 2
       - name: Compare outcomes and production branches
         run: |
@@ -126,6 +264,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: worker-pair-${{ matrix.pair }}
+          name: worker-${{ matrix.python-version }}-${{ matrix.pandas-group }}-${{ matrix.cache }}-${{ matrix.pair }}
           path: ${{ runner.temp }}/results
           retention-days: 7
