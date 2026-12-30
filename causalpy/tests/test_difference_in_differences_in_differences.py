@@ -694,6 +694,11 @@ def test_level_seeds_respect_both_roots_and_leave_generator_untouched() -> None:
     assert other_posterior == posterior
     assert other_prior != prior
     assert level_seeds(17, 23)[0] != posterior
+    legacy = np.random.RandomState(37)
+    legacy_posterior, legacy_prior = level_seeds(rng, legacy)
+    assert legacy_posterior == posterior
+    assert len(set(legacy_prior)) == 3
+    assert legacy.random() == np.random.RandomState(37).random()
     assert rng.bit_generator.seed_seq.n_children_spawned == 0
     assert rng.random() == np.random.default_rng(0).random()
 

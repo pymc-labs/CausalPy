@@ -655,6 +655,11 @@ class DifferenceInDifferencesInDifferences:
                 seed = getattr(self.model, name).get("random_seed")
                 if seed is None:
                     continue
+                # PyMC also accepts legacy RandomState for prior predictive draws.
+                if name == "prior_sample_kwargs" and isinstance(
+                    seed, np.random.RandomState
+                ):
+                    seed = copy.deepcopy(seed).randint(2**30)
                 children = get_random_generator(seed).spawn(len(models))
                 for model, child in zip(models.values(), children, strict=True):
                     settings = dict(getattr(model, name))
