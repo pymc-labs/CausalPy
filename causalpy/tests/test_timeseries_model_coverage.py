@@ -1022,25 +1022,21 @@ class TestStateSpaceTimeSeriesCoverage:
         with pytest.raises(RuntimeError, match="already built"):
             model.build_model(y=sample_data)
 
-    def test_predict_out_of_sample_x_none(self, sample_data, mock_pymc_sample):
-        """Test error when X is None for out-of-sample predictions."""
-        # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
-        y_da = sample_data
-
+    def test_predict_and_score_input_errors(self, sample_data, mock_pymc_sample):
+        """Check all three input errors on a single fitted model."""
         model = cp.pymc_models.StateSpaceTimeSeries(
             level_order=1,
             seasonal_length=7,
             sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
         )
 
-        # Create dummy X for fit (state-space doesn't use it)
-        dates = y_da.coords["obs_ind"].values
+        dates = sample_data.coords["obs_ind"].values
         dummy_X = xr.DataArray(
             np.zeros((len(dates), 0)),
             dims=["obs_ind", "coeffs"],
             coords={"obs_ind": dates, "coeffs": []},
         )
-        model.fit(X=dummy_X, y=y_da)
+        model.fit(X=dummy_X, y=sample_data)
 
         with pytest.raises(
             ValueError,
@@ -1048,56 +1044,13 @@ class TestStateSpaceTimeSeriesCoverage:
         ):
             model.predict(X=None, out_of_sample=True)
 
-    def test_predict_out_of_sample_x_no_coords(self, sample_data, mock_pymc_sample):
-        """Test error when X lacks coords for out-of-sample predictions."""
-        # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
-        y_da = sample_data
-
-        model = cp.pymc_models.StateSpaceTimeSeries(
-            level_order=1,
-            seasonal_length=7,
-            sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
-        )
-
-        # Fit model
-        dates = y_da.coords["obs_ind"].values
-        dummy_X = xr.DataArray(
-            np.zeros((len(dates), 0)),
-            dims=["obs_ind", "coeffs"],
-            coords={"obs_ind": dates, "coeffs": []},
-        )
-        model.fit(X=dummy_X, y=y_da)
-
-        # Try to predict with numpy array (no coords)
-        X_no_coords = np.zeros((5, 0))
-
         with pytest.raises(
             ValueError,
             match="X must have 'obs_ind' coordinate with datetime values",
         ):
-            model.predict(X=X_no_coords, out_of_sample=True)
+            model.predict(X=np.zeros((5, 0)), out_of_sample=True)
 
-    def test_score_y_none(self, sample_data, mock_pymc_sample):
-        """Test error when y is None in score."""
-        # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
-        y_da = sample_data
-
-        model = cp.pymc_models.StateSpaceTimeSeries(
-            level_order=1,
-            seasonal_length=7,
-            sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
-        )
-
-        dates = y_da.coords["obs_ind"].values
-        dummy_X = xr.DataArray(
-            np.zeros((len(dates), 0)),
-            dims=["obs_ind", "coeffs"],
-            coords={"obs_ind": dates, "coeffs": []},
-        )
-        model.fit(X=dummy_X, y=y_da)
-
-        # StateSpaceTimeSeries.score calls super().score() which doesn't validate y
-        # So it raises AttributeError when trying to call y.sel()
+        # Scoring an absent target fails at y.sel() in the base class.
         with pytest.raises(AttributeError, match="'NoneType' object has no attribute"):
             model.score(X=dummy_X, y=None)
 
