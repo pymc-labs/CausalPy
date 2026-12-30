@@ -16,6 +16,13 @@ jobs:
           lscpu
           taskset -pc $$
           cat /proc/self/cgroup
-          cat /sys/fs/cgroup/{cpu.max,memory.max,memory.current}
+          group="/sys/fs/cgroup$(awk -F: '$1=="0" {print $3}' /proc/self/cgroup)"
+          while [[ "$group" != /sys/fs/cgroup && "$group" != / ]]; do
+            echo "$group"
+            for file in cpu.max memory.max memory.current; do
+              if [[ -r "$group/$file" ]]; then echo "$file $(cat "$group/$file")"; fi
+            done
+            group=$(dirname "$group")
+          done
           grep -E '^Mem(Total|Available):' /proc/meminfo
           free -h
