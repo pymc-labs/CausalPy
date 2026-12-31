@@ -10,7 +10,7 @@ myst:
 
 # Example gallery
 
-On this page you can find a gallery of example notebooks that demonstrate the use of CausalPy.
+Choose a causal method below. Where a method has both PyMC and scikit-learn examples, the PyMC examples come first. The {doc}`statistical reporting guide <../knowledgebase/reporting_statistics>` explains which effect each interval describes.
 
 ## Panel data methods
 
@@ -48,7 +48,7 @@ Panel data tracks the same units over multiple time periods. Fixed effects explo
 
 ## Synthetic Control
 
-The synthetic control method is a statistical method used to evaluate the effect of an intervention in comparative case studies. It involves the construction of a weighted combination of groups used as controls, to which the treatment group is compared.
+Build a {term}`synthetic control` from a weighted combination of untreated units. The scikit-learn example uses `WeightedProportion` to fit non-negative donor weights that sum to one. It reports t-based confidence intervals for the average and cumulative post-treatment gaps, conditional on the fitted control.
 
 ::::{grid} 1 2 3 3
 :gutter: 3
@@ -101,6 +101,13 @@ The synthetic control method is a statistical method used to evaluate the effect
 :link: interrupted-time-series-causalpy-vs-causalimpact
 :link-type: doc
 :::
+
+:::{grid-item-card} Fit a synthetic control with WeightedProportion
+:class-card: sd-card-h-100
+:img-top: ../_static/thumbnails/synthetic-control-sklearn.png
+:link: synthetic-control-sklearn
+:link-type: doc
+:::
 ::::
 
 ## Geographical lift testing
@@ -134,7 +141,7 @@ Geolift (geographical lift testing) is a method for measuring the causal impact 
 
 ## Difference in Differences
 
-Analysis where the treatment effect is estimated as a difference between treatment conditions in the differences between pre-treatment to post treatment observations.
+Compare the change in the treated group with the change in the control group. The scikit-learn example fits a linear regression and reports a t-based confidence interval for the group-by-period interaction.
 
 ::::{grid} 1 2 3 3
 :gutter: 3
@@ -157,6 +164,13 @@ Analysis where the treatment effect is estimated as a difference between treatme
 :class-card: sd-card-h-100
 :img-top: ../_static/thumbnails/staggered-difference-in-differences-pymc.png
 :link: staggered-difference-in-differences-pymc
+:link-type: doc
+:::
+
+:::{grid-item-card} Fit a two-group difference-in-differences model with scikit-learn
+:class-card: sd-card-h-100
+:img-top: ../_static/thumbnails/difference-in-differences-sklearn.png
+:link: difference-in-differences-sklearn
 :link-type: doc
 :::
 ::::
@@ -247,7 +261,7 @@ Quasi-experimental designs that identify causal effects from cross-sectional ass
 
 ## Regression Discontinuity
 
-A quasi-experimental design where treatment assignment is determined by a cutoff point along a running variable (e.g., test score, age, income). The treatment effect is estimated by comparing outcomes just above and below the cutoff, assuming units near the cutoff are similar except for treatment status.
+Compare otherwise similar units on either side of a treatment cutoff. The two scikit-learn examples report different results. The model comparison gives a t-based confidence interval for the jump in the final spline fit. The drinking age example gives a point estimate of the jump at age 21.
 
 ::::{grid} 1 2 3 3
 :gutter: 3
@@ -270,6 +284,20 @@ A quasi-experimental design where treatment assignment is determined by a cutoff
 :class-card: sd-card-h-100
 :img-top: ../_static/thumbnails/regression-discontinuity-donut-pymc.png
 :link: regression-discontinuity-donut-pymc
+:link-type: doc
+:::
+
+:::{grid-item-card} Compare fits at a cutoff with scikit-learn
+:class-card: sd-card-h-100
+:img-top: ../_static/thumbnails/regression-discontinuity-sklearn.png
+:link: regression-discontinuity-sklearn
+:link-type: doc
+:::
+
+:::{grid-item-card} Estimate the jump in mortality at age 21 with scikit-learn
+:class-card: sd-card-h-100
+:img-top: ../_static/thumbnails/regression-discontinuity-drinking-sklearn.png
+:link: regression-discontinuity-drinking-sklearn
 :link-type: doc
 :::
 ::::
@@ -390,45 +418,17 @@ Every CausalPy experiment can produce a self-contained HTML report summarising t
 
 ## Non-Bayesian OLS
 
-These notebooks fit scikit-learn models instead of PyMC models. Coverage is partial: only synthetic control, difference in differences, interrupted time series, and regression discontinuity have a scikit-learn example. Most of those fits are ordinary least squares. The sharp regression discontinuity notebook also includes a Gaussian process fit. Bayesian examples stay in the method sections above.
+For the other scikit-learn examples, see [synthetic control](#synthetic-control), [difference in differences](#difference-in-differences) and [regression discontinuity](#regression-discontinuity).
 
 ## scikit-learn examples
 
 ::::{grid} 1 2 3 3
 :gutter: 3
 
-:::{grid-item-card} Synthetic control with scikit-learn models
-:class-card: sd-card-h-100
-:img-top: ../_static/thumbnails/synthetic-control-sklearn.png
-:link: synthetic-control-sklearn
-:link-type: doc
-:::
-
-:::{grid-item-card} Difference in Differences with scikit-learn models
-:class-card: sd-card-h-100
-:img-top: ../_static/thumbnails/difference-in-differences-sklearn.png
-:link: difference-in-differences-sklearn
-:link-type: doc
-:::
-
 :::{grid-item-card} Interrupted Time Series (ITS) with scikit-learn models
 :class-card: sd-card-h-100
 :img-top: ../_static/thumbnails/interrupted-time-series-sklearn.png
 :link: interrupted-time-series-sklearn
-:link-type: doc
-:::
-
-:::{grid-item-card} Sharp regression discontinuity with scikit-learn models
-:class-card: sd-card-h-100
-:img-top: ../_static/thumbnails/regression-discontinuity-sklearn.png
-:link: regression-discontinuity-sklearn
-:link-type: doc
-:::
-
-:::{grid-item-card} Drinking age with a scikit-learn model
-:class-card: sd-card-h-100
-:img-top: ../_static/thumbnails/regression-discontinuity-drinking-sklearn.png
-:link: regression-discontinuity-drinking-sklearn
 :link-type: doc
 :::
 ::::
@@ -463,6 +463,7 @@ interactive-fixed-effects-pymc.ipynb
 augmented-synthetic-control-pymc.ipynb
 comparing-bayesian-synthetic-control-pymc.ipynb
 interrupted-time-series-causalpy-vs-causalimpact.ipynb
+synthetic-control-sklearn.ipynb
 :::
 
 :::{toctree}
@@ -483,6 +484,7 @@ up-down-control-geolift-pymc.ipynb
 difference-in-differences-pymc.ipynb
 difference-in-differences-banks-pymc.ipynb
 staggered-difference-in-differences-pymc.ipynb
+difference-in-differences-sklearn.ipynb
 :::
 
 :::{toctree}
@@ -522,6 +524,8 @@ piecewise-interrupted-time-series-pymc.ipynb
 regression-discontinuity-pymc.ipynb
 regression-discontinuity-drinking-pymc.ipynb
 regression-discontinuity-donut-pymc.ipynb
+regression-discontinuity-sklearn.ipynb
+regression-discontinuity-drinking-sklearn.ipynb
 :::
 
 :::{toctree}
@@ -580,9 +584,5 @@ reporting-demo.ipynb
 :caption: Non-Bayesian OLS
 :maxdepth: 1
 
-synthetic-control-sklearn.ipynb
-difference-in-differences-sklearn.ipynb
 interrupted-time-series-sklearn.ipynb
-regression-discontinuity-sklearn.ipynb
-regression-discontinuity-drinking-sklearn.ipynb
 :::

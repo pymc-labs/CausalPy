@@ -1,32 +1,31 @@
 ---
 myst:
   html_meta:
-    description: "How to report Bayesian causal effect estimates: posterior means, credible intervals (HDI), ROPE, and Bayesian tail probabilities."
-"og:description": "How to report Bayesian causal effect estimates: posterior means, credible intervals (HDI), ROPE, and Bayesian tail probabilities."
+    description: "How to interpret causal effect estimates, posterior intervals and confidence intervals in CausalPy examples."
+"og:description": "How to interpret causal effect estimates, posterior intervals and confidence intervals in CausalPy examples."
 ---
 
 # Statistical Reporting in CausalPy
 
-This page explains the statistical concepts used in CausalPy's reporting layer. The reporting functions automatically compute and present statistics appropriate to your model type.
+When reporting an effect, name the fitted model, the quantity you estimated and the kind of interval you used.
 
 ## Model Types and Statistical Approaches
 
-CausalPy supports two modeling frameworks, each with its own statistical paradigm:
+A model fit alone does not tell you what an interval describes. The two regression discontinuity examples below both use scikit-learn, but only one reports an interval for the jump.
 
-| Model Framework | Statistical Approach | Statistics Reported |
+| Example | Fitted model | What the example reports |
 | --- | --- | --- |
-| PyMC models | Bayesian | Mean, Median, HDI, Tail Probabilities, ROPE |
-| Scikit-learn models | Frequentist (OLS) | Mean, Confidence Intervals, p-values |
-
-:::{note}
-The reporting layer automatically detects which type of model you're using and generates appropriate statistics. You don't need to specify the statistical approach.
-:::
+| {doc}`Bayesian difference in differences <../notebooks/difference-in-differences-pymc>` | PyMC linear regression | Posterior {term}`highest density interval` (HDI) for the treatment effect |
+| {doc}`Two-group difference in differences <../notebooks/difference-in-differences-sklearn>` | scikit-learn linear regression | t-based {term}`confidence interval` (CI) for the group-by-period interaction |
+| {doc}`Synthetic control <../notebooks/synthetic-control-sklearn>` | `WeightedProportion` with non-negative weights that sum to one | t-based CIs for the average and cumulative post-treatment gaps, conditional on the fitted {term}`counterfactual` |
+| {doc}`Sharp regression discontinuity <../notebooks/regression-discontinuity-sklearn>` | Linear regression, Gaussian process and spline fits | t-based CI for the jump at the cutoff in the final spline model |
+| {doc}`Drinking age <../notebooks/regression-discontinuity-drinking-sklearn>` | scikit-learn linear regression | Point estimate of the jump in mortality at age 21. The notebook calls `summary()` without requesting an effect interval. |
 
 ## Experiment Support
 
 The `effect_summary()` method is available for the following experiment types:
 
-| Experiment Type | PyMC Models | Scikit-learn (OLS) Models |
+| Experiment Type | PyMC Models | scikit-learn models |
 | --- | --- | --- |
 | Difference-in-Differences | ✅ Full support | ✅ Full support |
 | Regression Discontinuity | ✅ Full support | ✅ Full support |
@@ -148,38 +147,24 @@ Choose `min_effect` from domain knowledge: it should reflect the smallest effect
 
 ---
 
-## Frequentist Statistics (Scikit-learn / OLS Models)
+(frequentist-statistics-scikit-learn-ols-models)=
 
-When you use scikit-learn models (OLS regression), CausalPy performs classical frequentist inference based on t-distributions.
+## Frequentist Statistics
+
+In the scikit-learn examples above that call `effect_summary()`, the columns `ci_lower` and `ci_upper` give the limits of a two-sided t-based confidence interval. The default `alpha=0.05` gives a 95% interval.
 
 ### Point Estimates
 
-**Mean / Coefficient Estimate**
+For difference in differences, the interaction coefficient measures the change in the treated group minus the change in the control group. For regression discontinuity, the jump is the fitted value just above the cutoff minus the fitted value just below it. The two predictions can depend on several coefficients.
 
-- The estimated causal effect from the regression model
-- For scalar effects (DiD, RD): the coefficient of interest
-- For time-series effects (ITS, SC): the average or cumulative impact
-- **Interpretation:** "The estimated effect is X"
-
-:::{note}
-Unlike Bayesian estimates, frequentist point estimates don't come with a probability distribution. Uncertainty is captured through confidence intervals and standard errors.
-:::
+For synthetic control, each gap is the observed outcome minus the fitted synthetic control. The average and cumulative rows summarize the same gaps over the selected post-treatment window.
 
 ### Uncertainty Quantification
 
-**Confidence Intervals (CI)**
-
-- Reported as `ci_lower` and `ci_upper` in summary tables
-- Computed using t-distribution critical values at the specified significance level (default: α = 0.05 for 95% CI)
-- **Interpretation:** "If we repeated this experiment many times, 95% of such intervals would contain the true effect"
-- **Key difference from HDI:** This is a statement about the procedure, not about the parameter
-
 **Standard Errors**
 
-- Measure of uncertainty in the coefficient estimate
-- Used to construct confidence intervals and compute p-values
-- Derived from the residual variance and design matrix
-- **Larger standard errors** → wider confidence intervals → more uncertainty
+- The ordinary least squares (OLS) fits use the residual variance and the design matrix to estimate the standard error of the interaction or the jump.
+- The `WeightedProportion` example uses the sample standard deviation of the gaps. For `n` independent periods, the standard error of the average is that standard deviation divided by `sqrt(n)`. For the sum, multiply it by `sqrt(n)` instead. This calculation holds the fitted donor weights fixed and does not account for serial correlation.
 
 **Example interpretation:**
 
@@ -226,10 +211,9 @@ Always report the actual p-value and effect size, not just whether p < 0.05. The
 
 **t-statistics and degrees of freedom**
 
-- t-statistic = coefficient / standard error
-- Measures how many standard errors the estimate is from zero
-- Degrees of freedom (df) = n - p, where n = sample size, p = number of parameters
-- Larger |t-statistics| and smaller p-values indicate stronger evidence
+- For a null effect of zero, the t-statistic is the estimated effect divided by its standard error.
+- The OLS examples use `n - p` degrees of freedom for `n` observations and `p` fitted coefficients. The synthetic control example uses `n - 1` for `n` post-treatment gaps.
+- For the same degrees of freedom, a larger absolute t-statistic gives a smaller two-sided p-value.
 
 ---
 
@@ -243,7 +227,9 @@ Always report the actual p-value and effect size, not just whether p < 0.05. The
 - ✅ You want to test against meaningful effect sizes (ROPE)
 - ✅ Small to moderate sample sizes where uncertainty matters
 
-### When to use Frequentist inference (OLS models):
+(when-to-use-frequentist-inference-ols-models)=
+
+### When to use frequentist inference
 
 - ✅ You need computational speed (OLS is faster)
 - ✅ Your audience expects classical statistical inference
