@@ -1050,6 +1050,9 @@ def test_staggered_effect_summary_empty_window_at_fit(
     assert stored.empty
     assert required.issubset(stored.columns)
 
+    assert result.att_event_time_draws().sizes["event_time"] == 0
+    with pytest.raises(cp.DataException, match="No identified post-treatment"):
+        result.att_overall_draws()
     empty = result.effect_summary(alpha=0.05)
     assert empty.table.empty
     assert required.issubset(empty.table.columns)
@@ -1078,6 +1081,11 @@ def test_staggered_effect_summary_empty_window_at_fit(
     wide_lower, wide_upper = hdi_bounds(average, prob=0.99, flatten_chains_draws=True)
     summary = result.effect_summary(alpha=0.05)
     summary_99 = result.effect_summary(alpha=0.01)
+    identified = summary.table.loc[summary.table["identified"]]
+    draws = result.att_event_time_draws()
+    np.testing.assert_array_equal(draws.event_time, identified.event_time)
+    np.testing.assert_allclose(draws.mean(("chain", "draw")), identified.att)
+    np.testing.assert_allclose(result.att_overall_draws(), average)
     assert not summary.table.empty
     assert summary.table["event_time"].between(-1, 2).all()
     assert required.issubset(summary.table.columns)
@@ -2710,6 +2718,34 @@ def test_staggered_did_att_event_time_includes_pre_and_post_treatment():
     fig, axes = result.plot()
     assert len(axes) == 1
     plt.close(fig)
+
+
+def test_unsigned_time_does_not_turn_pre_periods_into_post_treatment_draws(
+    mock_pymc_sample,
+):
+    data = generate_staggered_did_data(
+        n_units=12, n_time_periods=8, treatment_cohorts={4: 6}, seed=1
+    )
+    sentinel = np.uint64(2**64 - 1)
+    data["time"] = data.time.astype("uint64")
+    data["treatment_time"] = np.where(
+        np.isfinite(data.treatment_time), np.uint64(4), sentinel
+    )
+    experiment = cp.StaggeredDifferenceInDifferences(
+        data,
+        formula="y ~ 1 + C(unit) + C(time)",
+        unit_variable_name="unit",
+        time_variable_name="time",
+        treatment_time_variable_name="treatment_time",
+        never_treated_value=sentinel,
+        model=cp.pymc_models.LinearRegression(sample_kwargs=sample_kwargs),
+    ).fit()
+    draws = experiment.att_event_time_draws()
+    np.testing.assert_array_equal(draws.event_time, np.arange(-4, 4))
+    np.testing.assert_allclose(
+        experiment.att_overall_draws(),
+        draws.sel(event_time=slice(0, 3)).mean("event_time"),
+    )
 
 
 def test_fractional_pre_period_lag_is_not_event_time_zero():
