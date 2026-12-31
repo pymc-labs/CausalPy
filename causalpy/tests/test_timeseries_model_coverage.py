@@ -20,7 +20,6 @@ in BayesianBasisExpansionTimeSeries and StateSpaceTimeSeries.
 
 import numpy as np
 import pandas as pd
-import pytensor
 import pytest
 import xarray as xr
 
@@ -360,14 +359,6 @@ class TestStateSpaceTimeSeriesCoverage:
                 sample_kwargs={"draws": 10, "tune": 10, "progressbar": False},
             )
 
-    @pytest.fixture
-    def mock_state_space_sampling(self, mock_pymc_sample):
-        """Run the full fit with prior draws and an interpreted Kalman smoother."""
-        # These short structure checks spend more time compiling than sampling.
-        # FAST_COMPILE avoids Numba, and cxx="" avoids C compilation in nested graphs.
-        with pytensor.config.change_flags(mode="FAST_COMPILE", cxx=""):
-            yield
-
     def test_backwards_compatibility_coords_datetime_index(
         self, sample_data, mock_state_space_sampling
     ):
@@ -527,7 +518,7 @@ class TestStateSpaceTimeSeriesCoverage:
             model.build_model(y=y_1d)
 
     def test_fit_and_score_support_unlabeled_single_treated_unit(
-        self, sample_data, mock_pymc_sample
+        self, sample_data, mock_state_space_sampling
     ):
         """A singleton treated-unit dimension uses its xarray index label."""
         y_unlabeled = xr.DataArray(
@@ -543,7 +534,13 @@ class TestStateSpaceTimeSeriesCoverage:
         model = cp.pymc_models.StateSpaceTimeSeries(
             level_order=1,
             seasonal_length=7,
-            sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
+            sample_kwargs={
+                "draws": 10,
+                "tune": 10,
+                "chains": 1,
+                "random_seed": 42,
+                "progressbar": False,
+            },
         )
 
         prediction = model.fit(X=X, y=y_unlabeled)
@@ -723,13 +720,13 @@ class TestStateSpaceTimeSeriesCoverage:
         with pytest.warns(UserWarning, match="Dropping the 'Intercept' column"):
             assert model._extract_exog_names(make_X(["Intercept", "x1"])) == ["x1"]
 
-    def test_predict_missing_exog_columns(self, sample_data, mock_pymc_sample):
+    def test_predict_missing_exog_columns(self, sample_data, mock_state_space_sampling):
         """Predicting out of sample without the fit-time covariates raises."""
-        # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
         y_da = sample_data
         n = len(y_da)
+        rng = np.random.default_rng(42)
         X = xr.DataArray(
-            np.random.randn(n, 1),
+            rng.normal(size=(n, 1)),
             dims=["obs_ind", "coeffs"],
             coords={"obs_ind": y_da.coords["obs_ind"], "coeffs": ["x1"]},
         )
@@ -741,6 +738,7 @@ class TestStateSpaceTimeSeriesCoverage:
                 "draws": 10,
                 "tune": 10,
                 "chains": 1,
+                "random_seed": 42,
                 "progressbar": False,
             },
         )
@@ -753,7 +751,7 @@ class TestStateSpaceTimeSeriesCoverage:
             freq="D",
         )
         X_bad = xr.DataArray(
-            np.random.randn(5, 1),
+            rng.normal(size=(5, 1)),
             dims=["obs_ind", "coeffs"],
             coords={"obs_ind": future, "coeffs": ["other"]},
         )
@@ -1046,12 +1044,20 @@ class TestStateSpaceTimeSeriesCoverage:
         with pytest.raises(RuntimeError, match="already built"):
             model.build_model(y=sample_data)
 
-    def test_predict_and_score_input_errors(self, sample_data, mock_pymc_sample):
+    def test_predict_and_score_input_errors(
+        self, sample_data, mock_state_space_sampling
+    ):
         """Check all three input errors on a single fitted model."""
         model = cp.pymc_models.StateSpaceTimeSeries(
             level_order=1,
             seasonal_length=7,
-            sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
+            sample_kwargs={
+                "draws": 10,
+                "tune": 10,
+                "chains": 1,
+                "random_seed": 42,
+                "progressbar": False,
+            },
         )
 
         dates = sample_data.coords["obs_ind"].values

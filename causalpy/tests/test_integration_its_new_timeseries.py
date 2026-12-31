@@ -81,12 +81,11 @@ def test_its_with_bsts_model(mock_pymc_sample):
 
 
 @pytest.mark.integration
-def test_its_with_state_space_model(mock_pymc_sample):
+def test_its_with_state_space_model(mock_state_space_sampling):
     """InterruptedTimeSeries integration using StateSpaceTimeSeries.
 
     Skips when pymc-extras is not installed.
     """
-    # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
     # Skip if pymc-extras is not available
     try:
         from pymc_extras.statespace import structural  # noqa: F401
@@ -149,9 +148,8 @@ def test_its_with_state_space_model(mock_pymc_sample):
 
 
 @pytest.mark.integration
-def test_state_space_predict_and_score(mock_pymc_sample):
+def test_state_space_predict_and_score(mock_state_space_sampling):
     """Test StateSpaceTimeSeries predict and score methods directly."""
-    # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
     # Skip if pymc-extras is not available
     try:
         from pymc_extras.statespace import structural  # noqa: F401

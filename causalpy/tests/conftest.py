@@ -67,6 +67,16 @@ else:
         yield
 
 
+@pytest.fixture
+def mock_state_space_sampling(mock_pymc_sample):
+    """Run short state-space fits with prior draws and an interpreted smoother."""
+    import pytensor
+
+    # The model's mode alone doesn't cover PyMC's mock prior draws or nested graphs.
+    with pytensor.config.change_flags(mode="FAST_COMPILE", cxx=""):
+        yield
+
+
 def _set_genuine_pymc_sampling(monkeypatch):
     """Restore all globals replaced by PyMC's mock sampler."""
     import pymc as pm
