@@ -168,6 +168,37 @@ def test_round_num():
     assert round_num(123.456, 7) == "123.456"
 
 
+@pytest.mark.parametrize(
+    ("value", "round_to", "expected"),
+    [
+        (99.7, 2, "100"),
+        (-99.7, 2, "-100"),
+        (999.6, None, "1000"),
+        (9.97, 1, "10"),
+        (9999.7, 2, "10000"),
+        (xr.DataArray(99.7), 2, "100"),
+    ],
+)
+def test_round_num_carries_into_new_integer_digit(value, round_to, expected):
+    assert round_num(value, round_to) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "round_to", "expected"),
+    [
+        (99.4, 2, "99"),
+        (-99.4, 2, "-99"),
+        (999.4, None, "999"),
+        (9.49, 1, "9"),
+        (0.997, 2, "1"),
+        (0, None, "0"),
+        (np.float32(999999.9375), 2, "999999.9"),
+    ],
+)
+def test_round_num_preserves_format_without_carry(value, round_to, expected):
+    assert round_num(value, round_to) == expected
+
+
 def test_get_interaction_terms():
     """Test if the function to extract interaction terms from formulas works correctly"""
     # No interaction terms

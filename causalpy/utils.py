@@ -142,7 +142,13 @@ def round_num(n: float | xr.DataArray, round_to: int | None) -> str:
         figures.
     """
     sig_figs = _format_sig_figs(n, round_to)
-    return f"{n:.{sig_figs}g}"
+    text = f"{n:.{sig_figs}g}"
+    # Rounding can carry into a new integer digit (99.7 -> 100), which needs one more significant figure to stay out of scientific notation.
+    rounded = float(text)
+    rounded_sig_figs = _format_sig_figs(rounded, round_to)
+    if rounded_sig_figs > sig_figs:
+        return f"{rounded:.{rounded_sig_figs}g}"
+    return text
 
 
 def _format_sig_figs(value: float | xr.DataArray, default: int | None = None) -> int:
