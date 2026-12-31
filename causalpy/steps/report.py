@@ -135,6 +135,25 @@ class GenerateReport:
                 )
         return figures
 
+    @staticmethod
+    def _render_effect_summary_table(context: PipelineContext) -> str | None:
+        effect_summary = context.effect_summary
+        if effect_summary is None or effect_summary.table is None:
+            return None
+        try:
+            from maketables import ETable
+        except ImportError:
+            return effect_summary.table.to_html(classes="", index=False, border=0)
+        if context.experiment is None:
+            return effect_summary.table.to_html(classes="", index=False, border=0)
+        try:
+            maketables_html = str(ETable(context.experiment).make(type="html"))
+            pandas_html = effect_summary.table.to_html(classes="", index=False, border=0)
+            return f"{maketables_html}\n{pandas_html}"
+        except Exception as exc:
+            logger.debug("Could not render effect summary with maketables: %s", exc)
+            return effect_summary.table.to_html(classes="", index=False, border=0)
+
     def run(self, context: PipelineContext) -> PipelineContext:
         """Generate the HTML report and store it in the context.
 
@@ -159,10 +178,7 @@ class GenerateReport:
         effect_summary_table_html = None
         if self.include_effect_summary and context.effect_summary is not None:
             effect_summary = context.effect_summary
-            if effect_summary.table is not None:
-                effect_summary_table_html = effect_summary.table.to_html(
-                    classes="", index=False, border=0
-                )
+            effect_summary_table_html = self._render_effect_summary_table(context)
 
         plots: list[str] = []
         if self.include_plots and context.experiment is not None:
