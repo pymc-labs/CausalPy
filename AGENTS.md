@@ -34,6 +34,8 @@ Every Python invocation in this repository, including simple text/JSON inspectio
 
 ## Testing
 
+Read [Testing CausalPy](docs/TESTING.md) before adding or changing tests, fixtures or test workflows. It explains when to share fits, how to select a suite and why statistical checks run with a cold cache.
+
 - Write all Python tests as `pytest` style functions, not unittest classes
 - Use descriptive function names starting with `test_`
 - Prefer fixtures over setup/teardown methods
@@ -43,7 +45,7 @@ Every Python invocation in this repository, including simple text/JSON inspectio
 - Tests should be runnable with the rest of the suite (`uv run python -m pytest`)
 - Preference should be given to integration tests, but unit tests are acceptable for core functionality to maintain high code coverage.
 - Tests should remain quick to run. Tests involving MCMC sampling with PyMC should use custom `sample_kwargs` to minimize the computational load.
-- Tests that stay heavy even with light `sample_kwargs` get `@pytest.mark.nightly` (heavy doctests go in `NIGHTLY_DOCTESTS` in `causalpy/tests/doctest_sampling.py`). The default pytest addopts skip `nightly` and `correctness` tests; PR CI runs the `correctness` tests that are not also `nightly` in a separate step, and `.github/workflows/nightly.yml` runs everything. Run them locally with `uv run make test-nightly` and `uv run make test-correctness`. `slow` is descriptive only and does not change where a test runs.
+- Tests that stay heavy even with light `sample_kwargs` get `@pytest.mark.nightly` (heavy doctests go in `NIGHTLY_DOCTESTS` in `causalpy/tests/doctest_sampling.py`). Check [which suites run on PRs and locally](docs/TESTING.md#where-will-the-test-run) before changing markers.
 
 ## Sandbox and permissions
 
