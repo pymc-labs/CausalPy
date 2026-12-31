@@ -148,7 +148,9 @@ class GenerateReport:
             return effect_summary.table.to_html(classes="", index=False, border=0)
         try:
             maketables_html = str(ETable(context.experiment).make(type="html"))
-            pandas_html = effect_summary.table.to_html(classes="", index=False, border=0)
+            pandas_html = effect_summary.table.to_html(
+                classes="", index=False, border=0
+            )
             return f"{maketables_html}\n{pandas_html}"
         except Exception as exc:
             logger.debug("Could not render effect summary with maketables: %s", exc)
