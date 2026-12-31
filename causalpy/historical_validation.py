@@ -11,7 +11,10 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-"""Historical schedules, zero-lift replay, and the calibration seam.
+"""Experimental preview of historical validation for the synthetic control planner.
+
+.. warning::
+   The planner API and results may change. Historical replay alone cannot establish statistical power or justify a launch decision. Established synthetic control analysis remains supported.
 
 :class:`~causalpy.design.SyntheticControlPlanner` fits one horizon and
 translates that fit. It does not replay a history or feed operating

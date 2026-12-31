@@ -360,10 +360,9 @@ class TestStateSpaceTimeSeriesCoverage:
             )
 
     def test_backwards_compatibility_coords_datetime_index(
-        self, sample_data, mock_pymc_sample
+        self, sample_data, mock_state_space_sampling
     ):
         """Test backwards compatibility with coords['datetime_index']."""
-        # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
         y_da = sample_data
         dates = pd.DatetimeIndex(y_da.coords["obs_ind"].values)
 
@@ -380,12 +379,19 @@ class TestStateSpaceTimeSeriesCoverage:
         model = cp.pymc_models.StateSpaceTimeSeries(
             level_order=1,
             seasonal_length=7,
-            sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
+            sample_kwargs={
+                "draws": 10,
+                "tune": 10,
+                "chains": 1,
+                "random_seed": 42,
+                "progressbar": False,
+            },
         )
 
-        # Should not raise - uses backwards compatibility path
         idata = model.fit(y=y_old_api, coords=coords)
-        assert idata is not None
+        np.testing.assert_array_equal(
+            idata["posterior_predictive"]["y_hat"].coords["obs_ind"].values, dates
+        )
 
     def test_coords_datetime_index_not_datetimeindex(
         self, sample_data, mock_pymc_sample
@@ -512,7 +518,7 @@ class TestStateSpaceTimeSeriesCoverage:
             model.build_model(y=y_1d)
 
     def test_fit_and_score_support_unlabeled_single_treated_unit(
-        self, sample_data, mock_pymc_sample
+        self, sample_data, mock_state_space_sampling
     ):
         """A singleton treated-unit dimension uses its xarray index label."""
         y_unlabeled = xr.DataArray(
@@ -528,7 +534,13 @@ class TestStateSpaceTimeSeriesCoverage:
         model = cp.pymc_models.StateSpaceTimeSeries(
             level_order=1,
             seasonal_length=7,
-            sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
+            sample_kwargs={
+                "draws": 10,
+                "tune": 10,
+                "chains": 1,
+                "random_seed": 42,
+                "progressbar": False,
+            },
         )
 
         prediction = model.fit(X=X, y=y_unlabeled)
@@ -708,13 +720,13 @@ class TestStateSpaceTimeSeriesCoverage:
         with pytest.warns(UserWarning, match="Dropping the 'Intercept' column"):
             assert model._extract_exog_names(make_X(["Intercept", "x1"])) == ["x1"]
 
-    def test_predict_missing_exog_columns(self, sample_data, mock_pymc_sample):
+    def test_predict_missing_exog_columns(self, sample_data, mock_state_space_sampling):
         """Predicting out of sample without the fit-time covariates raises."""
-        # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
         y_da = sample_data
         n = len(y_da)
+        rng = np.random.default_rng(42)
         X = xr.DataArray(
-            np.random.randn(n, 1),
+            rng.normal(size=(n, 1)),
             dims=["obs_ind", "coeffs"],
             coords={"obs_ind": y_da.coords["obs_ind"], "coeffs": ["x1"]},
         )
@@ -726,6 +738,7 @@ class TestStateSpaceTimeSeriesCoverage:
                 "draws": 10,
                 "tune": 10,
                 "chains": 1,
+                "random_seed": 42,
                 "progressbar": False,
             },
         )
@@ -738,7 +751,7 @@ class TestStateSpaceTimeSeriesCoverage:
             freq="D",
         )
         X_bad = xr.DataArray(
-            np.random.randn(5, 1),
+            rng.normal(size=(5, 1)),
             dims=["obs_ind", "coeffs"],
             coords={"obs_ind": future, "coeffs": ["other"]},
         )
@@ -806,7 +819,7 @@ class TestStateSpaceTimeSeriesCoverage:
 
     @pytest.mark.parametrize("vs_hyperparams", [None, {"expected_model_size": 1}])
     def test_vs_spike_and_slab_structure(
-        self, sample_data, mock_pymc_sample, vs_hyperparams
+        self, sample_data, mock_state_space_sampling, vs_hyperparams
     ):
         """Spike-and-slab on covariates: selection variables in the
         posterior and a well-formed inclusion-probability table.
@@ -830,6 +843,7 @@ class TestStateSpaceTimeSeriesCoverage:
                 "draws": 10,
                 "tune": 10,
                 "chains": 1,
+                "random_seed": 42,
                 "progressbar": False,
             },
             vs_prior_type="spike_and_slab",
@@ -848,8 +862,14 @@ class TestStateSpaceTimeSeriesCoverage:
         assert isinstance(incl, pd.DataFrame)
         assert list(incl.columns) == ["prob", "selected", "gamma_mean"]
         assert list(incl.index) == ["x1", "x2", "x3", "x4"]
+        gamma = model.idata.posterior["gamma_beta_exog"]
+        np.testing.assert_array_equal(gamma.coords["state_exog"], incl.index)
+        probabilities = (gamma > 0.5).mean(("chain", "draw"))
+        np.testing.assert_allclose(incl["prob"], probabilities)
+        np.testing.assert_array_equal(incl["selected"], probabilities > 0.5)
+        np.testing.assert_allclose(incl["gamma_mean"], gamma.mean(("chain", "draw")))
 
-    def test_vs_horseshoe_structure(self, sample_data, mock_pymc_sample):
+    def test_vs_horseshoe_structure(self, sample_data, mock_state_space_sampling):
         """Horseshoe on covariates: shrinkage factor table is well formed.
 
         Structure-only by design: this test requests mocked sampling.
@@ -857,7 +877,7 @@ class TestStateSpaceTimeSeriesCoverage:
         y_da = sample_data
         n = len(y_da)
         X = xr.DataArray(
-            np.random.randn(n, 2),
+            np.random.default_rng(42).normal(size=(n, 2)),
             dims=["obs_ind", "coeffs"],
             coords={"obs_ind": y_da.coords["obs_ind"], "coeffs": ["x1", "x2"]},
         )
@@ -868,6 +888,7 @@ class TestStateSpaceTimeSeriesCoverage:
                 "draws": 10,
                 "tune": 10,
                 "chains": 1,
+                "random_seed": 42,
                 "progressbar": False,
             },
             vs_prior_type="horseshoe",
@@ -883,7 +904,7 @@ class TestStateSpaceTimeSeriesCoverage:
         with pytest.raises(ValueError, match="spike_and_slab"):
             model.get_inclusion_probabilities()
 
-    def test_vs_normal_structure(self, sample_data, mock_pymc_sample):
+    def test_vs_normal_structure(self, sample_data, mock_state_space_sampling):
         """Normal "selection" prior: a plain Normal on beta_exog, no selection.
 
         Structure-only by design: this test requests mocked sampling. The factory builds neither the spike-and-slab indicators nor the horseshoe scales for this option, so both diagnostics must refuse.
@@ -902,6 +923,7 @@ class TestStateSpaceTimeSeriesCoverage:
                 "draws": 10,
                 "tune": 10,
                 "chains": 1,
+                "random_seed": 42,
                 "progressbar": False,
             },
             vs_prior_type="normal",
@@ -1022,25 +1044,29 @@ class TestStateSpaceTimeSeriesCoverage:
         with pytest.raises(RuntimeError, match="already built"):
             model.build_model(y=sample_data)
 
-    def test_predict_out_of_sample_x_none(self, sample_data, mock_pymc_sample):
-        """Test error when X is None for out-of-sample predictions."""
-        # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
-        y_da = sample_data
-
+    def test_predict_and_score_input_errors(
+        self, sample_data, mock_state_space_sampling
+    ):
+        """Check all three input errors on a single fitted model."""
         model = cp.pymc_models.StateSpaceTimeSeries(
             level_order=1,
             seasonal_length=7,
-            sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
+            sample_kwargs={
+                "draws": 10,
+                "tune": 10,
+                "chains": 1,
+                "random_seed": 42,
+                "progressbar": False,
+            },
         )
 
-        # Create dummy X for fit (state-space doesn't use it)
-        dates = y_da.coords["obs_ind"].values
+        dates = sample_data.coords["obs_ind"].values
         dummy_X = xr.DataArray(
             np.zeros((len(dates), 0)),
             dims=["obs_ind", "coeffs"],
             coords={"obs_ind": dates, "coeffs": []},
         )
-        model.fit(X=dummy_X, y=y_da)
+        model.fit(X=dummy_X, y=sample_data)
 
         with pytest.raises(
             ValueError,
@@ -1048,56 +1074,13 @@ class TestStateSpaceTimeSeriesCoverage:
         ):
             model.predict(X=None, out_of_sample=True)
 
-    def test_predict_out_of_sample_x_no_coords(self, sample_data, mock_pymc_sample):
-        """Test error when X lacks coords for out-of-sample predictions."""
-        # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
-        y_da = sample_data
-
-        model = cp.pymc_models.StateSpaceTimeSeries(
-            level_order=1,
-            seasonal_length=7,
-            sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
-        )
-
-        # Fit model
-        dates = y_da.coords["obs_ind"].values
-        dummy_X = xr.DataArray(
-            np.zeros((len(dates), 0)),
-            dims=["obs_ind", "coeffs"],
-            coords={"obs_ind": dates, "coeffs": []},
-        )
-        model.fit(X=dummy_X, y=y_da)
-
-        # Try to predict with numpy array (no coords)
-        X_no_coords = np.zeros((5, 0))
-
         with pytest.raises(
             ValueError,
             match="X must have 'obs_ind' coordinate with datetime values",
         ):
-            model.predict(X=X_no_coords, out_of_sample=True)
+            model.predict(X=np.zeros((5, 0)), out_of_sample=True)
 
-    def test_score_y_none(self, sample_data, mock_pymc_sample):
-        """Test error when y is None in score."""
-        # Not a recovery: mock_pymc_sample keeps this fit off the PR NUTS path.
-        y_da = sample_data
-
-        model = cp.pymc_models.StateSpaceTimeSeries(
-            level_order=1,
-            seasonal_length=7,
-            sample_kwargs={"draws": 10, "tune": 10, "chains": 1, "progressbar": False},
-        )
-
-        dates = y_da.coords["obs_ind"].values
-        dummy_X = xr.DataArray(
-            np.zeros((len(dates), 0)),
-            dims=["obs_ind", "coeffs"],
-            coords={"obs_ind": dates, "coeffs": []},
-        )
-        model.fit(X=dummy_X, y=y_da)
-
-        # StateSpaceTimeSeries.score calls super().score() which doesn't validate y
-        # So it raises AttributeError when trying to call y.sel()
+        # Scoring an absent target fails at y.sel() in the base class.
         with pytest.raises(AttributeError, match="'NoneType' object has no attribute"):
             model.score(X=dummy_X, y=None)
 

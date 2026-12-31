@@ -11,7 +11,10 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-"""Constrained single-target search for a fixed synthetic-control planner.
+"""Experimental preview of single-target search for the synthetic control planner.
+
+.. warning::
+   The planner API and results may change. Historical replay alone cannot establish statistical power or justify a launch decision. Established synthetic control analysis remains supported.
 
 Screening uses a deterministic weighted-proportion holdout fit. The shortlist
 is fitted by the existing duration comparison in candidate-id order, then

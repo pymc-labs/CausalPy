@@ -415,7 +415,7 @@ def _iv_inputs(n: int = 60):
 def test_generate_report_swallows_only_not_implemented():
     """IV has no effect summary: report generation degrades gracefully, while a
     missing draw group propagates so the user learns to call fit()."""
-    iv_exp = cp.InstrumentalVariable(**_iv_inputs()).fit()
+    iv_exp = cp.InstrumentalVariable(**_iv_inputs()).fit(**SAMPLE_KWARGS)
     html = iv_exp.generate_report(include_plots=False)
     assert len(html) > 0
 
@@ -442,11 +442,13 @@ def test_iv_refit_warns_and_overwrites():
     """Refitting IV warns then replaces the previous posterior."""
     iv_exp = cp.InstrumentalVariable(**_iv_inputs())
 
-    iv_exp.fit()
-    n_draws = iv_exp.idata["posterior"].sizes["draw"]
+    iv_exp.fit(**SAMPLE_KWARGS)
+    before = iv_exp.idata["posterior"].to_dataset().copy(deep=True)
     with pytest.warns(UserWarning, match="previous posterior"):
-        iv_exp.fit()
-    assert iv_exp.idata["posterior"].sizes["draw"] == n_draws
+        iv_exp.fit(**(SAMPLE_KWARGS | {"random_seed": 43}))
+    after = iv_exp.idata["posterior"].to_dataset()
+    assert after.sizes["draw"] == before.sizes["draw"] == SAMPLE_KWARGS["draws"]
+    assert not after.equals(before)
 
 
 def test_format_r2_score_none_renders_empty():
