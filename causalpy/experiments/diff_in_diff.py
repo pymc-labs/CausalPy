@@ -13,6 +13,7 @@
 #   limitations under the License.
 """Difference in differences."""
 
+from dataclasses import replace
 from typing import Any, Literal
 
 import numpy as np
@@ -26,6 +27,11 @@ from causalpy.constants import HDI_PROB, LEGEND_FONT_SIZE
 from causalpy.custom_exceptions import (
     DataException,
     FormulaException,
+)
+from causalpy.experiments._response_type import (
+    check_response_type,
+    finish_response_plot,
+    quantity_for,
 )
 from causalpy.experiments._results import CoefficientResult, GroupComparisonScenario
 from causalpy.experiments.model_adapter import build_coords
@@ -388,6 +394,58 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
         """Computes the mean and credible interval bounds for the causal impact."""
         return f"Causal impact = {convert_to_string(self.result.causal_impact, round_to=round_to)}"
 
+    def _bundle_for_response(
+        self,
+        bundle: CoefficientResult,
+        *,
+        response_type: str,
+        group: Literal["prior", "posterior"],
+    ) -> CoefficientResult:
+        """Return ``bundle`` or a copy whose scenario bands use ``y_hat``.
+
+        ``causal_impact`` stays the stored treatment coefficient. The stored
+        result is not mutated.
+        """
+        if check_response_type(response_type) == "expectation":
+            return bundle
+        quantity = quantity_for(response_type)
+
+        def _predict(frame: Any, *, zero_interaction: bool) -> Any:
+            (design,) = build_design_matrices(
+                [self._x_design_info],
+                frame,
+                return_type="dataframe" if zero_interaction else "matrix",
+            )
+            if zero_interaction:
+                for i, label in enumerate(self.labels):
+                    if self._is_treatment_interaction(label):
+                        design.iloc[:, i] = 0
+            return self._model_backend.predict_response(
+                X=np.asarray(design), quantity=quantity, group=group
+            )
+
+        return replace(
+            bundle,
+            scenario_control=replace(
+                bundle.scenario_control,
+                prediction=_predict(
+                    bundle.scenario_control.inputs, zero_interaction=False
+                ),
+            ),
+            scenario_treated=replace(
+                bundle.scenario_treated,
+                prediction=_predict(
+                    bundle.scenario_treated.inputs, zero_interaction=False
+                ),
+            ),
+            scenario_counterfactual=replace(
+                bundle.scenario_counterfactual,
+                prediction=_predict(
+                    bundle.scenario_counterfactual.inputs, zero_interaction=True
+                ),
+            ),
+        )
+
     def plot(
         self,
         *,
@@ -397,6 +455,8 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
         kind: Literal["ribbon", "histogram", "spaghetti"] = "ribbon",
         ci_kind: Literal["hdi", "eti"] = "hdi",
         num_samples: int = 50,
+        response_type: Literal["expectation", "prediction"] = "expectation",
+        show_response_annotation: bool | None = None,
         figsize: tuple[float, float] | None = None,
         show: bool = True,
         legend_kwargs: dict[str, Any] | None = None,
@@ -436,6 +496,18 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
         num_samples : int, optional
             Number of posterior draws when ``kind="spaghetti"``. Defaults
             to 50. Ignored for other kinds.
+        response_type : {"expectation", "prediction"}, default "expectation"
+            Which quantity the uncertainty bands represent.
+            ``"expectation"`` uses the conditional mean ``mu`` and excludes
+            observation noise. ``"prediction"`` uses predictive
+            ``y_hat`` and includes observation noise. The reported causal
+            impact stays the stored treatment coefficient. Point-estimate
+            backends reject ``"prediction"``.
+        show_response_annotation : bool, optional
+            Whether to add a small figure note naming the quantity and, for
+            ribbon plots, the interval. ``None`` (default) annotates Bayesian
+            ribbon plots and leaves histogram, spaghetti, and point-estimate
+            figures unlabeled. ``True`` always annotates; ``False`` never does.
         figsize : tuple of (float, float), optional
             Width and height of the figure in inches, passed to
             :func:`matplotlib.pyplot.subplots`. Defaults to ``None`` (use
@@ -467,6 +539,8 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
             kind=kind,
             ci_kind=ci_kind,
             num_samples=num_samples,
+            response_type=response_type,
+            show_response_annotation=show_response_annotation,
             figsize=figsize,
         )
 
@@ -479,6 +553,8 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
         kind: Literal["ribbon", "histogram", "spaghetti"] = "ribbon",
         ci_kind: Literal["hdi", "eti"] = "hdi",
         num_samples: int = 50,
+        response_type: Literal["expectation", "prediction"] = "expectation",
+        show_response_annotation: bool | None = None,
         figsize: tuple[float, float] | None = None,
         **kwargs: Any,
     ) -> tuple[plt.Figure, plt.Axes]:
@@ -509,7 +585,12 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
             Width and height of the figure in inches. Defaults to ``None``
             (use matplotlib's default).
         """
-        bundle = self._require_bundle(group)
+        expectation_bundle = self._require_bundle(group)
+        bundle = self._bundle_for_response(
+            expectation_bundle,
+            response_type=response_type,
+            group=group,
+        )
         style: _PosteriorPlotStyle = {
             "ci_prob": ci_prob,
             "kind": kind,
@@ -517,7 +598,20 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
             "num_samples": num_samples,
         }
         if group == "prior":
-            return self._plot_prior_checks(bundle=bundle, style=style, figsize=figsize)
+            fig, ax = self._plot_prior_checks(
+                bundle=bundle, style=style, figsize=figsize
+            )
+            return finish_response_plot(
+                fig,
+                ax,
+                group=group,
+                response_type=response_type,
+                ci_prob=ci_prob,
+                ci_kind=ci_kind,
+                kind=kind,
+                show_response_annotation=show_response_annotation,
+                has_draws=has_posterior_draws(bundle.scenario_control.prediction),
+            )
 
         y_pred_control = bundle.scenario_control.prediction
         y_pred_treatment = bundle.scenario_treated.prediction
@@ -555,7 +649,7 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                 plot_hdi_kwargs={"color": "C0"},
                 label="Control group",
             )
-            handles = [(h_line, h_patch)]
+            handles = [tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)]
             labels = ["Control group"]
 
             # Plot model fit to treatment group
@@ -568,7 +662,9 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                 plot_hdi_kwargs={"color": "C1"},
                 label="Treatment group",
             )
-            handles.append((h_line, h_patch))
+            handles.append(
+                tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)
+            )
             labels.append("Treatment group")
 
             # Plot counterfactual - post-test for treatment group IF no treatment
@@ -599,7 +695,9 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                     plot_hdi_kwargs={"color": "C2"},
                     label="Counterfactual",
                 )
-                handles.append((h_line, h_patch))
+                handles.append(
+                    tuple(h_line) if isinstance(h_line, list) else (h_line, h_patch)
+                )
                 labels.append("Counterfactual")
         else:
             # Plot raw data
@@ -645,15 +743,21 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
         # period. Match the treated prediction at that post time: obs_ind
         # follows time order, so a fixed index is not the post row. With
         # more than one post period, omit the arrow. causal_impact stays
-        # the coefficient.
+        # the coefficient. Use the stored expectations for the arrow.
         if len(x_pred_counterfactual) == 1:
             post_time = x_pred_counterfactual[self.time_variable_name].iloc[0]
             treated_at_post = x_pred_treatment[self.time_variable_name].eq(post_time)
             post_position = int(np.flatnonzero(treated_at_post.to_numpy())[0])
             y_pred_treatment_scalar = _as_scalar(
-                y_pred_treatment.isel(obs_ind=post_position).mean().data
+                expectation_bundle.scenario_treated.prediction.isel(
+                    obs_ind=post_position
+                )
+                .mean()
+                .data
             )
-            y_pred_counterfactual_scalar = _as_scalar(y_pred_counterfactual.mean().data)
+            y_pred_counterfactual_scalar = _as_scalar(
+                expectation_bundle.scenario_counterfactual.prediction.mean().data
+            )
             if with_uncertainty:
                 # Note that we force to be float to avoid a type error using np.ptp
                 # with boolean values
@@ -674,7 +778,9 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                 arrowprops={"arrowstyle": arrow_style, "color": "green", "lw": 3},
             )
             ax.annotate(
-                "causal\nimpact",
+                "expected\ncontrast"
+                if response_type == "prediction"
+                else "causal\nimpact",
                 xy=(
                     arrow_x,
                     float(
@@ -692,7 +798,7 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
         if with_uncertainty:
             ax.set(
                 xticks=x_pred_treatment[self.time_variable_name].values,
-                title=self._causal_impact_summary_stat(round_to),
+                title=f"{self._causal_impact_summary_stat(round_to)} (group-by-post coefficient)",
             )
             ax.legend(
                 handles=(h_tuple for h_tuple in handles),
@@ -705,10 +811,20 @@ class DifferenceInDifferences(BaseExperiment[CoefficientResult]):
                 xlim=[-0.05, 1.1],
                 xticks=[0, 1],
                 xticklabels=["pre", "post"],
-                title=f"Causal impact = {round_num(causal_impact_value, round_to)}",
+                title=f"Group-by-post coefficient = {round_num(causal_impact_value, round_to)}",
             )
             ax.legend(fontsize=LEGEND_FONT_SIZE)
-        return fig, ax
+        return finish_response_plot(
+            fig,
+            ax,
+            group=group,
+            response_type=response_type,
+            ci_prob=ci_prob,
+            ci_kind=ci_kind,
+            kind=kind,
+            show_response_annotation=show_response_annotation,
+            has_draws=has_posterior_draws(bundle.scenario_control.prediction),
+        )
 
     def _plot_prior_checks(
         self,

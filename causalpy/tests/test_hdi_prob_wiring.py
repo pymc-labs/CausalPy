@@ -549,8 +549,8 @@ def test_removed_hdi_prob_raises_typeerror_and_ci_prob_still_wired(
 
 
 # ---------------------------------------------------------------------------
-# StaggeredDifferenceInDifferences has different semantics: HDI bounds are
-# computed during effect aggregation (at fit time), not at plot time. The
+# StaggeredDifferenceInDifferences expectation views store equal-tailed bounds
+# during effect aggregation. The
 # plot reads cached ``att_lower``/``att_upper`` columns. To prevent silent
 # kwarg swallowing, ``_plot`` raises a clear ``ValueError`` when the
 # caller supplies an ``hdi_prob`` that does not match the cached value.
@@ -570,7 +570,7 @@ def test_staggered_plot_uses_cached_hdi_prob(mock_pymc_sample, fitted_staggered)
 def test_staggered_plot_rejects_mismatched_hdi_prob(mock_pymc_sample, fitted_staggered):
     """Supplying a non-cached ``hdi_prob`` must raise rather than silently no-op."""
     other = 0.50 if fitted_staggered.result.hdi_prob != 0.50 else 0.99
-    with pytest.raises(ValueError, match="HDI bounds are computed during"):
+    with pytest.raises(ValueError, match="equal-tailed bounds are computed during"):
         fitted_staggered.plot(hdi_prob=other)
 
 
@@ -580,5 +580,5 @@ def test_staggered_group_time_plot_rejects_mismatched_hdi_prob(
 ):
     """The group-time plot must also reject a non-cached ``hdi_prob``."""
     other = 0.50 if fitted_staggered.result.hdi_prob != 0.50 else 0.99
-    with pytest.raises(ValueError, match="HDI bounds are computed during"):
+    with pytest.raises(ValueError, match="equal-tailed bounds are computed during"):
         fitted_staggered.plot_group_time(hdi_prob=other)

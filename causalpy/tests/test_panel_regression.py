@@ -946,9 +946,13 @@ def test_panel_trajectory_hdi_band_preserves_fitted_line_and_legend(
     ax = axes[0]
     fitted_lines = [line for line in ax.lines if line.get_label() == "Fitted"]
     assert len(fitted_lines) == 1
+    target = (
+        "predictive outcome" if interval_type == "predictive" else "expected outcome"
+    )
     assert [text.get_text() for text in ax.get_legend().get_texts()] == [
         "Actual",
         "Fitted",
+        f"{hdi_prob * 100:g}% HDI (posterior {target})",
     ]
 
     unit_indices = np.where(result.data["unit"] == "unit_0")[0]
