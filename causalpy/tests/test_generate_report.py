@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -69,6 +71,28 @@ class TestGenerateReport:
         step = GenerateReport()
         ctx = step.run(its_context)
         assert "Effect Summary" in ctx.report
+
+    def test_effect_summary_uses_maketables_when_available(
+        self, its_context, monkeypatch
+    ):
+        class FakeTable:
+            def make(self, *, type):
+                assert type == "html"
+                return '<table class="maketables"></table>'
+
+        class FakeMaketables:
+            @staticmethod
+            def ETable(model):
+                return FakeTable()
+
+        monkeypatch.setitem(sys.modules, "maketables", FakeMaketables)
+        ctx = GenerateReport(include_plots=False).run(its_context)
+        assert 'class="maketables"' in ctx.report
+
+    def test_effect_summary_falls_back_without_experiment(self, its_context):
+        its_context.experiment = None
+        ctx = GenerateReport(include_plots=False).run(its_context)
+        assert "<table" in ctx.report
 
     def test_excludes_effect_summary_when_disabled(self, its_context):
         step = GenerateReport(include_effect_summary=False)
