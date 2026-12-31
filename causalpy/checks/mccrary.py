@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
+from scipy.stats import binomtest
 
 from causalpy.checks.base import CheckResult
 from causalpy.experiments.base import BaseExperiment
@@ -88,7 +88,15 @@ class McCraryDensityTest:
     """Test for manipulation of the running variable at the threshold.
 
     Compares the density of observations just below and just above the
-    treatment threshold using a histogram-based approach.
+    treatment threshold using a histogram-based approach. The p-value comes
+    from an exact two-sided binomial test that an observation in the two bins
+    touching the threshold is equally likely to fall in either one.
+
+    The check has no verdict (``passed=None``) when those bins hold too few
+    observations for even the most uneven split to reach ``alpha``.
+
+    ``z_statistic`` in the table and metadata describes the size and direction
+    of the imbalance. It does not determine the p-value or the verdict.
 
     Parameters
     ----------
@@ -155,15 +163,13 @@ class McCraryDensityTest:
         prop_below = n_below / n_total
         prop_above = n_above / n_total
 
-        se = np.sqrt(prop_below * prop_above / n_total)
-        if se > 0:
-            z_stat = (prop_below - 0.5) / se
-        else:
-            # One adjacent bin is empty. The two-proportion SE is zero, and
-            # that jump is the largest this histogram can show.
-            z_stat = np.inf if n_below > n_above else -np.inf
-        p_value = float(2 * (1 - norm.cdf(abs(z_stat))))
-        passed = bool(p_value > self.alpha)
+        # Standard error under the null of equal bin probabilities, so it stays
+        # positive when one bin is empty.
+        z_stat = float((prop_below - 0.5) / np.sqrt(0.25 / n_total))
+        p_value = float(binomtest(n_below, n_total, p=0.5).pvalue)
+        # No split of n_total observations is more extreme than an empty bin.
+        min_p_value = float(binomtest(0, n_total, p=0.5).pvalue)
+        passed = None if min_p_value > self.alpha else bool(p_value > self.alpha)
 
         table = pd.DataFrame(
             [
@@ -179,16 +185,24 @@ class McCraryDensityTest:
             ]
         )
 
-        if passed:
+        if passed is None:
+            text = (
+                f"McCrary density test: too few observations near threshold "
+                f"{threshold} to reach a verdict (p={p_value:.3f}). "
+                f"Observations below: {n_below}, above: {n_above}. "
+                f"Even with all {n_total} on one side, p would be "
+                f"{min_p_value:.3f}, above alpha={self.alpha}."
+            )
+        elif passed:
             text = (
                 f"McCrary density test: no evidence of manipulation at "
-                f"threshold {threshold} (z={z_stat:.3f}, p={p_value:.3f}). "
+                f"threshold {threshold} (p={p_value:.3f}). "
                 f"Observations below: {n_below}, above: {n_above}."
             )
         else:
             text = (
                 f"McCrary density test: possible manipulation detected at "
-                f"threshold {threshold} (z={z_stat:.3f}, p={p_value:.3f}). "
+                f"threshold {threshold} (p={p_value:.3f}). "
                 f"Observations below: {n_below}, above: {n_above}."
             )
 
