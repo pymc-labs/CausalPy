@@ -46,13 +46,13 @@ uv run pytest
 uv run make html
 ```
 
-Verify everything works:
+The following command runs the default test suite.
 
 ```bash
 uv run make test
 ```
 
-For the complete setup instructions, see [Local development steps](#local-development-steps).
+See [Testing CausalPy](docs/TESTING.md) for guidance on adding tests, choosing a sampling budget and running the separate correctness and nightly suites. For setup instructions, see [Local development steps](#local-development-steps).
 
 ---
 
