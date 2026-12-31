@@ -1,0 +1,356 @@
+name: Scheduling pilot for 1585
+
+on:
+  push:
+    branches: [ci/1585-scheduling-pilot]
+
+permissions:
+  contents: read
+
+jobs:
+  pair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        pair: [1, 2]
+        python-version: ["3.12", "3.14"]
+        pandas-group: [pandas2, pandas3]
+        cache: [cold, warm]
+        exclude:
+          - python-version: "3.14"
+            pandas-group: pandas2
+          - python-version: "3.12"
+            pandas-group: pandas2
+            cache: warm
+          - python-version: "3.14"
+            cache: warm
+    env:
+      PAIR: ${{ matrix.pair }}
+      CACHE_MODE: ${{ matrix.cache }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Sync dependencies
+        # --locked fails instead of silently re-resolving if uv.lock drifts
+        # from pyproject.toml. Pandas major version comes from the matrix leg's
+        # conflicting dependency group (see pyproject.toml `[tool.uv] conflicts`).
+        # `dev` is included alongside `test` because the Type check step
+        # needs mypy, which lives in `dev` (and `lint`), not `test`.
+        run: >-
+          uv sync --locked --extra test --extra dev --python ${{ matrix.python-version }}
+          --group ${{ matrix.pandas-group }}
+      - name: Fingerprint the resolved PyTensor cache runtimes
+        id: pytensor-c-cache-fingerprint
+        run: |
+          uv run --no-sync python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import platform
+          import shutil
+          import subprocess
+          import sys
+          from importlib.metadata import distributions
+          from pathlib import Path
+
+          import numpy as np
+          import pandas as pd
+          import pymc
+          import pytensor
+          from pytensor.link.c.cmodule import GCC_compiler
+
+          cxx = pytensor.config.cxx
+          if not cxx:
+              raise RuntimeError("PyTensor C cache requires a configured C++ compiler")
+          compiler = Path(shutil.which(cxx) or cxx).resolve(strict=True)
+          compiler_version = subprocess.run(
+              [compiler, "--version"],
+              check=True,
+              capture_output=True,
+              text=True,
+          ).stdout
+          with compiler.open("rb") as source:
+              compiler_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+          # uv-resolved package listing (replaces `micromamba list --json`):
+          # every distribution importable in the synced venv, name + version.
+          packages = [
+              {"name": dist.metadata["Name"], "version": dist.version}
+              for dist in distributions()
+              if dist.metadata.get("Name")
+          ]
+          runtime = {
+              "compiler": {
+                  "path": str(compiler),
+                  "sha256": compiler_sha256,
+                  "version": compiler_version,
+              },
+              "environment_flags": {
+                  name: os.environ.get(name, "")
+                  for name in ("CPPFLAGS", "CXXFLAGS", "LDFLAGS")
+              },
+              "packages": sorted(
+                  (
+                      {"name": package["name"], "version": package["version"]}
+                      for package in packages
+                  ),
+                  key=lambda package: (package["name"], package["version"]),
+              ),
+              "platform": {
+                  "machine": platform.machine(),
+                  "platform": platform.platform(),
+                  "python_cache_tag": sys.implementation.cache_tag,
+                  "python_version": sys.version,
+              },
+              "pytensor": {
+                  "blas_ldflags": pytensor.config.blas__ldflags,
+                  "cxx": cxx,
+                  "cxxflags": pytensor.config.gcc__cxxflags,
+                  "effective_compile_args": GCC_compiler.compile_args(),
+                  "gcc_version": pytensor.config.gcc_version_str,
+                  "config_hash": pytensor.config.get_config_hash(),
+                  "version": pytensor.__version__,
+              },
+              "versions": {
+                  "numpy": np.__version__,
+                  "pandas": pd.__version__,
+                  "pymc": pymc.__version__,
+              },
+          }
+          canonical = json.dumps(runtime, sort_keys=True, separators=(",", ":"))
+          print(json.dumps(runtime, indent=2, sort_keys=True))
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+              output.write(
+                  f"digest={hashlib.sha256(canonical.encode()).hexdigest()}\n"
+              )
+              # The ordinary suite runs Numba with a portable target. Keep
+              # host-specific GCC flags in the separate C fingerprint above.
+              numba_runtime = {
+                  "packages": runtime["packages"],
+                  "python": sys.version,
+                  "abi": sys.implementation.cache_tag,
+                  "libc": platform.libc_ver(),
+                  "pytensor": pytensor.config.get_config_hash(),
+                  "blas": pytensor.config.blas__ldflags,
+              }
+              encoded = json.dumps(numba_runtime, sort_keys=True).encode()
+              output.write(f"numba={hashlib.sha256(encoded).hexdigest()}\n")
+          PY
+      - name: Look up the portable Numba snapshot
+        id: numba-cache
+        if: matrix.cache == 'warm'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pytensor/numba
+          key: >-
+            pytensor-numba-generic-v2-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python-version }}-${{ matrix.pandas-group }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'causalpy/**/*.py') }}-${{ steps.pytensor-c-cache-fingerprint.outputs.numba }}
+      - name: Verify and freeze the exact default-branch snapshot
+        if: matrix.cache == 'warm'
+        env:
+          HIT: ${{ steps.numba-cache.outputs.cache-hit }}
+        run: |
+          set -eo pipefail
+          [[ "$HIT" == true ]]
+          cd ~/.pytensor/numba
+          sha256sum *.nbi *.nbc | cmp - manifest.sha256
+          cp -a . "$RUNNER_TEMP/snapshot"
+      - name: Prepare measurement script
+        run: |
+          lscpu
+          cat > "$RUNNER_TEMP/pilot_order.py" <<'PY'
+          """Give four work-stealing queues an early block of expensive modules."""
+
+          import pytest
+
+          QUEUE = {
+              "test_timeseries_model_coverage.py": 0,
+              "test_placebo_in_time.py": 1,
+              "test_instrumental_variable.py": 2,
+              "test_prior_phase.py": 2,
+              "test_review_models.py": 2,
+              "test_integration_its_new_timeseries.py": 3,
+              "test_integration_pymc_examples.py": 3,
+          }
+
+
+          @pytest.hookimpl(trylast=True)
+          def pytest_collection_modifyitems(items):
+              """Keep each module's internal order and leave later stealing to xdist."""
+              import os
+              if os.environ["PILOT_ORDER"] != "early":
+                  return
+              blocks = [[], [], [], []]
+              rest = []
+              for item in items:
+                  queue = QUEUE.get(item.path.name)
+                  (rest if queue is None else blocks[queue]).append(item)
+              ordered = []
+              for i, block in enumerate(blocks):
+                  n = i * len(items) // 4 - len(ordered)
+                  if n < 0 or n > len(rest):
+                      return
+                  # Avoid inserting a block in the middle of another module.
+                  while 0 < n < len(rest) and rest[n - 1].path == rest[n].path:
+                      n += 1
+                  ordered.extend(rest[:n])
+                  del rest[:n]
+                  ordered.extend(block)
+              items[:] = ordered + rest
+
+
+          def pytest_collection_finish(session):
+              import json
+              import os
+              from pathlib import Path
+
+              worker = os.environ.get("PYTEST_XDIST_WORKER")
+              if worker:
+                  dest = Path(session.config.getoption("--timings-file")).parent
+                  ids = [item.nodeid for item in session.items]
+                  (dest / f"order.{worker}.json").write_text(json.dumps(ids))
+          PY
+          cat > "$RUNNER_TEMP/measure.py" <<'PY'
+          import json, os, resource, shutil, signal, subprocess, sys, time
+          from collections import Counter
+          from pathlib import Path
+          import coverage
+
+          slot = int(sys.argv[1])
+          mode = "default" if (int(os.environ["PAIR"]) + slot) % 2 == 0 else "early"
+          os.environ["PILOT_ORDER"] = mode
+          root = Path(os.environ["RUNNER_TEMP"]) / "results"
+          dest = root / mode
+          dest.mkdir(parents=True)
+          group = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[1].lstrip("/")
+          assert len(os.sched_getaffinity(0)) >= 4
+          while group != Path("/sys/fs/cgroup"):
+              assert group.is_relative_to("/sys/fs/cgroup")
+              for name in ("cpu.max", "memory.max"):
+                  if (group / name).exists():
+                      limit = (group / name).read_text().split()
+                      print(group, name, limit)
+                      if limit[0] != "max":
+                          assert name == "cpu.max" and int(limit[0]) >= 4 * int(limit[1])
+              group = group.parent
+
+          def mem():
+              return int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) / 2**20
+
+          initial = low = mem()
+          print("ARM", mode, "available GiB", initial, flush=True)
+          assert initial >= 13
+          cache = Path.home() / ".pytensor"
+          if cache.exists():
+              shutil.move(cache, dest.parent.parent / ("previous-" + mode))
+          assert not cache.exists()
+          if os.environ["CACHE_MODE"] == "warm":
+              shutil.copytree(root.parent / "snapshot", cache / "numba")
+          print("INITIAL_OBJECTS", len(list((cache / "numba").glob("*.nbc"))))
+          os.environ["NUMBA_CPU_NAME"] = "generic"
+          timings = dest / "ordinary.json"
+          cmd = [sys.executable, "-m", "pytest", "-p", "pytest_timings", "-p", "ci_metrics", "-p", "pilot_order",
+                 "--timings-file", str(timings), "-n", "4", "--dist", "worksteal",
+                 "--durations=20", "--cov-report=", "--cov-fail-under=0", "--no-cov-on-fail"]
+          start = time.monotonic()
+          with (dest / "pytest.log").open("w") as log:
+              proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                      env=dict(os.environ, PYTHONPATH="scripts:" + os.environ["RUNNER_TEMP"]))
+              while proc.poll() is None:
+                  low = min(low, mem())
+                  if low < 1:
+                      os.killpg(proc.pid, signal.SIGTERM)
+                      raise RuntimeError("Less than 1 GiB available")
+                  time.sleep(0.5)
+          elapsed = time.monotonic() - start
+          usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+          print("ELAPSED", elapsed, "CPU", usage.ru_utime + usage.ru_stime, "MIN_AVAILABLE_GIB", low)
+          print("\n".join((dest / "pytest.log").read_text().splitlines()[-25:]))
+          assert proc.returncode == 0
+          report = json.loads(timings.read_text())
+          print("OBSERVED", report["xdist_workers"], "OUTCOMES", Counter(t["outcome"] for t in report["tests"].values()))
+          assert report["xdist_workers"] == 4
+          order = json.loads((dest / "order.gw0.json").read_text())
+          assert len(order) == len(set(order)) == len(report["tests"])
+          assert set(order) == set(report["tests"])
+          target = "causalpy/tests/test_integration_pymc_examples.py::test_state_space_time_series"
+          print("POSITION", order.index(target), "SECONDS", report["tests"][target]["seconds"])
+          print("LAST RESULTS", *[line for line in (dest / "pytest.log").read_text().splitlines() if line.startswith("[gw")][-6:], sep=chr(10))
+          workers = sorted(dest.glob("ordinary.gw*.json"))
+          assert len(workers) == 4
+          ends = sorted(json.loads(f.read_text())["end_unix"] for f in workers)
+          print("FINISH_SPREAD", ends[-1] - ends[0], "LAST_ALONE", ends[-1] - ends[-2])
+          assert len(report["tests"]) == 3446
+          for path in sorted(dest.glob("ordinary.*.json")):
+              print(path.name, path.read_text().strip())
+          data = coverage.CoverageData()
+          data.read()
+          assert data.has_arcs()
+          arcs = {}
+          for filename in data.measured_files():
+              path = Path(filename).resolve().relative_to(Path.cwd())
+              if path.parts[:1] == ("causalpy",) and "tests" not in path.parts:
+                  arcs[str(path)] = sorted(data.arcs(filename) or [])
+          assert arcs and any(arcs.values())
+          print("PRODUCTION", len(arcs), sum(map(len, arcs.values())))
+          (dest / "arcs.json").write_text(json.dumps(arcs, sort_keys=True))
+          Path(".coverage").rename(dest / "coverage-data")
+          print("NUMBA_OBJECTS", len(list((cache / "numba").glob("*.nbc"))))
+          if os.environ["CACHE_MODE"] == "cold":
+              subprocess.run([sys.executable, "scripts/validate_numba_cache.py"], check=True)
+          PY
+      - name: First suite
+        run: uv run --no-sync python -u "$RUNNER_TEMP/measure.py" 1
+      - name: Second suite
+        run: uv run --no-sync python -u "$RUNNER_TEMP/measure.py" 2
+      - name: Compare outcomes and production branches
+        run: |
+          uv run --no-sync python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "results"
+          def outcomes(mode):
+              report = json.loads((root / mode / "ordinary.json").read_text())
+              return {k: v["outcome"] for k, v in report["tests"].items()}
+          def order(mode):
+              return json.loads((root / mode / "order.gw0.json").read_text())
+          original = order("default")
+          changed = order("early")
+          assert sorted(original) == sorted(changed) and original != changed
+          modules = [
+              {"timeseries_model_coverage"}, {"placebo_in_time"},
+              {"instrumental_variable", "review_models", "prior_phase"},
+              {"integration_pymc_examples", "integration_its_new_timeseries"},
+          ]
+          def group(seq, names):
+              return [item for item in seq if Path(item.split("::", 1)[0]).stem.removeprefix("test_") in names]
+          for names, start, stop in zip(modules, [0, 861, 1722, 2584], [861, 1722, 2584, 3446], strict=True):
+              block = group(original, names)
+              assert block
+              idx = changed.index(block[0])
+              print("GROUP", sorted(names), idx, len(block))
+              assert start <= idx < start + 50 and idx + len(block) <= stop
+              assert changed[idx:idx+len(block)] == block
+          priority = set(group(original, set.union(*modules)))
+          assert [i for i in original if i not in priority] == [i for i in changed if i not in priority]
+          assert outcomes("default") == outcomes("early")
+          a, b = [json.loads((root / mode / "arcs.json").read_text()) for mode in ("default", "early")]
+          for path in sorted(set(a) | set(b)):
+              if a.get(path) != b.get(path):
+                  print(path, set(map(tuple, a.get(path, []))) ^ set(map(tuple, b.get(path, []))))
+          assert a == b
+          print("MATCH: all outcomes and production arcs")
+          PY
+      - name: Preserve diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: schedule-${{ matrix.python-version }}-${{ matrix.pandas-group }}-${{ matrix.cache }}-${{ matrix.pair }}
+          path: ${{ runner.temp }}/results
+          retention-days: 7
