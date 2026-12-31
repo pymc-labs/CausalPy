@@ -32,6 +32,7 @@ from causalpy.experiments.model_adapter import build_coords
 from causalpy.formula_utils import build_formula_matrices
 from causalpy.input_data import DataFrameLike, to_pandas
 from causalpy.plot_utils import (
+    _posterior_legend_handle,
     _PosteriorPlotStyle,
     format_r2_score,
     has_posterior_draws,
@@ -655,8 +656,8 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
             )
             handles: list[Any] = [
                 h_obs,
-                (h_line_fit, h_patch_fit),
-                (h_line_cf, h_patch_cf),
+                _posterior_legend_handle(h_line_fit, h_patch_fit),
+                _posterior_legend_handle(h_line_cf, h_patch_cf),
             ]
             labels_legend = ["Observations", "Fitted", "Counterfactual"]
         else:
@@ -795,12 +796,8 @@ class PiecewiseITS(BaseExperiment[CausalResult]):
         ax.legend(
             handles=[
                 h_obs,
-                tuple(h_line_fit)
-                if isinstance(h_line_fit, list)
-                else (h_line_fit, h_patch_fit),
-                tuple(h_line_cf)
-                if isinstance(h_line_cf, list)
-                else (h_line_cf, h_patch_cf),
+                _posterior_legend_handle(h_line_fit, h_patch_fit),
+                _posterior_legend_handle(h_line_cf, h_patch_cf),
             ],
             labels=["Observations", "Prior fitted", "Prior counterfactual"],
             fontsize=LEGEND_FONT_SIZE,

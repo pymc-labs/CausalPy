@@ -198,6 +198,29 @@ def plot_posterior_over_x(
         )
 
 
+def _posterior_legend_handle(
+    h_line: Line2D | list[Line2D], h_patch: PolyCollection | None
+) -> tuple[Any, ...]:
+    """Legend handle for the artists :func:`plot_posterior_over_x` returned.
+
+    Parameters
+    ----------
+    h_line : Line2D or list of Line2D
+        First element of the :func:`plot_posterior_over_x` return value.
+    h_patch : PolyCollection or None
+        Second element of the :func:`plot_posterior_over_x` return value.
+
+    Returns
+    -------
+    tuple
+        ``(line, band)`` for ``kind="ribbon"``; the drawn lines for
+        ``kind="histogram"`` and ``kind="spaghetti"``, which have no band.
+    """
+    if isinstance(h_line, list):
+        return tuple(h_line)
+    return (h_line, h_patch)
+
+
 def _equal_tailed_interval(
     Y: xr.DataArray, prob: float
 ) -> tuple[xr.DataArray, xr.DataArray]:
