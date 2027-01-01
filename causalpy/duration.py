@@ -11,7 +11,10 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-"""Common-origin duration comparison for a fixed synthetic-control design.
+"""Experimental preview of duration comparisons for the synthetic control planner.
+
+.. warning::
+   The planner API and results may change. Historical replay alone cannot establish statistical power or justify a launch decision. Established synthetic control analysis remains supported.
 
 This is not the trailing-tail rehearsal in
 :meth:`~causalpy.design.SyntheticControlPlanner.evaluate`. Each requested

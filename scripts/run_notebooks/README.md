@@ -88,12 +88,11 @@ The notebooks listed in `skip_notebooks.yml` are incompatible with mock injectio
 
 ## CI Integration
 
-The GitHub Actions workflow (`.github/workflows/test_notebook.yml`) runs four serial matrix entries (`max-parallel: 1`). Superseded runs are canceled so only the newest commit occupies the serial queue:
+The [notebook workflow](../../.github/workflows/test_notebook.yml) runs four jobs in parallel and cancels superseded runs. Each job discovers the same eligible gallery and knowledgebase notebooks. The runner assigns the longest estimated notebook first, giving each subsequent notebook to the job with the lowest estimated total. Ties use path order and then job number. Each job still runs its notebooks serially.
 
-- Job 1: PyMC notebooks
-- Job 2: Sklearn notebooks
-- Job 3: Other notebooks
-- Job 4: Knowledgebase notebooks
+To preview the first job, run `uv run python scripts/run_notebooks/runner.py --collection gallery --collection knowledgebase --shard 1 4 --list`. Drop `--list` to execute it.
+
+The estimates in `runner.py` come from [six PR runs](https://github.com/pymc-labs/CausalPy/issues/1585). New notebooks automatically get the default estimate of 12 seconds. If jobs become uneven, compare several CI logs and update only the slow outliers. Measure each notebook from its `Running notebook` line to the next one or the final success message.
 
 ## Files
 

@@ -776,6 +776,8 @@ _INVENTORY_CANARIES = (
     "causalpy.experiments.staggered_did.StaggeredDifferenceInDifferences.__init__",
     "causalpy.experiments.synthetic_control.SyntheticControl.__init__",
     "causalpy.experiments.synthetic_difference_in_differences.SyntheticDifferenceInDifferences.__init__",
+    "causalpy.design.SyntheticControlPlanner.__init__",
+    "causalpy.historical_validation.replay_history",
     "causalpy.pymc_models.PyMCModel.fit",
     "causalpy.checks.outcome_falsification.OutcomeFalsification.__init__",
     "causalpy.checks.placebo_in_time.PlaceboInTime.run",

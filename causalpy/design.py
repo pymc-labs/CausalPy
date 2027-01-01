@@ -11,7 +11,10 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-"""Fixed-target planning for Bayesian simplex synthetic control.
+"""Experimental preview of fixed-target planning for Bayesian simplex synthetic control.
+
+.. warning::
+   The planner API and results may change. Historical replay alone cannot establish statistical power or justify a launch decision. Established synthetic control analysis remains supported.
 
 :class:`SyntheticControlPlanner` fits one weighted-sum synthetic control per
 requested horizon, then translates that fitted counterfactual across an
@@ -490,6 +493,9 @@ class PlannerResult:
 
 class SyntheticControlPlanner:
     """Plan one fixed Bayesian simplex synthetic-control test.
+
+    .. warning::
+       **Experimental preview.** The synthetic control planner lets you explore historical scenarios and compare durations. Its API and results may change. Historical replay alone cannot establish statistical power or justify a launch decision. Established synthetic control analysis remains supported.
 
     Construction stores a copy of the history and an unfitted model template.
     It does not sample. :meth:`evaluate` fits each requested horizon once and

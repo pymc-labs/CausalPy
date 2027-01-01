@@ -34,11 +34,14 @@ Run the knowledgebase notebooks:
 """
 
 import argparse
+import json
 import logging
 import os
 import sys
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 from uuid import uuid4
 
 # Monkey-patch nbclient to handle display_id=None for widget updates.
@@ -65,6 +68,22 @@ INJECTED_CODE = INJECTED_CODE_FILE.read_text()
 
 SKIP_NOTEBOOKS_FILE = HERE / "skip_notebooks.yml"
 SKIP_NOTEBOOKS = set(yaml.safe_load(SKIP_NOTEBOOKS_FILE.read_text()))
+
+
+@dataclass
+class CellTiming:
+    cell_index: int
+    elapsed_seconds: float
+
+
+@dataclass
+class NotebookTiming:
+    notebook: str
+    sampling_mode: str | None = None
+    outcome: str = "failed"
+    elapsed_seconds: float = 0.0
+    slow_cells: list[CellTiming] = field(default_factory=list)
+
 
 _original_output = nbclient.client.NotebookClient.output
 
@@ -129,7 +148,19 @@ def inject_mock_code(cells: list) -> None:
     )
 
 
-def run_notebook(notebook_path: Path, *, full: bool = False) -> None:
+def slowest_cells(notebook: NotebookNode) -> list[CellTiming]:
+    """Read Papermill durations using zero-based indices that include any injected cell."""
+    cells = []
+    for index, cell in enumerate(notebook.cells):
+        duration = cell.metadata.get("papermill", {}).get("duration")
+        if cell.cell_type == "code" and duration is not None:
+            cells.append(CellTiming(index, duration))
+    return sorted(cells, key=lambda cell: cell.elapsed_seconds, reverse=True)[:5]
+
+
+def run_notebook(
+    notebook_path: Path, *, full: bool = False, timing: NotebookTiming | None = None
+) -> None:
     """Run a notebook, saving outputs only in full mode.
 
     Parameters
@@ -140,10 +171,14 @@ def run_notebook(notebook_path: Path, *, full: bool = False) -> None:
         If True, execute without mock injection and overwrite the notebook
         with fresh outputs. Otherwise discard outputs and use mock sampling
         unless notebook metadata requires real posterior sampling.
+    timing : NotebookTiming or None
+        Collect the sampling mode and slowest code cells when provided.
     """
     if full:
+        if timing is not None:
+            timing.sampling_mode = "full"
         LOGGER.info("Running notebook (full): %s", notebook_path.name)
-        papermill.execute_notebook(
+        executed = papermill.execute_notebook(
             input_path=str(notebook_path),
             output_path=str(notebook_path),
             kernel_name=KERNEL_NAME,
@@ -152,6 +187,8 @@ def run_notebook(notebook_path: Path, *, full: bool = False) -> None:
             iopub_timeout=IOPUB_TIMEOUT_SECONDS,
             raise_on_iopub_timeout=False,
         )
+        if timing is not None:
+            timing.slow_cells = slowest_cells(executed)
         return
 
     nb = load_notebook_node(str(notebook_path))
@@ -164,6 +201,8 @@ def run_notebook(notebook_path: Path, *, full: bool = False) -> None:
     real_sampling = (
         nb.metadata.get("causalpy", {}).get("requires_real_sampling") is True
     )
+    if timing is not None:
+        timing.sampling_mode = "real" if real_sampling else "mock"
     LOGGER.info(
         "Running notebook (%s): %s",
         "real sampling" if real_sampling else "mock",
@@ -180,7 +219,7 @@ def run_notebook(notebook_path: Path, *, full: bool = False) -> None:
             temp_path = Path(f.name)
             write_ipynb(nb, f.name)
 
-        papermill.execute_notebook(
+        executed = papermill.execute_notebook(
             input_path=str(temp_path),
             output_path=None,  # Discard output
             kernel_name=KERNEL_NAME,
@@ -189,6 +228,8 @@ def run_notebook(notebook_path: Path, *, full: bool = False) -> None:
             iopub_timeout=IOPUB_TIMEOUT_SECONDS,
             raise_on_iopub_timeout=False,
         )
+        if timing is not None:
+            timing.slow_cells = slowest_cells(executed)
     except Exception:
         LOGGER.error(f"Error running notebook: {notebook_path.name}")
         raise
@@ -331,6 +372,37 @@ def get_notebooks(
     return sorted(set(notebooks))
 
 
+# Rounded median seconds from the six PR runs in #1585. Only the outliers
+# need estimates. Files absent from this table still run, including new ones.
+SLOW_NOTEBOOK_SECONDS = {
+    "structural_causal_models.ipynb": 248,
+    "interrupted-time-series-covid.ipynb": 151,
+    "inverse-propensity-latent.ipynb": 147,
+    "interrupted-time-series-placebo-in-time-analysis.ipynb": 145,
+    "inverse-propensity-pymc.ipynb": 49,
+    "up-down-control-geolift-pymc.ipynb": 39,
+}
+DEFAULT_NOTEBOOK_SECONDS = 12
+
+
+def select_shard(notebooks: list[Path], index: int, count: int) -> list[Path]:
+    """Assign the longest notebooks first and return one 1-based shard."""
+    if not 1 <= index <= count:
+        raise ValueError("Expected 1 <= shard index <= shard count.")
+
+    def seconds(path: Path) -> int:
+        return SLOW_NOTEBOOK_SECONDS.get(path.name, DEFAULT_NOTEBOOK_SECONDS)
+
+    loads = [0] * count
+    selected = []
+    for path in sorted(notebooks, key=lambda path: (-seconds(path), path)):
+        lightest = loads.index(min(loads))
+        loads[lightest] += seconds(path)
+        if lightest == index - 1:
+            selected.append(path)
+    return selected
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run CausalPy notebooks.")
     parser.add_argument(
@@ -363,6 +435,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--shard",
+        type=int,
+        nargs=2,
+        metavar=("INDEX", "COUNT"),
+        help="Run one duration-balanced shard of the selected notebooks (1-based).",
+    )
+    parser.add_argument(
         "--full",
         action="store_true",
         default=False,
@@ -373,6 +452,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         dest="list_only",
         help="List the selected notebooks without executing or modifying them.",
+    )
+    parser.add_argument(
+        "--timings-file",
+        type=Path,
+        help="Write a JSON Lines timing report with one record per notebook run.",
     )
     return parser.parse_args(argv)
 
@@ -391,6 +475,9 @@ def main(argv: list[str] | None = None) -> int:
         full=args.full,
     )
 
+    if args.shard:
+        notebooks = select_shard(notebooks, *args.shard)
+
     LOGGER.info(f"Found {len(notebooks)} notebooks to run")
     for nb in notebooks:
         LOGGER.info(f"  - {nb.name}")
@@ -408,12 +495,30 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     failures: list[tuple[Path, Exception]] = []
+    timings_path = args.timings_file
+    if timings_path is not None:
+        timings_path.write_text("", encoding="utf-8")
     for notebook in notebooks:
+        timing = (
+            NotebookTiming(notebook.relative_to(REPO_ROOT.resolve()).as_posix())
+            if timings_path is not None
+            else None
+        )
+        timing_options = {"timing": timing} if timing is not None else {}
+        started = perf_counter()
         try:
-            run_notebook(notebook, full=args.full)
+            run_notebook(notebook, full=args.full, **timing_options)
         except Exception as error:
             LOGGER.exception("Notebook failed: %s", notebook)
             failures.append((notebook, error))
+        else:
+            if timing is not None:
+                timing.outcome = "passed"
+        finally:
+            if timing is not None:
+                timing.elapsed_seconds = round(perf_counter() - started, 6)
+                with timings_path.open("a", encoding="utf-8") as report:
+                    report.write(json.dumps(asdict(timing)) + "\n")
 
     if failures:
         failure_details = "; ".join(

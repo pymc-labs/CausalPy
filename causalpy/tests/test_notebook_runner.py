@@ -13,12 +13,15 @@
 #   limitations under the License.
 """Tests for resource-safe documentation notebook selection."""
 
+import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 import yaml
+from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output
 
 from scripts.run_notebooks import runner
 
@@ -141,95 +144,88 @@ def test_pattern_and_exclusion_filters_compose(
 def test_workflow_shards_are_exhaustive_and_non_overlapping(
     notebook_collections: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     workflow = yaml.safe_load(
         (REPO_ROOT / ".github" / "workflows" / "test_notebook.yml").read_text()
     )
     notebook_job = workflow["jobs"]["notebooks"]
     strategy = notebook_job["strategy"]
-    matrix = strategy["matrix"]["include"]
+    shards = strategy["matrix"]["shard"]
+    assert strategy["matrix"] == {"shard": [1, 2, 3, 4]}
     run_step = next(
         step for step in notebook_job["steps"] if step.get("name") == "Run notebooks"
     )
 
     assert workflow["concurrency"]["cancel-in-progress"] is True
     assert strategy["fail-fast"] is False
-    assert strategy["max-parallel"] == 1
-    assert {shard["collection"] for shard in matrix} == PRODUCTION_NOTEBOOK_COLLECTIONS
+    assert "max-parallel" not in strategy
     assert run_step["env"] == {
-        "NOTEBOOK_COLLECTION": "${{ matrix.collection }}",
-        "NOTEBOOK_PATTERN": "${{ matrix.pattern }}",
-        "NOTEBOOK_EXCLUDE_ONE": "${{ matrix.exclude_one }}",
-        "NOTEBOOK_EXCLUDE_TWO": "${{ matrix.exclude_two }}",
+        "SHARD": "${{ matrix.shard }}",
+        "SHARD_COUNT": "${{ strategy.job-total }}",
     }
-    for expected_fragment in (
-        'args=(--collection "$NOTEBOOK_COLLECTION")',
-        'args+=(--pattern "$NOTEBOOK_PATTERN")',
-        'args+=(--exclude-pattern "$NOTEBOOK_EXCLUDE_ONE")',
-        'args+=(--exclude-pattern "$NOTEBOOK_EXCLUDE_TWO")',
-        'python scripts/run_notebooks/runner.py "${args[@]}"',
-    ):
-        assert expected_fragment in run_step["run"]
-    assert matrix == [
-        {
-            "name": "gallery-pymc",
-            "collection": "gallery",
-            "pattern": "*-pymc.ipynb",
-            "exclude_one": "",
-            "exclude_two": "",
-        },
-        {
-            "name": "gallery-sklearn",
-            "collection": "gallery",
-            "pattern": "*-sklearn.ipynb",
-            "exclude_one": "",
-            "exclude_two": "",
-        },
-        {
-            "name": "gallery-other",
-            "collection": "gallery",
-            "pattern": "",
-            "exclude_one": "*-pymc.ipynb",
-            "exclude_two": "*-sklearn.ipynb",
-        },
-        {
-            "name": "knowledgebase",
-            "collection": "knowledgebase",
-            "pattern": "",
-            "exclude_one": "",
-            "exclude_two": "",
-        },
+    command = shlex.split(run_step["run"])
+    assert command[:5] == [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "scripts/run_notebooks/runner.py",
     ]
+    assert set(notebook_collections) == PRODUCTION_NOTEBOOK_COLLECTIONS
 
-    shards: list[list[Path]] = []
-    original_get_notebooks = runner.get_notebooks
-
-    def record_selection(*args, **kwargs) -> list[Path]:
-        selected = original_get_notebooks(*args, **kwargs)
-        shards.append(selected)
-        return selected
-
-    monkeypatch.setattr(runner, "get_notebooks", record_selection)
-    for shard in matrix:
-        argv = ["--collection", shard["collection"], "--list"]
-        if shard["pattern"]:
-            argv.extend(["--pattern", shard["pattern"]])
-        for exclude_pattern in (shard["exclude_one"], shard["exclude_two"]):
-            if exclude_pattern:
-                argv.extend(["--exclude-pattern", exclude_pattern])
-        assert runner.main(argv) == 0
-    selected = [notebook for shard in shards for notebook in shard]
+    # The same filename can occur in both collections. Neither file has
+    # timing data, and each should join exactly one shard automatically.
+    (notebook_collections["gallery"] / "concepts.ipynb").touch()
     expected = [
         notebook_collections["gallery"] / "alpha-pymc.ipynb",
         notebook_collections["gallery"] / "beta-sklearn.ipynb",
+        notebook_collections["gallery"] / "concepts.ipynb",
         notebook_collections["gallery"] / "other.ipynb",
         notebook_collections["gallery"] / "pymc-introduction.ipynb",
         notebook_collections["gallery"] / "sklearn-overview.ipynb",
         notebook_collections["knowledgebase"] / "concepts.ipynb",
     ]
+    executed: list[Path] = []
 
-    assert len(selected) == len(set(selected))
-    assert sorted(selected) == sorted(expected)
+    def record_execution(
+        path: Path, *, full: bool, timing: runner.NotebookTiming
+    ) -> None:
+        assert full is False
+        assert timing.notebook == path.relative_to(tmp_path).as_posix()
+        executed.append(path)
+
+    monkeypatch.setattr(runner, "run_notebook", record_execution)
+    for index in shards:
+        variables = {
+            "$SHARD": str(index),
+            "$SHARD_COUNT": str(len(shards)),
+            "$RUNNER_TEMP/notebook-timings.jsonl": str(tmp_path / "timings.jsonl"),
+        }
+        assert runner.main([variables.get(arg, arg) for arg in command[5:]]) == 0
+    assert sorted(executed) == sorted(expected)
+
+
+def test_shards_balance_long_notebooks_and_break_ties_deterministically(
+    notebook_collections: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notebooks = runner.get_notebooks(collections=list(notebook_collections))
+    *others, second, longest = notebooks
+    monkeypatch.setattr(
+        runner,
+        "SLOW_NOTEBOOK_SECONDS",
+        {longest.name: 240, second.name: 150, "deleted.ipynb": 500},
+    )
+    # All four shorter notebooks fit beside the second-longest one.
+    assert runner.select_shard(notebooks, 1, 2) == [longest]
+    assert runner.select_shard(notebooks[::-1], 2, 2) == [second, *others]
+
+
+@pytest.mark.parametrize("index, count", [(0, 4), (5, 4), (1, 0)])
+def test_invalid_shard_is_rejected(index: int, count: int) -> None:
+    with pytest.raises(ValueError, match="shard index"):
+        runner.select_shard([Path("example.ipynb")], index, count)
 
 
 def test_explicit_notebooks_reject_other_selectors(
@@ -309,6 +305,7 @@ def test_collection_root_cannot_alias_another_collection(
 def test_main_list_mode_never_executes_notebooks(
     notebook_collections: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     executed: list[tuple[Path, bool]] = []
     monkeypatch.setattr(
@@ -317,8 +314,84 @@ def test_main_list_mode_never_executes_notebooks(
         lambda path, *, full=False: executed.append((path, full)),
     )
 
-    assert runner.main(["--list"]) == 0
+    report = tmp_path / "timings.jsonl"
+    assert runner.main(["--list", "--timings-file", str(report)]) == 0
     assert executed == []
+    assert not report.exists()
+
+
+def test_notebook_timings_include_failures_and_rank_code_cells(
+    notebook_collections: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    failing = notebook_collections["gallery"] / "alpha-pymc.ipynb"
+    succeeding = notebook_collections["gallery"] / "beta-sklearn.ipynb"
+    report = tmp_path / "timings.jsonl"
+    for path, metadata in (
+        (failing, {}),
+        (succeeding, {"causalpy": {"requires_real_sampling": True}}),
+    ):
+        runner.write_ipynb(new_notebook(metadata=metadata), str(path))
+    originals = [path.read_bytes() for path in (failing, succeeding)]
+
+    executed = new_notebook(
+        cells=[
+            new_markdown_cell(metadata={"papermill": {"duration": 100}}),
+            new_code_cell(),
+            *[
+                new_code_cell(
+                    source="hidden source",
+                    outputs=[new_output("stream", text="hidden output")],
+                    metadata={"papermill": {"duration": seconds}},
+                )
+                for seconds in (1, 5, 4, 2, 6, 3)
+            ],
+        ]
+    )
+    execution_error = ValueError("cell failed")
+
+    def execute_notebook(*, input_path: str, output_path: None, **kwargs):
+        assert output_path is None
+        if runner.load_notebook_node(input_path).cells:
+            raise execution_error
+        return executed
+
+    monkeypatch.setattr(runner.papermill, "execute_notebook", execute_notebook)
+    monkeypatch.setattr(runner, "perf_counter", iter([10, 12, 20, 23.25]).__next__)
+    with pytest.raises(RuntimeError, match=r"1 notebook\(s\) failed") as error:
+        runner.main(
+            [
+                "--notebook",
+                str(failing),
+                "--notebook",
+                str(succeeding),
+                "--timings-file",
+                str(report),
+            ]
+        )
+
+    assert error.value.__cause__ is execution_error
+    assert [path.read_bytes() for path in (failing, succeeding)] == originals
+    assert [json.loads(line) for line in report.read_text().splitlines()] == [
+        {
+            "notebook": "docs/source/notebooks/alpha-pymc.ipynb",
+            "sampling_mode": "mock",
+            "outcome": "failed",
+            "elapsed_seconds": 2,
+            "slow_cells": [],
+        },
+        {
+            "notebook": "docs/source/notebooks/beta-sklearn.ipynb",
+            "sampling_mode": "real",
+            "outcome": "passed",
+            "elapsed_seconds": 3.25,
+            "slow_cells": [
+                {"cell_index": index, "elapsed_seconds": seconds}
+                for index, seconds in ((6, 6), (3, 5), (4, 4), (7, 3), (5, 2))
+            ],
+        },
+    ]
 
 
 def test_full_execution_allows_long_silent_cells(
@@ -546,6 +619,8 @@ def test_injected_mock_builds_datatree_groups() -> None:
     injected_path = REPO_ROOT / "scripts" / "run_notebooks" / "injected.py"
     script = f"""
 import runpy
+from unittest.mock import patch
+import numpy as np
 import pymc as pm
 import xarray as xr
 namespace = runpy.run_path({str(injected_path)!r})
@@ -579,6 +654,20 @@ assert result["sample_stats"]["diverging"].sizes["draw"] == 100
 assert not result["posterior"]["x"].isel(chain=0).equals(
     result["posterior"]["x"].isel(chain=1)
 )
+
+# Exercise the unseeded model-comparison path with the active model, as in
+# structural_causal_models.ipynb. Check the per-draw likelihood numerically.
+with model, patch.object(pm, "sample_prior_predictive", wraps=pm.sample_prior_predictive) as prior:
+    full = pm.sample(draws=150, idata_kwargs={{"log_likelihood": True}})
+assert prior.call_args.kwargs["compile_kwargs"] == {{"mode": "FAST_COMPILE"}}
+assert set(full["log_likelihood"].data_vars) == {{"y", "z"}}
+assert set(full["observed_data"].data_vars) == {{"y", "z"}}
+draws = full["posterior"]["x"].values
+assert draws.shape == (2, 150)
+assert full["sample_stats"]["diverging"].shape == draws.shape
+for name, value in (("y", 0.0), ("z", 1.0)):
+    expected = -0.5 * ((value - draws)**2 + np.log(2 * np.pi))
+    np.testing.assert_allclose(full["log_likelihood"][name].values[..., 0], expected)
 """
 
     result = subprocess.run(
@@ -611,6 +700,16 @@ with pm.Model() as model:
 assert [call["random_seed"] for call in calls] == [1040, 1040]
 assert calls[0].get("compile_kwargs") is None
 assert calls[1]["compile_kwargs"] == {{"mode": namespace["FALLBACK_COMPILE_MODE"]}}
+calls.clear()
+with model:
+    try:
+        pm.sample(idata_kwargs={{"log_likelihood": True}})
+    except ZeroDivisionError:
+        pass
+    else:
+        raise AssertionError("A FAST_COMPILE error must not be retried")
+assert len(calls) == 1
+assert calls[0]["compile_kwargs"] == {{"mode": "FAST_COMPILE"}}
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -632,17 +731,19 @@ calls = 0
 def failing_sample_prior_predictive(*args, **kwargs):
     global calls
     calls += 1
+    assert kwargs.get("compile_kwargs") is None
     raise ValueError("model error")
 pm.sample_prior_predictive = failing_sample_prior_predictive
 with pm.Model() as model:
     pm.Normal("x")
-    try:
-        namespace["mock_sample"](random_seed=1040, model=model)
-    except ValueError as error:
-        assert str(error) == "model error"
-    else:
-        raise AssertionError("ValueError was not propagated")
-assert calls == 1
+    for seed, request in [(1040, None), (0, True), (None, None), (None, ["y"])]:
+        try:
+            pm.sample(random_seed=seed, model=model, idata_kwargs={{"log_likelihood": request}})
+        except ValueError as error:
+            assert str(error) == "model error"
+        else:
+            raise AssertionError("ValueError was not propagated")
+assert calls == 4
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
