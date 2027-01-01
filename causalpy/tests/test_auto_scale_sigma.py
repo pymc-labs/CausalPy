@@ -1,4 +1,4 @@
-#   Copyright 2022 - 2026 The PyMC Labs Developers
+#   Copyright 2022 - 2027 The PyMC Labs Developers
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from pymc.exceptions import ImplicitFreezeWarning
 from pymc_extras.prior import Prior
 from pytensor.graph.basic import Constant, equal_computations
 from pytensor.graph.traversal import graph_inputs
@@ -745,3 +746,22 @@ def test_explicit_y_hat_prior_adds_no_rate_data(fitter_cls):
     model, *_ = _build_direct(fitter_cls, scale=1.0, seed=1, priors={"y_hat": custom})
     assert "y_hat_sigma_rate" not in {v.name for v in model.data_vars}
     assert model.priors["y_hat"] is custom
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("fitter_cls", FITTERS)
+def test_default_fit_gives_no_implicit_freeze_warning(mock_pymc_sample, fitter_cls):
+    """The data-scaled rate must not make PyMC warn about ``y_hat_sigma``.
+
+    A fit samples predictions in both ``sample_posterior`` and ``predict``, so a warning from either one is an error here.
+    """
+    df, tt, treated = _make_data([1.0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ImplicitFreezeWarning)
+        cp.SyntheticControl(
+            df,
+            tt,
+            control_units=["a", "b", "c"],
+            treated_units=treated,
+            model=_fitter(fitter_cls),
+        ).fit()

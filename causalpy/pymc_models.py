@@ -1,4 +1,4 @@
-#   Copyright 2022 - 2026 The PyMC Labs Developers
+#   Copyright 2022 - 2027 The PyMC Labs Developers
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -453,6 +453,7 @@ class PyMCModel(pm.Model):
         # Recorded so sample_posterior() can re-arm the graph's mutable data
         # nodes after any forward-sampling call re-purposed them (predict()
         # permanently points data nodes at whatever array it conditioned on).
+        # _conditioning_tree() uses the names to leave those nodes out.
         # Subclasses whose graphs use different node names override build()
         # and populate this mapping themselves.
         self._build_data_nodes: dict[str, np.ndarray] = (
@@ -666,6 +667,20 @@ class PyMCModel(pm.Model):
             )
         return self.idata.children[group].to_dataset()
 
+    def _conditioning_tree(self, group: Literal["prior", "posterior"]) -> xr.DataTree:
+        """Return *group*'s draws with the fitted data that :meth:`predict` leaves unchanged.
+
+        Without a stored value, PyMC assumes that a ``pm.Data`` node changed after sampling. The stored ``constant_data`` tells it that nodes such as the rate of a data-scaled prior did not.
+
+        PyMC always reads draws from a group named ``posterior``, so either group's draws go there. The nodes that :meth:`predict` replaces are left out, which makes PyMC recompute ``mu`` every time. PyMC's comparison is approximate: given the fitted ``X``, it could treat a slightly different ``X`` as unchanged and return the fitted ``mu``.
+        """
+        groups = {"posterior": self.require_group(group)}
+        if self.idata is not None and "constant_data" in self.idata.children:
+            replaced = list(getattr(self, "_build_data_nodes", {}))
+            fit_data = self.idata["constant_data"].to_dataset()
+            groups["constant_data"] = fit_data.drop_vars(replaced, errors="ignore")
+        return xr.DataTree.from_dict(groups)
+
     def predict(
         self,
         X: xr.DataArray,
@@ -703,7 +718,7 @@ class PyMCModel(pm.Model):
             canonical output location regardless of conditioning group) on
             dims ``("chain", "draw", "obs_ind", "treated_units")``.
         """
-        conditioning_draws = self.require_group(group)
+        conditioning_tree = self._conditioning_tree(group)
         random_seed = self.sample_kwargs.get("random_seed", None)
         # NOTE: _data_setter permanently re-arms the graph's mutable data to
         # *X*. Downstream posterior sampling must go through
@@ -715,7 +730,7 @@ class PyMCModel(pm.Model):
         self._data_setter(X)
         with self:
             pp = pm.sample_posterior_predictive(
-                conditioning_draws,
+                conditioning_tree,
                 var_names=["y_hat", "mu"],
                 progressbar=False,
                 random_seed=random_seed,
