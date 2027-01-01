@@ -189,6 +189,13 @@ def check_coverage(data: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Return ``(missing, orphan)`` notebook stems vs gallery.yaml."""
     listed = {_notebook_stem(card["notebook"]) for card in _iter_cards(data)}
 
+    unpublished = set(data.get("unpublished", []))
+    if listed & unpublished:
+        raise ValueError(
+            f"Unpublished notebooks have gallery cards: {sorted(listed & unpublished)}"
+        )
+    listed.update(unpublished)
+
     on_disk: set[str] = set()
     for path in NOTEBOOKS_DIR.iterdir():
         if path.suffix in {".ipynb", ".md"} and path.name not in {

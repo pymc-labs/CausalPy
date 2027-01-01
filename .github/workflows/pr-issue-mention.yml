@@ -22,10 +22,8 @@ jobs:
     name: Remind if the body has no issue relation
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: >-
-      !contains(github.actor, '[bot]') &&
-      !contains(github.actor, 'dependabot') &&
-      !contains(github.actor, 'renovate')
+    # Exempt bot-authored PRs regardless of who triggers the event.
+    if: github.event.pull_request.user.type != 'Bot'
     permissions:
       contents: read
       issues: write

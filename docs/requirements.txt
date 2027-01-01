@@ -1,4 +1,6 @@
 # PyMC-Marketing specifies narrower PyMC and pymc-extras ranges than CausalPy.
-pymc-marketing==1.5.0
+pymc-marketing==1.6.0
 # PyMC-Marketing 1.5.0 imports compute_ecdf, which ArviZ Stats 1.4 removed.
 arviz-stats<1.4
+# markdown-it-py 4.4 calls LinkifyIt.pretest(), which linkify-it-py 3 removed.
+linkify-it-py<3

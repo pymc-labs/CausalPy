@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "pr_issue_mention.py"
@@ -140,3 +141,9 @@ def test_workflow_comments_without_failing_and_without_pr_checkout() -> None:
     assert "Policy comment is missing its idempotency marker" in workflow
     assert "issues.get" not in workflow
     assert "No closing keyword" not in workflow
+
+
+def test_workflow_reminder_depends_only_on_pr_author_type() -> None:
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    condition = workflow["jobs"]["remind"]["if"]
+    assert condition == "github.event.pull_request.user.type != 'Bot'"

@@ -29,11 +29,14 @@ import xarray as xr
 from packaging.specifiers import SpecifierSet
 
 import causalpy as cp
+from causalpy._arviz_compat import hdi_bounds
+from causalpy.constants import HDI_PROB
 from causalpy.experiments.model_adapter import (
     PyMCForecastAdapter,
     make_model_adapter,
 )
 from causalpy.pymc_forecast_models import PyMCForecastModel
+from causalpy.utils import round_num
 
 pymc_forecast = pytest.importorskip("pymc_forecast", minversion="0.4")
 if not SpecifierSet(">=0.4,<0.5").contains(
@@ -567,6 +570,23 @@ def test_print_coefficients_skips_non_scalar_parameters(capsys):
     assert "sigma" in output
     assert "1.23" in output
     assert "latent" not in output
+
+
+def test_print_coefficients_reports_hdi_not_quantiles(capsys):
+    """The printed HDI is the highest-density interval, not equal-tailed."""
+    model = make_forecast_model()
+    draws = np.random.default_rng(0).exponential(1.0, size=(2, 1000))
+    posterior = xr.Dataset({"sigma": (("chain", "draw"), draws)})
+    model.idata = xr.DataTree.from_dict({"posterior": posterior})
+
+    model.print_coefficients([], round_to=3)
+
+    lower, upper = hdi_bounds(posterior["sigma"], prob=HDI_PROB)
+    expected = (
+        f"{HDI_PROB * 100:.0f}% HDI "
+        f"[{round_num(float(lower), 3)}, {round_num(float(upper), 3)}]"
+    )
+    assert expected in capsys.readouterr().out
 
 
 @pytest.mark.integration

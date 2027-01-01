@@ -50,6 +50,23 @@ def test_gallery_yaml_covers_all_notebooks_on_disk(gallery_module) -> None:
     assert orphan == []
 
 
+def test_unpublished_notebooks_stay_in_the_inventory(
+    gallery_module, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(gallery_module, "NOTEBOOKS_DIR", tmp_path)
+    (tmp_path / "draft.ipynb").touch()
+    (tmp_path / "unlisted.ipynb").touch()
+    data = {"unpublished": ["draft", "absent"]}
+    assert gallery_module.check_coverage(data) == (["unlisted"], ["absent"])
+
+
+def test_unpublished_notebook_cannot_have_a_card(gallery_module):
+    data = yaml.safe_load(GALLERY_YAML.read_text(encoding="utf-8"))
+    data["unpublished"] = [gallery_module._iter_cards(data)[0]["notebook"]]
+    with pytest.raises(ValueError, match="Unpublished notebooks have gallery cards"):
+        gallery_module.check_coverage(data)
+
+
 def test_index_md_is_in_sync_with_gallery_yaml(gallery_module) -> None:
     rendered = gallery_module.render_index_md()
     on_disk = INDEX_MD.read_text(encoding="utf-8")

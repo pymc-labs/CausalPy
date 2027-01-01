@@ -69,6 +69,7 @@ import xarray as xr
 from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 
+from causalpy._arviz_compat import hdi_bounds
 from causalpy.constants import HDI_PROB
 from causalpy.utils import _bayesian_r2_score, round_num
 
@@ -483,10 +484,11 @@ class PyMCForecastModel:
         max_label_length = max(len(name) for name in scalar_vars)
         for name in scalar_vars:
             samples = posterior[name]
+            lower, upper = hdi_bounds(samples, prob=HDI_PROB)
             formatted_val = (
                 f"{round_num(samples.mean().data, round_to)}, "
                 f"{HDI_PROB * 100:.0f}% HDI "
-                f"[{round_num(samples.quantile((1 - HDI_PROB) / 2).data, round_to)}, "
-                f"{round_num(samples.quantile(1 - (1 - HDI_PROB) / 2).data, round_to)}]"
+                f"[{round_num(float(lower), round_to)}, "
+                f"{round_num(float(upper), round_to)}]"
             )
             print(f"  {name: <{max_label_length}}  {formatted_val}")

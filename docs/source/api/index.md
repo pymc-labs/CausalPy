@@ -26,6 +26,10 @@
 
 ## Modules
 
+% Keep the rc2 planner in the public signature audit while its reference pages are unpublished.
+% audit-only: design
+% audit-only: historical_validation
+
 :::{seealso}
 {doc}`../notebooks/sensitivity_checks` explains which checks in `causalpy.checks` apply to each method and how to read their results.
 :::
@@ -43,8 +47,6 @@
   skl_models
   pymc_forecast_models
   experiments
-  design
-  historical_validation
   pipeline
   reporting
   steps
