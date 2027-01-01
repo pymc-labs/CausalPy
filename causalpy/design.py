@@ -1,4 +1,4 @@
-#   Copyright 2026 - 2026 The PyMC Labs Developers
+#   Copyright 2026 - 2027 The PyMC Labs Developers
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -1069,8 +1069,9 @@ class SyntheticControlPlanner:
         -------
         DurationProfile
             Cold and warm seconds, the fit-versus-score split, and the
-            process peak RSS. The peak includes the PyTensor cache. It is
-            not a launch recommendation.
+            process peak RSS. The peak includes the PyTensor cache, and is
+            ``None`` where Python has no ``resource`` module, such as on
+            Windows. It is not a launch recommendation.
         """
         from causalpy.duration import _profile_durations
 
