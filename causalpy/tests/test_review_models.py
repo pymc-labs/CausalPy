@@ -1,4 +1,4 @@
-#   Copyright 2026 - 2026 The PyMC Labs Developers
+#   Copyright 2026 - 2027 The PyMC Labs Developers
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -265,3 +265,22 @@ def test_sampler_overrides_rearm_training_data_and_isolate_draw_groups(
     )
     assert model.sample_kwargs["draws"] == 2
     assert model.prior_sample_kwargs == {"draws": 5, "random_seed": 23}
+
+
+@pytest.mark.parametrize("group", ["prior", "posterior"])
+def test_predict_recomputes_mu_from_the_requested_draws(
+    regression_inputs, small_sample_kwargs, group
+):
+    """A prediction follows the new inputs and uses only the requested draws.
+
+    These inputs are so small that PyMC's approximate comparison can't tell the new ``X`` from the fitted one. It would return the fitted ``mu`` if it were given the fitted ``X`` to compare with.
+    """
+    X, y = regression_inputs
+    X = X * 1e-10
+    model = LinearRegression(
+        sample_kwargs=small_sample_kwargs,
+        prior_sample_kwargs={"draws": 5, "random_seed": 23},
+    )
+    model.fit(X, y)
+    predicted = model.predict(-X, group=group)["posterior_predictive"]
+    np.testing.assert_allclose(predicted["mu"], -model.require_group(group)["mu"])

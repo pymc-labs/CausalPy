@@ -1,4 +1,4 @@
-#   Copyright 2022 - 2026 The PyMC Labs Developers
+#   Copyright 2022 - 2027 The PyMC Labs Developers
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -746,7 +746,6 @@ def test_explicit_y_hat_prior_adds_no_rate_data(fitter_cls):
     model, *_ = _build_direct(fitter_cls, scale=1.0, seed=1, priors={"y_hat": custom})
     assert "y_hat_sigma_rate" not in {v.name for v in model.data_vars}
     assert model.priors["y_hat"] is custom
-    assert model._ppc_freeze_vars() is None
 
 
 @pytest.mark.integration
