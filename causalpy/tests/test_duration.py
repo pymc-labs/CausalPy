@@ -1,4 +1,4 @@
-#   Copyright 2026 - 2026 The PyMC Labs Developers
+#   Copyright 2026 - 2027 The PyMC Labs Developers
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -1054,6 +1054,7 @@ def test_profile_measures_two_runs_without_changing_the_request(monkeypatch):
         )
 
     monkeypatch.setattr("causalpy.duration._compare_durations", fake_compare)
+    monkeypatch.setattr(duration, "_rss_bytes", lambda: 2048)
     profile = _planner().profile_durations(
         (2,),
         (2, 4),
@@ -1069,10 +1070,7 @@ def test_profile_measures_two_runs_without_changing_the_request(monkeypatch):
     assert profile.warm_score_seconds == 0.2
     assert profile.n_inference_fits == 2
     assert profile.status == "historical-descriptive"
-    if sys.platform == "win32":
-        assert profile.peak_rss_bytes is None
-    else:
-        assert profile.peak_rss_bytes > 0
+    assert profile.peak_rss_bytes == 2048
     assert "not a" in profile.note
     assert "recommendation" in profile.note
 
