@@ -1,4 +1,4 @@
-#   Copyright 2022 - 2026 The PyMC Labs Developers
+#   Copyright 2022 - 2027 The PyMC Labs Developers
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -1003,16 +1003,6 @@ class PlaceboInTime:
         """
         earlier, later = (idx_a, idx_b) if idx_a <= idx_b else (idx_b, idx_a)
         return later < earlier + intervention_length
-
-    def _get_fold_data(
-        self,
-        data: pd.DataFrame,
-        pseudo_treatment_time: Any,
-        intervention_length: Any,
-    ) -> pd.DataFrame:
-        """Extract data up to the end of the placebo intervention window."""
-        pseudo_end = pseudo_treatment_time + intervention_length
-        return data.loc[data.index < pseudo_end].copy()
 
     @staticmethod
     def _get_intervention_window_observation_count(
