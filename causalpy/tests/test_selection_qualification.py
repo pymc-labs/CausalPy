@@ -132,6 +132,7 @@ def test_selection_procedure_withholds_launch_on_null_and_alternative() -> None:
 
 
 @pytest.mark.nightly
+@pytest.mark.qualification
 def test_selection_procedure_repeats_on_capped_panels() -> None:
     """Repeat freeze-before-audit. Do not expand past 100 panels per scenario."""
     for alternative, offset in ((False, 0), (True, 10_000)):
