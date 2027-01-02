@@ -603,7 +603,7 @@ requires-dist = [
     { name = "ipywidgets", marker = "extra == 'docs'" },
     { name = "jinja2" },
     { name = "labs-sphinx-theme", marker = "extra == 'docs'" },
-    { name = "linkify-it-py", marker = "extra == 'docs'" },
+    { name = "linkify-it-py", marker = "extra == 'docs'", specifier = "<3" },
     { name = "maketables", marker = "extra == 'docs'" },
     { name = "marimo", extras = ["mcp"], marker = "extra == 'dev'" },
     { name = "matplotlib", specifier = ">=3.5.3" },
